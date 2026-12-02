@@ -20,6 +20,7 @@
 #include <Rendering/Surface.h>
 #include <Rendering/ConvertClass.h>
 #include <Rendering/TacticalClass.h>
+#include <Rendering/DisplayClass.h>
 #include <Rendering/UnitArt.h>
 #include <cmath>
 #include <cstdio>
@@ -104,6 +105,8 @@ InfantryClass::InfantryClass(HouseClass* pOwner) noexcept
     , IsMindControlledNow(false)
     , IsDisguisedNow(false)
     , MindControlVictim(nullptr)
+    , ProneTimer(0)
+    , LastHealthObserved(0)
 {
     Owner = pOwner;
     Array->Add(this);
@@ -181,6 +184,42 @@ void InfantryClass::Destroyed(ObjectClass* Killer)
     IsCrawlingNow = false;
     IsProneNow = false;
     IsDeployedNow = false;
+    ProneTimer = 0;
+
+    // ------------------------------------------------------------------
+    // 死亡清理（防"幽灵占用"）：
+    //   1) 从所在格的占用链/CellOfObject 旁表注销；
+    //   2) 走 Limbo：从 vec_VisibleObjects 摘除、置 IsInLimbo、注销 vec_Logics；
+    //   3) 打印 OPENYR_DEATH_DBG 探针，供测试确认清理后格子的占位者。
+    //   原版对应 ObjectClass_Remove0 → UnInit + DisplayClass::Remove 与
+    //   ObjectClass::Limbo 的摘表动作；本工程的 ObjectClass::UnInit 仍是空体
+    //   （见 ObjectClass.cpp 的说明），所以这条链由本类补齐。
+    // ------------------------------------------------------------------
+    const CoordStruct pos = GetCoords();
+    const CellStruct cell = CellClass::Coord2Cell(pos);
+    CellClass* pCell = (MapClass::Instance != nullptr)
+                     ? MapClass::Instance->GetCellAt(cell) : nullptr;
+
+    if (pCell != nullptr)
+        pCell->Remove_Occupier(this);
+    IsOccupying = false;
+
+    if (!IsInLimbo)
+        Limbo();
+
+    static const bool s_DeathDbg =
+        (std::getenv("OPENYR_DEATH_DBG") != nullptr);
+    if (s_DeathDbg)
+    {
+        std::fprintf(stderr,
+            "[DEATH] what=unit self=%p cell=%d,%d occupier=%p inlimbo=%d\n",
+            static_cast<void*>(this), cell.X, cell.Y,
+            (pCell != nullptr) ? static_cast<void*>(pCell->Get_Occupier()) : nullptr,
+            IsInLimbo ? 1 : 0);
+    }
+
+    // 雷达/EVA 的"单位损失"通知（原版 FootClass_Destroyed 尾段）。
+    FootClass::Destroyed(Killer);
 }
 
 bool InfantryClass::CanScatter() const
@@ -333,12 +372,22 @@ void InfantryClass::GoProne()
 {
     IsProneNow = true;
     IsCrawlingNow = false;
+
+    // asm: DoAction(seq_Down) 把 +0x6DB 置 1；序列本身由 DoAction 切换。
+    //   本树没有独立的 DoAction(seq_Down)，在姿态入口直接落到 Prone 序列。
+    if (IsAlive())
+        PlayAnim(Sequence::Prone, false, false);
 }
 
 void InfantryClass::StandUp()
 {
     IsProneNow = false;
     IsCrawlingNow = false;
+    ProneTimer = 0;
+
+    // asm: DoAction(seq_Up) 把 +0x6DB 清 0，回到站立/行走序列。
+    if (IsAlive())
+        PlayAnim(Sequence::Ready, false, false);
 }
 
 void InfantryClass::Panic()
@@ -748,7 +797,10 @@ int32 InfantryClass::GetFiringSync()
 bool InfantryClass::CanFireNow() const {
     if (!IsAlive()) return false;
     if (IsStunnedNow) return false;
-    if (IsProneNow && !IsFiringWhileMoving) return false;
+    // 原版 Firing_AI 在 IsProne 时切 seq_FireProne / seq_SecondaryProne
+    //   （asm:633284 / 633318 / 633946），趴下并不禁止开火。旧实现这里的
+    //   `IsProneNow && !IsFiringWhileMoving → false` 会让步兵一受伤就 30 帧
+    //   不能还击；姿态被真正驱动后必须去掉这道门。
     return true;
 }
 
@@ -1061,6 +1113,19 @@ void InfantryClass::Update()
     Combat_AI();
     Movement_AI();
 
+    // asm 623957..624010 段：逐格事件处理（矿格/运输登车/触发线/占位维持）。
+    //   ★ 此前 PerCellProcess 全工程零调用：步兵进格后的格子侧维护从不发生。
+    PerCellProcess();
+
+    // asm 624010..624100（InfantryClass_Update 内）：`GetCurrentMission() ==
+    //   mi_Guard || == mi_Area_Guard` 时取脚下格的建筑，排除 InvisibleInGame /
+    //   激光栅栏 / 火焰墙 / 可穿越的闸门后，尝试贴上去进驻（GuardBuildingCheck）。
+    //   ★ 此前 TryEnterBuilding 全工程零调用，警戒步兵永远不会自动进驻。
+    if (GetMission() == Mission::Guard || GetMission() == Mission::AreaGuard)
+    {
+        TryEnterBuilding();
+    }
+
     // asm 624240..624322: 姿态收尾（标记、忙序列复位、趴下计时）。
     Update_Posture();
 }
@@ -1072,13 +1137,10 @@ void InfantryClass::SetMission(Mission mission) {
     // infantry is explicitly woken.
     IsSleepingNow = (mission == Mission::Sleep);
 
-    // Movement-oriented missions cause the infantry to stand up so it can
-    // travel; a prone / crawling unit cannot path toward its destination.
-    if (mission == Mission::Move || mission == Mission::Retreat ||
-        mission == Mission::Return || mission == Mission::Patrol ||
-        mission == Mission::Hunt || mission == Mission::Enter) {
-        IsProneNow = false;
-    }
+    // 移动类任务不再强制起立：趴下的步兵按原版 Doing_AI 走 seq_Crawl
+    //   （asm:633946 的 IsProne → seq_Crawl 分支），只有 Mission_Return
+    //   的专用处理会显式 StandUp。ProneTimer 到 0 后的起立由
+    //   Update_Posture 统一负责（不在移动时）。
 
     // Non-combat missions cease any in-progress firing so the infantry does
     // not continue discharging its weapon while repositioning or resting.
@@ -1508,7 +1570,7 @@ void InfantryClass::TakeDamage(int32 damage, TechnoClass* pSource, WarheadTypeCl
         damage = static_cast<int32>(damage * 0.75);
     }
 
-    if (pWarhead && pWarhead->IsPsychic) {
+    if (pWarhead && pWarhead->IsPsychicWeapon()) {   // 心灵弹判据
         Berzerk();
     }
 
@@ -1551,6 +1613,10 @@ void InfantryClass::OnDestroyed() {
             CreateCrate();
         }
     }
+
+    // 与 Destroyed 一致：死亡后离场，防止继续被 vec_Logics / VisibleObjects 驱动。
+    if (!IsInLimbo)
+        Limbo();
 
     // Force a redraw so the death animation / corpse is rendered.
     Mark(MarkType::Up);
@@ -2092,6 +2158,11 @@ void InfantryClass::Kill() {
         IsOccupying = false;
     }
 
+    // 与 Destroyed 一致：死亡后必须真正离场（vec_VisibleObjects / vec_Logics /
+    //   格子链），否则下一帧仍会被驱动，形成"幽灵占用"。
+    if (!IsInLimbo)
+        Limbo();
+
     // Force a final redraw so the death animation / corpse is rendered.
     Mark(MarkType::Up);
 }
@@ -2441,27 +2512,40 @@ bool InfantryClass::Limbo() {
     // legionnaire, or is temporarily removed by a script.
     if (IsInLimbo) return false; // already in limbo
 
-    // Remove from the current cell's occupier list.
-    if (IsOccupying && MapClass::Instance) {
+    // Remove from the current cell's occupier list. 这里不再以 IsOccupying 为
+    //   前提：离场前状态位可能与实际链尾不一致（卸载/传送会绕过 SetCoords），
+    //   Remove_Occupier 对"不在链上"是安全的空操作。
+    if (MapClass::Instance) {
         CoordStruct currentPos = GetCoords();
         CellStruct currentCell = CellClass::Coord2Cell(currentPos);
         CellClass* pCell = MapClass::Instance->GetCellAt(currentCell);
         if (pCell) {
             pCell->Remove_Occupier(this);
         }
-        IsOccupying = false;
     }
+    IsOccupying = false;
 
     // Suspend all combat and movement activity.
     IsFiringNow = false;
     IsAiming = false;
     IsCrawlingNow = false;
+    IsProneNow = false;
+    ProneTimer = 0;
 
-    // Flag as in-limbo.  The ObjectClass::IsInLimbo field is the canonical
-    // indicator consulted by InLimbo() and the simulation loop.
-    IsInLimbo = true;
+    // Flag as in-limbo and drop the tactical-layer bookkeeping.
+    //   ObjectClass::Limbo 做三件本类原先缺失的事：
+    //     · 从 vec_VisibleObjects 摘除（GetVisibleObjects 直接遍历该表）；
+    //     · 置 IsInLimbo（早退保护：进入前仍为假）；
+    //     · Unregister_Logic，避免下一帧还从 vec_Logics 驱动尸体。
+    //   Marked/Deselect 也由它在内部处理，随后再 Unmark 一次兜底。
+    ObjectClass::Limbo();
 
-    // Remove from the display's redraw list.
+    // 显示层的三张层表 + vec_VisibleObjects 由 DisplayClass::Remove 统一摘净。
+    //   ObjectClass::Limbo 只清 vec_VisibleObjects，层表里的槽位还在；
+    //   尸体若留在层表，Tactical 的 Collected 仍会每帧拿到这个指针。
+    if (DisplayClass::Instance != nullptr)
+        DisplayClass::Instance->Remove(this);
+
     Unmark();
 
     return true;
@@ -3130,8 +3214,29 @@ HRESULT InfantryClass::GetClassID(CLSID* pClassID) {
 }
 
 void InfantryClass::TakeDamage(int32 damage, ObjectClass* source, WarheadTypeClass* warhead) {
-    TechnoClass* pSource = reinterpret_cast<TechnoClass*>(source);
-    TakeDamage(damage, pSource, warhead);
+    // ★ 走基类槽 → ReceiveDamage → TakeDamage_Impl：真正扣血在那一层。
+    //   原先这里转调到 `InfantryClass::TakeDamage(int32, TechnoClass*, WH*)`，
+    //   而那个版本只做 prone / deployed 修正与 psychic / gas 状态，
+    //   **一行 `Health -=` 都没有** —— 步兵对溅射同样完全免疫。
+    //   另外原实现用 reinterpret_cast 把任意 ObjectClass* 当 TechnoClass*，
+    //   来源是地形时会越界，改由基类做 WhatAmI 检查。
+    TechnoClass::TakeDamage(damage, source, warhead);
+
+    if (Health <= 0 || IsDead())
+        return;
+
+    // 非致命伤 → 进入受压制趴下（ProneTimer 从 30 帧开始递减）。
+    //   子弹/溅射多半绕过这个虚槽，Update_Posture 的逐帧血量对比是兜底。
+    ApplySuppression(damage);
+
+    // 状态类效果保留在结算之后：心灵弹让步兵狂暴，毒气弹让其恐慌。
+    if (warhead != nullptr && warhead->IsPsychicWeapon())
+        Berzerk();
+
+    if (warhead != nullptr && warhead->IsGas) {
+        Panic();
+        PanicTimer.Start(60);
+    }
 }
 // ============================================================================
 // DoAction - action-code dispatcher.  Validates preconditions for each
@@ -3704,14 +3809,19 @@ void InfantryClass::ComputeCRC(CRCEngine& crc) const
 // asm: int __thiscall InfantryClass_GetCurrentSpeed(InfantryClass *this)
 //      (asm:10931)
 //
-//  在基类速度之上按爬行状态加权：爬行中若本类型可爬行(Crawls)则 ×4/3，
-//  否则 ×3/2；非爬行则原样返回。
+//  在基类速度之上按**伏地**状态加权（asm 读的是 +6DBh，即 IsProne，不是
+//  爬行字节）：伏地时若本类型可爬行(Crawls, Type+0EBDh) 则 ×4/3，否则
+//  ×3/2；不伏地则原样返回。
+//
+//  注意方向：asm 是**加**不是减 —— 伏地的步兵位移更快（爬行步幅覆盖的
+//  距离更大）。早先按"趴下减速一半"实现时，步兵会慢到永远爬不进射程，
+//  还击回归 run_retaliation_test 因此整条链失败。
 // ============================================================================
 int32 InfantryClass::GetCurrentSpeed() const
 {
     int32 speed = FootClass::GetCurrentSpeed();
 
-    if (this->IsCrawlingNow)
+    if (this->IsProneNow)
     {
         if (this->Type != nullptr && this->Type->Crawls)
             speed += speed / 3;   // ×4/3
@@ -4788,20 +4898,78 @@ bool InfantryClass::TryEnterBuilding()
 
     SetDestination(pBldg->GetCoords());
     ForceMission(Mission::Enter);
+
+    // 观测探针（OPENYR_INF_DBG）：警戒步兵贴向可驻扎建筑。
+    static const bool s_garrDbg = (std::getenv("OPENYR_INF_DBG") != nullptr);
+    if (s_garrDbg)
+        std::fprintf(stderr, "[GARR] frame=%d self=%p -> bld=%s\n",
+                     static_cast<int>(Game::GetCurrentFrame()),
+                     static_cast<void*>(this),
+                     (pBldg->Type->ID[0] != '\0') ? pBldg->Type->ID : "-");
     return true;
+}
+
+// ----------------------------------------------------------------------------
+// 受压制：非致命伤之后进入/维持趴下。
+//
+// asm 依据（InfantryClass_Update → sub_5200B0, 0x5200B0..0x5201DC）：
+//   * 恐慌/压制计数器 +0x6D4 在 InfantryClass_Panic / Fire(Fraidycat) 里被
+//     置 300（0x12C），每帧递减；
+//   * IsProne(+0x6DB) 为真且计数器 < 50 → DoAction(seq_Up) 起立；
+//   * IsProne 为假且计数器 >= 50、且不在部署族序列 → DoAction(seq_Down) 趴下；
+//   * Fearless(+0xEBC) 不递减计数器；Fraidycat(+0xEBF) 被显式排除在趴下之外。
+//
+// 本树把"趴下保持"单独记为 ProneTimer（RulesClass 无 ProneTimer 键，
+//   取 30 帧缺省值）。30 帧的取值是任务约定，不是 asm 常数（原版阈值 50
+//   配 300 帧计数器）。因此计时到 0 即起立，便于行为可测。
+// ----------------------------------------------------------------------------
+void InfantryClass::ApplySuppression(int32 damage)
+{
+    if (!IsAlive())
+        return;
+    if (damage <= 0)
+        return;
+
+    // 类型级豁免：Fearless 永不因压制趴下；Fraidycat 走散射而不是伏地。
+    if (Type != nullptr && (Type->Fearless || Type->Fraidycat))
+        return;
+
+    // asm sub_5200B0：部署族序列（Deploy/Deployed/DeployedFire/DeployedIdle）
+    //   既不进入 seq_Down 也不进入 seq_Up；展开中的单位保持展开。
+    if (IsDeployedNow || IsDeployed_Anim())
+        return;
+
+    ProneTimer = 30;
+    if (!IsProneNow)
+        GoProne();
+
+    // 本帧的血量变化已经消化，下一帧的逐帧对比不要再重复触发。
+    LastHealthObserved = Health;
 }
 
 // ----------------------------------------------------------------------------
 // asm: InfantryClass_Update 的 624240..624322 段
 //
-//  姿态收尾三件事：
-//    1) 活动状态不是"正在进入建筑"(2) 时，把对象标记成 MarkType::Up；
-//    2) "忙"序列（+0x68D）且当前没有动画在播 → 清标记；展开族序列改回
+//  姿态收尾：
+//    1) 识别本帧刚吃过的非致命伤 → 重置 ProneTimer 并趴下；
+//    2) 活动状态不是"正在进入建筑"(2) 时，把对象标记成 MarkType::Up；
+//    3) "忙"序列（+0x68D）且当前没有动画在播 → 清标记；展开族序列改回
 //       DeployedIdle，其余改回 Ready；
-//    3) 趴下计时器（+6C8 起点 / +6D0 时长）到期 → 清掉"保持趴下"标记。
+//    4) 递减 ProneTimer，到 0 且不在移动时起立（asm 的"计数器 < 阈值"分支）；
+//    5) 按姿态切换序列：趴下且移动 → Crawl，趴下不动 → Prone，
+//       站立移动 → Walk（与 WalkLocomotion 的选择一致）。
 // ----------------------------------------------------------------------------
 void InfantryClass::Update_Posture()
 {
+    // ---- 0) 伤害观察 -----------------------------------------------------
+    //   子弹/溅射走 TechnoClass::ReceiveDamage → TakeDamage_Impl，不经过
+    //   InfantryClass::TakeDamage 的虚槽；逐帧血量对比是唯一能覆盖所有
+    //   伤害入口的观测点。
+    if (Health > 0 && LastHealthObserved > 0 && Health < LastHealthObserved)
+        ApplySuppression(LastHealthObserved - Health);
+    if (Health > 0)
+        LastHealthObserved = Health;
+
     // ---- 1) 标记 ---------------------------------------------------------
     if (GetObjectActivityState(GetTarget(), 0, 0) != 2)
         Mark(MarkType::Up);
@@ -4820,9 +4988,40 @@ void InfantryClass::Update_Posture()
     // ---- 3) 趴下计时 -----------------------------------------------------
     if (IsProneNow)
     {
-        const int32 start = static_cast<int32>(PanicTimerVal);
-        if (start > 0 && --PanicTimerVal <= 0)
+        if (ProneTimer > 0)
+            --ProneTimer;
+
+        // 到点且没有在移动才起立：走着的时候保持爬行姿态，停下再站。
+        if (ProneTimer <= 0 && !Is_Moving())
             StandUp();
+    }
+
+    // ---- 4) 姿态序列 -----------------------------------------------------
+    if (!IsDeployedNow && !IsFiringNow && Type != nullptr)
+    {
+        if (IsProneNow)
+            PlayAnim(Is_Moving() ? Sequence::Crawl : Sequence::Prone, false, false);
+        else if (Is_Moving() && CurrentSequence != Sequence::Crawl)
+            PlayAnim(Sequence::Walk, false, false);
+    }
+
+    // ---- 5) 调试探针 -----------------------------------------------------
+    //   OPENYR_INF_DBG=1 时逐帧输出姿态/速度/坐标，供
+    //   tools/run_infantry_state_test.sh 解析。原版无此输出。
+    static const bool s_InfDbg = (std::getenv("OPENYR_INF_DBG") != nullptr);
+    if (s_InfDbg)
+    {
+        const CoordStruct c = GetCoords();
+        const CellStruct cell = CellClass::Coord2Cell(c);
+        std::fprintf(stderr,
+            "[INF] frame=%d self=%p cell=%d,%d prone=%d crawl=%d timer=%d"
+            " speed=%d at=(%d,%d) moving=%d health=%d max=%d\n",
+            static_cast<int>(Game::GetCurrentFrame()),
+            static_cast<void*>(this), cell.X, cell.Y,
+            IsProneNow ? 1 : 0, IsCrawlingNow ? 1 : 0, ProneTimer,
+            GetCurrentSpeed(), c.X, c.Y, Is_Moving() ? 1 : 0,
+            static_cast<int>(Health),
+            static_cast<int>(TechnoType != nullptr ? TechnoType->Strength : 0));
     }
 }
 

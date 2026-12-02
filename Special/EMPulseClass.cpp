@@ -14,6 +14,8 @@
 #include "../Animations/AnimClass.h"
 #include "../Rules/RulesClass.h"
 #include "../Math/Timer.h"
+#include "../Game/GameInit.h"
+#include "../Game/Game.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -33,7 +35,28 @@ EMPulseClass::EMPulseClass()
     , CreateFrame(0) {
 }
 
+// ============================================================================
+// asm: EMPulseClass_DTOR (0x4C53F0) —— 销毁前必定先撤销结界的格子标记：
+//
+//     mov al, GameActive / test al, al / jz  loc_4C540D
+//     call EMPulseClass_EndEffect        ; 撤销半径内的 cfEMP
+//   loc_4C540D:
+//     mov dl,1 / mov ecx,esi / call Detach
+//     vec_EMPulses.erase(this)           ; 摘出全局表
+//
+// 原实现析构为空，脉冲过期被回收时格子上的 cfEMP（CellFlags::EMPPresent）
+// 永远留着 —— 该格之后再也不会被判断为"可通电"，且 End_Effect 成了死代码。
+// EndEffect 里 `mov eax,[esi+28h]` 是**格半径**，中心格在 +24h/+26h；
+// 本工程不存这两个字段，改由 Position/MaxRadius 现算（与 ApplyEMPDisable
+// 的 `(MaxRadius + LeptonsPerCell - 1) / LeptonsPerCell` 同一口径）。
+// ============================================================================
 EMPulseClass::~EMPulseClass() {
+    if (GameActive) {
+        const CellStruct center = CellClass::Coord2Cell(Position);
+        const int32 cellRadius = (MaxRadius + LeptonsPerCell - 1) / LeptonsPerCell;
+        End_Effect(static_cast<int16>(center.X), static_cast<int16>(center.Y),
+                   cellRadius);
+    }
 }
 
 void EMPulseClass::Initialize(const CoordStruct& pos, int32 radius, int32 duration, int32 damage) {
@@ -56,7 +79,14 @@ void EMPulseClass::Initialize(const CoordStruct& pos, int32 radius, int32 durati
 
     // asm: EMPulseClass_CTOR `mov edx, Frame ; mov [esi+2Ch], edx`
     //      —— 记录创建帧，供 UpdateAll / ApplyEffects 判过期。
-    CreateFrame = FrameTimer::GetTime();
+    //
+    // ★ 取 Game::CurrentFrame 而不是 FrameTimer::GetTime()：
+    //   asm 的全局 `Frame` 就是主循环每帧自增的那个（Game/MainLoop.cpp 帧尾
+    //   Game::AdvanceFrame → ++CurrentFrame）。本工程的 FrameTimer::CurrentFrame
+    //   只在 Game_Update_Frame() 里同步，而该函数不在主循环路径上（主循环只调
+    //   Game::AdvanceFrame），所以 FrameTimer 的读数是冻结的 —— 用它判过期会让
+    //   EMP 永远不过期（自测：脉冲存活 200 帧不消失）。改用真实帧号后与 asm 一致。
+    CreateFrame = Game::CurrentFrame;
 }
 
 // ============================================================================
@@ -73,7 +103,7 @@ void EMPulseClass::Update() {
     // asm: mov edx,[ecx+30h] (Duration) ; mov eax,[ecx+2Ch] (CreateFrame)
     //      add edx,eax ; mov eax,Frame (global) ; cmp eax,edx ; jl loc_4C54D2
     const int32 expiry = CreateFrame + Duration;
-    if (FrameTimer::GetTime() >= expiry) {
+    if (Game::CurrentFrame >= expiry) {
         // asm: vt[+20h](1) —— 标量删除；此处标记为不活跃（由管理器回收）。
         IsActive = false;
         return;
@@ -344,9 +374,14 @@ EMPulseManagerClass* EMPulseManagerClass::GetInstance() {
 int32 EMPulseManagerClass::CreateEMPulse(const CoordStruct& pos, int32 radius, int32 duration, int32 damage) {
     for (int32 i = 0; i < MAX_EMPULSES; ++i) {
         if (Pulses[i] == nullptr || !Pulses[i]->IsActive) {
-            if (Pulses[i] == nullptr) {
-                Pulses[i] = new EMPulseClass();
+            // 到期未回收的旧脉冲先删掉：它的析构要撤销格子 cfEMP，
+            // 直接 Initialize 复用会把那批格子永久留在"通电"状态；
+            // 同时避免 ActiveCount 在复用槽位上重复累加。
+            if (Pulses[i] != nullptr) {
+                delete Pulses[i];
+                Pulses[i] = nullptr;
             }
+            Pulses[i] = new EMPulseClass();
             Pulses[i]->Initialize(pos, radius, duration, damage);
             ++ActiveCount;
             return i;
@@ -375,12 +410,18 @@ void EMPulseManagerClass::RemoveAllPulses() {
     ActiveCount = 0;
 }
 
+// ============================================================================
+// 管理器侧的逐帧入口（asm: EMPulseClass_UpdateAll，0x4C54A0 的调用点
+//   LogicClass_Update+646 `call EMPulseClass_UpdateAll`）。
+//
+// 原实现自己写了一份"遍历+Update"循环，而 EMPulseClass::UpdateAll() 里还有
+// 另一份同名逻辑，两份都不判过期回收：死脉冲常驻槽位、ActiveCount 只增不减、
+// 析构不跑 → 格子 cfEMP 不撤销。
+// 现在把唯一实现放到 EMPulseClass::UpdateAll()（与 asm 函数同名、同序），
+// 这里只转调，杜绝两份判定各自漂移。
+// ============================================================================
 void EMPulseManagerClass::UpdateAllPulses() {
-    for (int32 i = 0; i < MAX_EMPULSES; ++i) {
-        if (Pulses[i] && Pulses[i]->IsActive) {
-            Pulses[i]->Update();
-        }
-    }
+    EMPulseClass::UpdateAll();
 }
 
 void EMPulseManagerClass::RenderAllEffects(BlitterClass* blitter, DSurface* surface) {
@@ -1375,8 +1416,20 @@ int32 EMPulseClass::GetAbstractDerivationID() const
 
 // ============================================================================
 // asm: EMPulseClass_UpdateAll (0x4C54A0)
-//   逆序遍历 vec_EMPulses：if (Frame >= [ecx+30h] + [ecx+2Ch]) vt[+20h](1) 销毁。
-//   OpenYR 以管理器池等价：过期者标记不活跃并释放。
+//
+//   mov eax, vec_EMPulses.length / lea esi,[eax-1]        ; 倒序
+// loc_4C54AD:
+//   mov ecx,[edx+esi*4] ; mov edx,[ecx+30h] ; mov eax,[ecx+2Ch]
+//   add edx,eax                                           ; CreateFrame + Duration
+//   cmp Frame,edx / jl  skip                              ; 未到期：什么都不做
+//   push 1 / call [eax+20h]                               ; 到期：标量删除
+//   dec esi / jns loc_4C54AD
+//
+// 本函数是这条环路的唯一实现：EMPulseManagerClass::UpdateAllPulses() 转调它。
+// 与 asm 的差异只有一处 —— asm 的视觉层由 Tactical 读取脉冲对象绘制，本工程
+// 把"扩张/脉冲环/透明度"收在 EMPulseClass::Update() 里，所以每帧还要先跑一次
+// Update；到期判定（Frame >= CreateFrame + Duration）与删除仍按 asm 逐句对应。
+// 删除走 RemoveEMPulse → ~EMPulseClass → End_Effect（撤销格子 cfEMP）。
 // ============================================================================
 void EMPulseClass::UpdateAll()
 {
@@ -1384,17 +1437,21 @@ void EMPulseClass::UpdateAll()
     if (mgr == nullptr)
         return;
 
-    const int32 now = FrameTimer::GetTime();
-    for (int32 i = MAX_EMPULSES - 1; i >= 0; --i)
+    for (int32 i = MAX_EMPULSES - 1; i >= 0; --i)     // asm: 倒序 dec esi / jns
     {
         EMPulseClass* p = mgr->Pulses[i];
-        if (p == nullptr || !p->IsActive)
+        if (p == nullptr)
             continue;
 
-        // asm: edx = [ecx+30h](Duration) + [ecx+2Ch](CreateFrame) ; cmp Frame,edx
-        const int32 expiry = p->CreateFrame + p->Duration;
-        if (now >= expiry)
-            mgr->RemoveEMPulse(i);       // asm: vt[+20h](1) 标量删除
+        if (!p->IsActive) {                           // 上一帧已到期但还没回收
+            mgr->RemoveEMPulse(i);
+            continue;
+        }
+
+        p->Update();                                  // 推进扩张/脉冲环/淡出
+        if (!p->IsActive) {                           // 本帧到期 → asm vt[+20h](1)
+            mgr->RemoveEMPulse(i);
+        }
     }
 }
 
@@ -1429,7 +1486,7 @@ void EMPulseClass::ApplyEffects(int32 a2)
 {
     // asm: mov eax,[ebx+2Ch] ; mov edx,[ebx+30h] ; add eax,edx ; cmp eax,Frame
     //      jle loc_4C58AF (return)
-    if (FrameTimer::GetTime() >= CreateFrame + Duration)
+    if (Game::CurrentFrame >= CreateFrame + Duration)
         return;
 
     const int32 r = Radius;

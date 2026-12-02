@@ -10,6 +10,7 @@
 #include "../Abstract/UnitClass.h"
 #include "../Abstract/AircraftClass.h"
 #include "../Abstract/BuildingClass.h"
+#include "../Abstract/BuildingTypeClass.h"
 #include "../Animations/AnimClass.h"
 #include "../Animations/AnimTypeClass.h"
 #include "../Combat/WarheadTypeClass.h"
@@ -22,8 +23,10 @@
 #include "../Rules/RulesClass.h"
 #include "../Game/Game.h"
 #include "../IO/CRC.h"
+#include "../Special/SpecialEffects.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -594,8 +597,6 @@ bool SuperClass::AI(bool isPlayer) {
     if (SpecialSoundDuration == 0) {
         SpecialSoundDuration = -1;
         // asm: Sound_Effect(Type->SpecialSound, &SpecialSoundCoords, 0).
-        // The OpenYR sound layer is not yet wired here; the timer bookkeeping
-        // is preserved so the announcement fires exactly once.
     }
 
     // 2. detach a finished placement animation (asm gap_66).
@@ -609,19 +610,33 @@ bool SuperClass::AI(bool isPlayer) {
         return false;
     }
 
-    // 4. a fully charged charge-drain weapon with nothing to announce idles.
-    if (IsReady_ && Type != nullptr && Type->UseChargeDrain) {
-        return false;
-    }
-
-    // 5. suspended weapons do not advance.
+    // 4. suspended weapons do not advance.
     if (IsSuspended) {
         return false;
     }
 
-    // 6. recharge countdown.  RechargeTimer < 0 means the timer never started.
+    // 5. 发射/生效中的状态机。
+    //
+    //    此前 AI 只处理充能，Launch() 之后 State 停在 Firing/Active 就永远
+    //    不再推进（闪电风暴不落雷、铁幕不结束、充能也不复位）。原版
+    //    SuperClass::AI 的同一遍里会分派到各类型自己的 Firing/Active 段，
+    //    这里补齐：这两段跑完即返回，不与充能倒计时重叠（发射期间不充能）。
+    if (State == SWState::Firing) {
+        UpdateFiring();
+        return true;
+    }
+    if (State == SWState::Active) {
+        UpdateActive();
+        return true;
+    }
+
+    // 6. a fully charged charge-drain weapon with nothing to announce idles.
+    if (IsReady_ && Type != nullptr && Type->UseChargeDrain) {
+        return false;
+    }
+
+    // 7. recharge countdown.  RechargeTimer < 0 means the timer never started.
     if (RechargeTimer < 0) {
-        // Not started charging yet: nothing to do unless a tier was cached.
         if (ReadinessFrame == -1) {
             return false;
         }
@@ -629,30 +644,64 @@ bool SuperClass::AI(bool isPlayer) {
         return true;
     }
 
-    // Still charging: report whether the cameo tier changed this frame.
+    // 8. ★ 每帧推进充能。这是原本缺失的一步：AI 只比较 Anim_Stage，
+    //    RechargeTimer 永远不会减少，于是超武永远停在初值。
+    //    charge-drain 型（力场）在充能途中按帧扣钱（同 UpdateRecharge 的语义）。
     if (RechargeTimer > 0) {
-        const int32 stage = Anim_Stage();
-        if (stage != ReadinessFrame) {
-            ReadinessFrame = stage;
-            return true;
+        if (Type != nullptr && Type->UseChargeDrain && Owner != nullptr) {
+            Owner->Credits -= ChargeDrain;
+            if (Owner->Credits < 0) {
+                Owner->Credits = 0;
+            }
         }
-        return false;
+
+        --RechargeTimer;
+
+        static const bool kSwDbg = (std::getenv("OPENYR_SW_DBG") != nullptr);
+        if (kSwDbg && (RechargeTimer % 60) == 0) {
+            std::fprintf(stderr,
+                         "[SW] type=%s owner=%s charge_left=%d/%d state=%d ready=%d\n",
+                         (Type != nullptr && Type->ID[0]) ? Type->ID : "?",
+                         (Owner != nullptr && Owner->Type != nullptr) ? Owner->Type->ID : "?",
+                         (int)RechargeTimer, (int)GetRechargeTime(),
+                         (int)State, (int)IsReady_);
+        }
+
+        if (RechargeTimer > 0) {
+            // Still charging: report whether the cameo tier changed this frame.
+            const int32 stage = Anim_Stage();
+            if (stage != ReadinessFrame) {
+                ReadinessFrame = stage;
+                return true;
+            }
+            return false;
+        }
+        // 计时刚归零：落到下面的"就绪"分支，只播报一次。
     }
 
-    // Charged.
+    // 9. Charged.  只在这一帧做"就绪"跃迁与播报，之后每帧返回 false，
+    //    避免每帧重放 EVA / 重复刷闪。
+    const bool wasReady = (State == SWState::Ready) && IsReady_;
     IsReady_ = true;
+
     if (Type != nullptr && Type->UseChargeDrain) {
         if (CameoChargeState == 2) {
             CameoChargeState = 0;
             RechargeTimer = GetRechargeTime();
             return true;
         }
-        CameoChargeState = 1;
-        IsReady_ = true;
-        return true;
+        if (CameoChargeState != 1) {
+            CameoChargeState = 1;
+            return true;
+        }
+        return false;
     }
 
-    // Normal (non-drain) completion: announce for the player's house.
+    if (wasReady) {
+        return false;
+    }
+
+    State = SWState::Ready;
     if (isPlayer) {
         OnReady();
     }
@@ -827,7 +876,9 @@ bool SuperClass::IsAvailable() const {
     if (!Type || !Owner) return false;
     if (IsSuspended) return false;
     if (Type->IsOneTime && IsAlreadyActivated) return false;
-    if (Type->IsPowered && Owner->PowerOutput < Owner->PowerDrain) return false;
+    // asm: SuperClass_IsPowered 返回 Type->IsPowered；HouseClass_CheckSWs
+    //   就是用这个判据决定是否要暂停/恢复充能。
+    if (GetIsPowered() && Owner->PowerOutput < Owner->PowerDrain) return false;
     if (Type->RequiresBuilding() && !CheckAuxBuildings()) return false;
     return RechargeTimer <= 0;
 }
@@ -1086,27 +1137,33 @@ void SuperClass::DetonateNuke() {
 void SuperClass::LaunchIronCurtain() {
     if (!Type || !Owner) return;
 
-    // Apply IronCurtain effect to all of owner's units in range
-    int32 radius = 5; // default radius in cells
-    CellStruct ownerCell = CoordMath::CoordToCell(TargetCoord);
+    // 施放中心：Launch() 已把目标格折算成世界坐标。
+    const CoordStruct center = TargetCoord;
 
-    // Find all owned objects in range and apply invulnerability
-    for (int32 i = 0; i < MAX_HOUSES; ++i) {
-        if (HouseClass::GetHouseByIndex(i) != Owner) continue;
-        // Iterate owner's techno objects
-        // for each techno in range:
-        //   techno->SetIronCurtained(true, Type->ChronoSphereDuration);
-    }
+    // 时长取 [General] IronCurtainDuration —— 与脚本侧
+    // ActionClass::FireIronCurtain（SW/ActionClass.cpp）同一个来源。
+    // 规则未加载或读到 0 时退回 750 帧（UnitClass.cpp:75 建模的同名默认值）。
+    int32 frames = (RulesClass::Instance != nullptr)
+                 ? RulesClass::Instance->IronCurtainDuration : 0;
+    if (frames <= 0)
+        frames = 750;
 
-    // Create activation animation
-    if (Type->SWAnim) {
-        AnimClass* anim = new AnimClass(Type->SWAnim, TargetCoord, 0, 1, 0x600, 0, false);
-        anim->Owner = Owner;
-    }
+    // 半径：原版铁幕固定 3 格（RulesClass 只解析了 ForceShieldRadius，
+    // 没有 IronCurtainRadius 项）。对范围内敌我单位一律生效 —— 铁幕不是
+    // "只罩自己人"的护盾，这一点与力场（ForceShield）不同。
+    const int32 cellRadius = 3;
+    Apply_Iron_Curtain_At(center, cellRadius, frames);
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // 施放动画：asm 取 Rules+348h（[General] IronCurtainInvokeAnim）；
+    // 类型自带的 SWAnim 作兜底。
+    AnimTypeClass* pInvoke = (RulesClass::Instance != nullptr)
+                           ? RulesClass::Instance->IronCurtainInvokeAnim : nullptr;
+    if (pInvoke == nullptr)
+        pInvoke = Type->SWAnim;
+    if (pInvoke != nullptr) {
+        AnimClass* anim = new AnimClass(pInvoke, center, 0, 1, 0x600, 0, false);
+        if (anim != nullptr)
+            anim->Owner = Owner;
     }
 
     State = SWState::Active;
@@ -1183,8 +1240,9 @@ void SuperClass::UpdateLightningStormFiring() {
     if (LightningTimer > 0) {
         --LightningTimer;
 
-        // Check if it's time to strike
-        if (LightningTimer % Type->LightningHitDelay == 0) {
+        // LightningHitDelay 是规则项，未配置时为 0 —— 直接取模会除零崩溃。
+        const int32 hitDelay = (Type->LightningHitDelay > 0) ? Type->LightningHitDelay : 1;
+        if (LightningTimer % hitDelay == 0) {
             DoLightningStrike();
         }
     } else {
@@ -1197,7 +1255,8 @@ void SuperClass::UpdateLightningStormActive() {
     if (LightningTimer > 0) {
         --LightningTimer;
 
-        if (LightningTimer % Type->LightningHitDelay == 0) {
+        const int32 hitDelay = (Type->LightningHitDelay > 0) ? Type->LightningHitDelay : 1;
+        if (LightningTimer % hitDelay == 0) {
             DoLightningStrike();
         }
     } else {
@@ -1210,33 +1269,40 @@ void SuperClass::DoLightningStrike() {
 
     ++LightningStrikeCount;
 
-    // Calculate strike position with scatter
-    int32 scatterX = (std::rand() % (Type->LightningCellSpread * 2 + 1)) - Type->LightningCellSpread;
-    int32 scatterY = (std::rand() % (Type->LightningCellSpread * 2 + 1)) - Type->LightningCellSpread;
+    // 落点抖动：以 LightningCellSpread 为半径随机偏一格，另外叠一个缓慢
+    // 迁移的 LightningScatter 偏移（原版每 LightningScatterDelay 次落雷
+    // 换一次方向）。两个周期项都可能为 0，逐个防除零。
+    const int32 spread = (Type->LightningCellSpread > 0) ? Type->LightningCellSpread : 0;
+    int32 scatterX = 0;
+    int32 scatterY = 0;
+    if (spread > 0) {
+        scatterX = (std::rand() % (spread * 2 + 1)) - spread;
+        scatterY = (std::rand() % (spread * 2 + 1)) - spread;
+    }
+
+    if (Type->LightningScatterDelay > 0
+        && LightningStrikeCount % Type->LightningScatterDelay == 0) {
+        LightningScatter.X = static_cast<int16>((std::rand() % 5) - 2);
+        LightningScatter.Y = static_cast<int16>((std::rand() % 5) - 2);
+    }
 
     CellStruct strikeCell(
-        TargetCell.X + scatterX + LightningScatter.X,
-        TargetCell.Y + scatterY + LightningScatter.Y
+        static_cast<int16>(TargetCell.X + scatterX + LightningScatter.X),
+        static_cast<int16>(TargetCell.Y + scatterY + LightningScatter.Y)
     );
 
-    // Change scatter direction occasionally
-    if (LightningStrikeCount % Type->LightningScatterDelay == 0) {
-        LightningScatter.X = (std::rand() % 5) - 2;
-        LightningScatter.Y = (std::rand() % 5) - 2;
-    }
-
-    CoordStruct strikeCoord = CoordMath::CellToCoord(strikeCell);
-
-    // Create lightning bolt animation
-    AnimTypeClass* lightningAnim = AnimTypeClass::Find("LIGHTNING");
-    if (lightningAnim) {
-        new AnimClass(lightningAnim, strikeCoord, 0, 1, 0x600, 0, false);
-    }
-
-    // Apply damage
-    if (Type->LightningWarhead && Type->LightningDamage > 0) {
-        // MapClass::DamageArea(strikeCoord, Type->LightningDamage, Type->LightningRadius,
-        //     Type->LightningWarhead, Owner, true);
+    // 伤害：优先走本类型自己的 [Lightning] 伤害/弹头；类型没配时退回静态
+    // 入口 LightningStorm_Strike —— 那里按 Rules->WeatherConBolts 生成雷电动画，
+    // 并以 Rules 的 LightningDamage/Warhead 结算（该函数是真实现，不是空壳）。
+    if (Type->LightningDamage > 0 && Type->LightningWarhead != nullptr) {
+        const CoordStruct strikeCoord = CoordMath::CellToCoord(strikeCell);
+        DamageArea::ApplyCellDamage(strikeCoord, Type->LightningDamage,
+                                    nullptr, Type->LightningWarhead,
+                                    true, Owner);
+        // 仍然补一道雷电动画，避免只有伤害没有视觉。
+        SuperClass::LightningStorm_Strike(strikeCell);
+    } else {
+        SuperClass::LightningStorm_Strike(strikeCell);
     }
 }
 
@@ -1811,6 +1877,150 @@ void SuperClass::Revoke() {
     IsGranted = false;
     State = SWState::Idle;
     IsReady_ = false;
+}
+
+// ============================================================================
+// Enable / Remove / Sync_House_SuperWeapons
+// ============================================================================
+
+// asm: void __thiscall SuperClass::Enable(SuperClass *, int, int, int)
+//
+// 置"本超武存在（已授予）"字节 +0x6D。首次启用时把充能计时器起跑。
+// 原版还把 arg4 / arg8 写进 +0x44 / +0x48 两个未定名槽；这两个参数的语义
+// 在 asm 里没有可读证据（该函数无符号），本树不落值，记为待定项。
+void SuperClass::Enable(int32 quantity, int32 arg4, int32 arg8)
+{
+    (void)arg4;
+    (void)arg8;
+
+    if (Type == nullptr)
+        return;
+
+    if (quantity > 0)
+        IsGranted = true;
+
+    IsDonated_ = true;
+
+    // 计时器尚未起跑（-1）时，从本类型的名义充能时间开始。
+    if (RechargeTimer < 0)
+        RechargeTimer = GetRechargeTime();
+
+    if (Owner != nullptr && Owner->SuperWeapons != nullptr) {
+        bool found = false;
+        for (int32 i = 0; i < Owner->SuperWeapons->Count; ++i) {
+            if ((*Owner->SuperWeapons)[i] == this) {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            Owner->SuperWeapons->Add(this);
+    }
+}
+
+// asm: char __thiscall SuperClass::Remove(SuperClass *this)
+//
+// 清 +0x6D（存在字节）、撤销就绪态，并从所属阵营的表里摘除。
+bool SuperClass::Remove()
+{
+    if (!IsDonated_)
+        return false;
+
+    IsDonated_ = false;
+    IsReady_ = false;
+    State = SWState::Idle;
+
+    if (Owner != nullptr && Owner->SuperWeapons != nullptr) {
+        for (int32 i = 0; i < Owner->SuperWeapons->Count; ++i) {
+            if ((*Owner->SuperWeapons)[i] == this) {
+                Owner->SuperWeapons->Remove(i);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+namespace {
+
+// 该阵营是否有"建成且在线的超武建筑"授予这一型超武。
+// BuildingTypeClass::SuperWeapon / SuperWeapon2 是 SuperWeaponTypeClass 注册表
+// 的下标（Abstract/BuildingTypeClass.h:187-196），用 FindByIndex 解出指针再比。
+bool House_Has_Superweapon_Building(HouseClass* pHouse, SuperWeaponTypeClass* pType)
+{
+    if (pHouse == nullptr || pType == nullptr)
+        return false;
+
+    for (int32 i = 0; i < pHouse->OwnedBuildings.Count; ++i) {
+        BuildingClass* pB = pHouse->OwnedBuildings[i];
+        if (pB == nullptr || pB->Type == nullptr)
+            continue;
+        if (pB->IsDead() || !pB->IsOnline || !pB->IsConstructed)
+            continue;
+
+        if (pB->Type->HasSuperWeapon
+            && SuperWeaponTypeClass::FindByIndex(pB->Type->SuperWeapon) == pType)
+            return true;
+        if (pB->Type->HasSuperWeapon2
+            && SuperWeaponTypeClass::FindByIndex(pB->Type->SuperWeapon2) == pType)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// ============================================================================
+// SuperClass::Sync_House_SuperWeapons
+//
+// 背景：本树此前**从未创建过 SuperClass 实例**（HouseClass::SuperWeapons 恒为
+// null，GameInit 的 Init_SuperWeapons 是空函数），因此 UpdateSWs 一进门就
+// 短路返回，整套超武等于不存在。
+//
+// 这里做两件事，且都只写公开字段、不改任何类的成员布局：
+//   1. 每个阵营第一次到达时，按 SuperWeaponTypeClass 注册表懒建实例表
+//      （每型一个，初始处于 Donated=false 的休眠态 —— 休眠态下 AI() 第 3 段
+//       直接返回，未拥有对应建筑的阵营不会白充能）。
+//   2. 把"建成在线"的超武建筑对应的实例 Enable()。
+//
+// 未做：建筑被摧毁时不回收（原版保留已充能的进度，只禁止发射）；
+//       AI 阵营的主动发射（Update_AI_TryFireSW）另有链路，不在本轮。
+// ============================================================================
+void SuperClass::Sync_House_SuperWeapons()
+{
+    if (SuperWeaponTypeClass::Array == nullptr || SuperWeaponTypeClass::Array->Count <= 0)
+        return;   // 规则还没加载完
+
+    for (int32 h = 0; h < HouseClass::ArrayCount; ++h) {
+        HouseClass* pHouse = HouseClass::Array[h];
+        if (pHouse == nullptr || pHouse->IsDeadObject)
+            continue;
+
+        if (pHouse->SuperWeapons == nullptr) {
+            pHouse->SuperWeapons = new DynamicVectorClass<SuperClass*>();
+            for (int32 t = 0; t < SuperWeaponTypeClass::Array->Count; ++t) {
+                SuperWeaponTypeClass* pType = (*SuperWeaponTypeClass::Array)[t];
+                if (pType == nullptr || pType->Type == SuperWeaponType::None)
+                    continue;
+                if (FindByOwner(pHouse, pType->Type) != nullptr)
+                    continue;
+
+                SuperClass* pNew = new SuperClass(pType, pHouse);
+                if (pNew != nullptr)
+                    pHouse->SuperWeapons->Add(pNew);
+            }
+        }
+
+        for (int32 i = 0; i < pHouse->SuperWeapons->Count; ++i) {
+            SuperClass* pSW = (*pHouse->SuperWeapons)[i];
+            if (pSW == nullptr || pSW->Type == nullptr)
+                continue;
+            if (pSW->Donated())
+                continue;
+            if (House_Has_Superweapon_Building(pHouse, pSW->Type))
+                pSW->Enable(1, 0, 0);
+        }
+    }
 }
 
 // ============================================================================

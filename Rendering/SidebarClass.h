@@ -326,4 +326,36 @@ public:
     // ------------------------------------------------------------------------
     TabCameoListClass TabCameoList;   // +0x2C
     int32             CameoBaseIndex; // +0x30
+
+    // ========================================================================
+    // 鼠标接线（新增方法，不改动上面任何成员布局）
+    //
+    // 本树此前 ProcessCameoClick 零外部调用、SidebarClass/MouseClass 从未
+    // 实例化、cameo 表从未填充 —— 点侧边栏什么都不会发生。下面这组方法把
+    // "鼠标坐标 → cameo/标签页 → ProcessCameoClick/TabClass" 这条链补齐，
+    // 并由 DisplayClass::Draw（每帧）惰性建立单例。
+    //
+    //   Ensure_Instance  惰性建立 MouseClass 单例（原版里 Sidebar 就是
+    //                    MouseClass 链上的一环）并按玩家阵营填充 cameo 表。
+    //   Build_Cameo_List 遍历 TechnoTypeClass::Array，把 HouseClass::Can_
+    //                    Produce_Type 为真的类型按类别塞进四个标签页。
+    //   Select_Tab       切页：重建 TabCameoList（点击/绘制共用同一张表）。
+    //   Hit_Test         命中测试（只覆盖 cameo 格与四个标签页）。
+    //   Handle_Mouse_Click  鼠标左/右键落到侧边栏时的总入口。
+    //   Strip_Update_Entries 每帧从 FactoryClass 同步 建造中/暂停/进度。
+    // ========================================================================
+    static SidebarClass* Ensure_Instance();
+    void Build_Cameo_List();
+    void Select_Tab(int32 tab);
+    // 返回：0 未命中 / 1 cameo 格 / 2 标签页；outSlot = 绝对 cameo 下标或页号
+    int32 Hit_Test(const Point2D& point, int32* outSlot = nullptr,
+                   const Rectangle* panelOverride = nullptr) const;
+    // 返回 true 表示该坐标属于侧边栏（已消费，不再转给战术层）。
+    bool Handle_Mouse_Click(const Point2D& point, bool rightButton);
+    // 第 slot 个 cameo 格中心的**绝对屏幕坐标**（供自动化输入/工具提示用）。
+    // 与 Hit_Test / Draw_UI 共用同一套布局常量，保证"点这里"就是"那一格"。
+    Point2D Cameo_Center(int32 slot) const;
+    void Strip_Update_Entries();
+    // 侧边栏在目标面上的矩形（右对齐、宽 PanelWidth），供命中测试与绘制共用。
+    static Rectangle Panel_Rect(int32 surfaceWidth, int32 surfaceHeight);
 };

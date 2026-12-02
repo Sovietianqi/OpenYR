@@ -508,7 +508,29 @@ bool AITriggerTypeClass::ConditionMet(HouseClass* CallingHouse, HouseClass* Targ
     if (difficulty == 1 && !Enabled_Normal) return false;
     if (difficulty == 2 && !Enabled_Hard) return false;
 
-    // 技术等级门槛：触发类型 techLevel > 本房 techLevel → 失败。
+    // ── 归属门（asm 0x41E855 .. 0x41E8D7）────────────────────────────────
+    //   asm: mov eax,[Team+0A0h] / test / jz 失败           ; ownerHouseType
+    //        cmp eax,2 / jz 通过                             ; 2 = Any
+    //        cmp eax,1 / jnz 通过                            ; 非 Single 放行
+    //        House->Type->[0B8h] vs [Team+0A8h] 不等则失败    ; Single 比对
+    //   Team1 为空时 asm 在 41E754 直接返回假（无条件可编队）。
+    if (Team1 == nullptr) return false;
+    if (OwnerHouseType == AITriggerHouseType::None) return false;
+    if (OwnerHouseType == AITriggerHouseType::Single) {
+        if (!OwnerHouseIndexMatches(CallingHouse)) return false;
+    }
+
+    //   asm 0x41E88D .. 0x41E8C0：sideType(+0xAC) 1/2/3 分别要求本房的
+    //   SideIndex == 0/1/2；0 表示不限。
+    if (SideIndex >= 1 && SideIndex <= 3) {
+        if (CallingHouse->Type == nullptr
+            || CallingHouse->Type->SideIndex != SideIndex - 1) {
+            return false;
+        }
+    }
+
+    // 技术等级门槛（asm: [Team+0B0h] vs [House+1D4h]）：
+    // 触发类型 techLevel > 本房 techLevel → 失败。
     if (TechLevel > CallingHouse->TechLevel) return false;
 
     // ── 条件分派（asm 0x41E8F0 .. 0x41E9E1）─────────────────────────────
@@ -852,8 +874,12 @@ double AITriggerTypeClass::GetSelectionProbability() const {
     return 1.0 - normalized;
 }
 
+// asm 0x41E86F: `mov edx,[House+34h]`（House->Type）/ `mov eax,[edx+0B8h]`
+//   （HouseType->ArrayIndex）与 `[Team+0A8h]`（HouseIndex）比较。HouseIndex
+//   存的是**房屋类型**下标，不是运行期 HouseClass 的下标。
 bool AITriggerTypeClass::OwnerHouseIndexMatches(HouseClass* pHouse) const {
-    return pHouse && pHouse->ArrayIndex == HouseIndex;
+    if (pHouse == nullptr || pHouse->Type == nullptr) return false;
+    return pHouse->Type->ArrayIndex == HouseIndex;
 }
 
 // ---------------------------------------------------------------------------

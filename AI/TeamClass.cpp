@@ -297,6 +297,20 @@ TeamClass::TeamClass(TeamTypeClass* pType, HouseClass* pOwner, int32 nFlags) noe
     //   TeamTypeClass_CreateTeam 新建的队伍都不会被 LogicClass_Update
     //   的 Team 循环（asm L751785）驱动，等于「建了但不动」。
     //   幂等：重复登记会被跳过（同一指针只保留一份）。
+    //
+    //   ★ vec_Teams 自身的分配（asm:1526848 里 `cmp vec_Teams.length, eax`
+    //   之前的懒扩容路径）：原版 vec_Teams 是进程级全局容器，随第一次
+    //   成军自动建立。本树此前把 `TeamClass::Array` 声明成 nullptr 却**没有
+    //   任何一处给它分配**，于是所有 `if (TeamClass::Array != nullptr)`
+    //   的读方（LogicClass 第 7 步的驱动循环、TeamTypeClass::FindFirstInstance、
+    //   HouseClass::Pick_Offensive_SWTarget_AtWaypoint、DestroyAllInstances…）
+    //   全部静默短路：队伍被 new 出来却从不登记、从不 Update、也从不析构。
+    //   实测 AI 房 3000 帧堆出 51 个单位、一次进攻都不发起，根因即此。
+    //   与项目其余全局表（TagClass::Array / AITeamClass::Array）一致，
+    //   用进程级 new，不回收。
+    if (TeamClass::Array == nullptr) {
+        TeamClass::Array = new DynamicVectorClass<TeamClass*>();
+    }
     if (TeamClass::Array != nullptr) {
         bool alreadyListed = false;
         for (int32 i = 0; i < TeamClass::Array->Count; ++i) {
@@ -375,6 +389,16 @@ TeamClass::~TeamClass() {
 //   8. 自杀队脚本结束时整体消失。
 // =============================================================================
 void TeamClass::Update() {
+    // 测试隔离开关（OPENYR_NO_TEAMS=1）：把队伍逐帧逻辑整体停掉。
+    //   伤害结算 / 自愈 / 步兵姿态这类确定性测试的场景是自己摆的靶子，
+    //   与 AI 成军无关；但队伍一旦活动，就会从全局单位表里招人、改成员的
+    //   mission，并消耗 NonCriticalRandomNumber 序列 —— 于是那些按具体
+    //   数值断言的用例会被无关系统带偏。这与 OPENYR_NO_SELFHEAL /
+    //   OPENYR_NO_INSTANCE_FILL 是同一类诊断开关。
+    static const bool s_noTeams = (std::getenv("OPENYR_NO_TEAMS") != nullptr);
+    if (s_noTeams)
+        return;
+
     const int32 frame = Game::CurrentFrame;
 
     // ---- 0. 已解散：本帧不做任何事 -----------------------------------------
@@ -526,10 +550,15 @@ void TeamClass::Update() {
         ActionExecuted = false;
         if (Script) {
             Script->StepToNextLine();
+
+            // asm 1528047: 推页后调 AIScriptClass_NotLastAction；只有"还有下一
+            // 行"时才 Assign_Mission_Target(0) 并清 PrevTarget。末行保留目标，
+            // 否则队伍最后一条攻击/移动命令会被立刻抹掉。
+            if (Script->Not_Last_Action()) {
+                AssignTargetToAll(nullptr);
+                PrevTarget = nullptr;
+            }
         }
-        // 脚本推进后，若处于"非末行"，清空当前目标。
-        AssignTargetToAll(nullptr);
-        PrevTarget = nullptr;
     } else if (PrevTarget == nullptr) {
         // 无新脚本动作时保留上一目标。
         PrevTarget = ITarget;
@@ -2468,8 +2497,16 @@ bool TeamClass::SearchForRecruit(int32 idx)
     if (slotNeed <= TeamCounts[idx])
         return false;
 
-    // 集结点：以本队当前编队的中心作为挑选基准。
-    const CoordStruct rally = ComputeFormationCenter();
+    // 集结点：asm 1531261 先取本类型的 Waypoint（Scenario_GetWaypointCoords），
+    //   未挂钩时才回落到"队伍当前编队中心"。原版用 FindWaypoint 的 fallback
+    //   参数承载回落值，此处等价实现。
+    CoordStruct rally = ComputeFormationCenter();
+    if (Type != nullptr && Type->Waypoint != -1)
+    {
+        CellStruct rallyCell = Math::CoordToCell(rally);
+        Type->FindWaypoint(&rallyCell);
+        rally = Math::CellToCoord(rallyCell);
+    }
 
     const int32 group      = (Type != nullptr) ? Type->Get_Group() : -1;
     const bool  bRecruiter = (Type != nullptr) ? Type->Is_Recruiter() : false;

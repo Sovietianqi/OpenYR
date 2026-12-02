@@ -10,6 +10,7 @@
 #include "../AI/TagClass.h"
 #include "../Combat/WarheadTypeClass.h"
 #include "../Abstract/InfantryClass.h"
+#include "../Abstract/TechnoTypeClass.h"
 
 // ============================================================================
 // DriveLocomotionClass - Vehicle driving locomotion.
@@ -49,6 +50,19 @@ std::unordered_map<const DriveLocomotionClass*, VehicleCellRecord>& VehicleCells
     static std::unordered_map<const DriveLocomotionClass*, VehicleCellRecord> table;
     return table;
 }
+
+// 预约表里的稳定单位编号：每个移动器构造时取一个，析构前不回收。
+//   不用指针值：指针会被复用，两个先后存在的移动器可能拿到同一编号，
+//   旧预约就会"看起来是自己的"而永远不被清掉。
+int32 AllocPathUnitId()
+{
+    static int32 next = 1;
+    return next++;
+}
+
+// 两次路径求解之间的最小间隔（帧）。追击/阻挡重算都受它约束，
+// 保证"30 帧内换路"的同时不会每帧跑一次 A*。
+constexpr int32 kPathRepathCooldownFrames = 6;
 
 // 对象是否已挂在本格的地面链上。
 bool OnGroundChain(CellClass* pCell, ObjectClass* pObj)
@@ -90,6 +104,12 @@ DriveLocomotionClass::DriveLocomotionClass()
     , CurrentFacing(0)
     , TargetFacing(0)
     , RotationSpeed(8)
+    , PathFinalDestination(0, 0, 0)
+    , PathGoalCell(-1, -1)
+    , PathUnitId(AllocPathUnitId())
+    , PathStallFrames(0)
+    , PathRepathCooldown(0)
+    , PathLastCell(-1, -1)
 {
     Speed = 128;
 }
@@ -99,6 +119,7 @@ DriveLocomotionClass::~DriveLocomotionClass()
     // 移动器没了就没人能再维护这格登记：先把载体从它最后登记的格子上摘掉，
     //   否则格子链上会留一个指向"再也走不动"的载体的条目，步兵绕路绕到死。
     ReleaseCellOccupation();
+    Release_Path_Reservation();
 
     if (Piggybackee) {
         Piggybackee = nullptr;
@@ -160,18 +181,249 @@ void DriveLocomotionClass::Move_To(CoordStruct to)
         IsMoving    = false;
         IsRotating  = false;
         SpeedAccum  = 0;
+
+        Path.Clear();
+        Release_Path_Reservation();
+        PathFinalDestination = CoordStruct(0, 0, 0);
+        PathGoalCell         = CellStruct(-1, -1);
         return;
     }
 
-    Destination = to;
-    Dest = to;
-    IsDriving = true;
-    IsMoving = true;
-    IsRotating = false;
+    const CellStruct goalCell = CoordMath::CoordToCell(to);
+    const CellStruct curCell  = CoordMath::CoordToCell(CurrentCoord);
 
-    TargetFacing = CoordMath::DirectionTo(CurrentCoord, to);
-    HeadToCoord = to;
+    // 同一目标格且已有路径：任务层/玩家每帧重下同一个命令，别每帧重算 A*。
+    if (!Path.Empty() && goalCell == PathGoalCell)
+    {
+        Dest = to;
+        PathFinalDestination = to;
+        IsDriving = true;
+        IsMoving  = true;
+        return;
+    }
+
+    // 目标就在本格内：没有航点可跟，保持原来的直线推进。
+    if (goalCell == curCell)
+    {
+        Release_Path_Reservation();
+        Path.Clear();
+        PathGoalCell         = goalCell;
+        PathFinalDestination = to;
+
+        Destination = to;
+        Dest        = to;
+        IsDriving   = true;
+        IsMoving    = true;
+        IsRotating  = false;
+
+        TargetFacing = CoordMath::DirectionTo(CurrentCoord, to);
+        HeadToCoord  = to;
+        return;
+    }
+
+    // 目标格变了但上一次求解还在冷却里：先沿用旧路径，只更新最终目标。
+    //   追击场景里上层可能每帧重下不同坐标，没有这道闸就是每帧一次 A*。
+    if (!Path.Empty() && goalCell != PathGoalCell && PathRepathCooldown > 0)
+    {
+        Dest                 = to;
+        PathFinalDestination = to;
+        IsDriving            = true;
+        IsMoving             = true;
+        return;
+    }
+
+    Compute_Path(to);
+    if (Path.Empty())
+    {
+        // 完全封死（或被围住）：原地停车，不再顶着墙走。上层会看到
+        //   Is_Moving() == false，任务层据此换目标。
+        Stop_Moving();
+    }
 }
+
+// ============================================================================
+// Compute_Path —— 用 MapClass::Find_Path 求一条逐格路径并设置首个航点。
+//
+//   Find_Path 的 zone 来自载体类型（水面/两栖/步兵各自不同），speedType
+//   决定查 [LandCharacteristics] 的哪一列（公路/草地的代价差就来自这里）。
+//   求到的实际落点会先在预约表里占住：8 辆车同帧开向同一格时，先到的
+//   那辆占住目标格，后面的会被 Find_Path 改判到邻格。
+// ============================================================================
+
+void DriveLocomotionClass::Compute_Path(const CoordStruct& to)
+{
+    MapClass* pMap = MapClass::Instance;
+    if (pMap == nullptr)
+    {
+        Path.Clear();
+        return;
+    }
+
+    const CellStruct startCell = CoordMath::CoordToCell(CurrentCoord);
+    const CellStruct goalCell  = CoordMath::CoordToCell(to);
+
+    MovementZone zone = MovementZone::Normal;
+    int32 speedType = -1;
+    if (Owner != nullptr)
+    {
+        TechnoTypeClass* pType = Owner->GetType();
+        if (pType != nullptr)
+        {
+            zone      = pType->MoveZone;
+            speedType = static_cast<int32>(pType->SpeedTypeVal);
+        }
+    }
+
+    // 旧落点先释放，避免自己长期占着上一条命令的目标格。
+    Release_Path_Reservation();
+
+    Pathfind::Result result;
+    if (!pMap->Find_Path(startCell, goalCell, zone, result, PathUnitId, speedType))
+    {
+        Path.Clear();
+        PathFinalDestination = CoordStruct(0, 0, 0);
+        PathGoalCell         = CellStruct(-1, -1);
+        return;
+    }
+
+    pMap->Try_Reserve_Cell(result.Goal, PathUnitId);
+
+    Path.Assign(result);
+    PathFinalDestination = to;
+    PathGoalCell         = goalCell;
+    PathStallFrames      = 0;
+    PathRepathCooldown   = kPathRepathCooldownFrames;
+    PathLastCell         = startCell;
+
+    CoordStruct waypoint;
+    if (Path_Next_Waypoint(waypoint))
+    {
+        Destination  = waypoint;
+        HeadToCoord  = waypoint;
+        Dest         = to;
+        IsDriving    = true;
+        IsMoving     = true;
+        IsRotating   = false;
+        TargetFacing = CoordMath::DirectionTo(CurrentCoord, waypoint);
+    }
+}
+
+// ============================================================================
+// Path_Next_Waypoint —— 游标所在格的世界坐标（格中心，Z 取地面高度）。
+// ============================================================================
+
+bool DriveLocomotionClass::Path_Next_Waypoint(CoordStruct& out) const
+{
+    if (!Path.Valid())
+    {
+        return false;
+    }
+
+    const CellStruct cell = Path.Next();
+    out = CellClass::Cell2Coord(cell);
+    out.X += CellClass::CellWidth / 2;
+    out.Y += CellClass::CellHeight / 2;
+
+    if (MapClass::Instance != nullptr)
+    {
+        out.Z = MapClass::Instance->GetGroundHeight(out);
+    }
+    return true;
+}
+
+// ============================================================================
+// Release_Path_Reservation —— 放掉本移动器在预约表里的所有格。
+// ============================================================================
+
+void DriveLocomotionClass::Release_Path_Reservation()
+{
+    if (MapClass::Instance != nullptr && PathUnitId > 0)
+    {
+        MapClass::Instance->Release_All_Cell_Reservations(PathUnitId);
+    }
+}
+
+// ============================================================================
+// Update_Path_Following —— 每帧的"前方是否还通"检查。
+//
+//   G4（中途阻挡重算）：下一格变成墙/不可进入（例如行军中拍下一座建筑），
+//   或连续 25 帧没换格（被挡住），就重算路径。重算有 6 帧冷却，避免
+//   完全封死时每帧跑一次 A*；从判定到出结果都在 30 帧内。
+// ============================================================================
+
+void DriveLocomotionClass::Update_Path_Following()
+{
+    if (!IsDriving)
+    {
+        return;
+    }
+
+    if (PathRepathCooldown > 0)
+    {
+        --PathRepathCooldown;
+    }
+
+    const CellStruct curCell = CoordMath::CoordToCell(CurrentCoord);
+    if (curCell == PathLastCell)
+    {
+        ++PathStallFrames;
+    }
+    else
+    {
+        PathStallFrames = 0;
+        PathLastCell    = curCell;
+    }
+
+    if (Path.Empty())
+    {
+        return;                          // 本格内的直线移动，没有路径可维护
+    }
+    if (PathFinalDestination == CoordStruct(0, 0, 0))
+    {
+        Path.Clear();                    // 目标已失效：没有重算的必要
+        return;
+    }
+
+    bool needRepath = false;
+
+    if (Path.Valid() && MapClass::Instance != nullptr)
+    {
+        // 前方下一格是否已失效（地形变墙 / 目标格被别的单位预约）——
+        // 判据只有一份实现：Pathfind::PathFollower::NeedsRepath，由
+        // MapClass::Path_Needs_Repath 装配地形适配器后转调。
+        int32 speedType = -1;
+        MovementZone zone = MovementZone::Normal;
+        if (Owner != nullptr)
+        {
+            TechnoTypeClass* pType = Owner->GetType();
+            if (pType != nullptr)
+            {
+                zone      = pType->MoveZone;
+                speedType = static_cast<int32>(pType->SpeedTypeVal);
+            }
+        }
+        needRepath = MapClass::Instance->Path_Needs_Repath(Path, PathUnitId,
+                                                           speedType, zone);
+    }
+
+    if (PathStallFrames >= 25)
+    {
+        needRepath = true;               // 长时间没换格：被挡住/绕不出来
+    }
+
+    if (!needRepath || PathRepathCooldown > 0)
+    {
+        return;
+    }
+
+    PathRepathCooldown = kPathRepathCooldownFrames;
+    Compute_Path(PathFinalDestination);
+    if (Path.Empty())
+    {
+        Stop_Moving();                   // 彻底无路：停车，不卡死
+    }
+}
+
 
 // ============================================================================
 // Stop_Moving - Halts vehicle movement.
@@ -194,6 +446,12 @@ void DriveLocomotionClass::Stop_Moving()
     Destination = CoordStruct(0, 0, 0);
     HeadToCoord = CoordStruct(0, 0, 0);
     Dest        = CoordStruct(0, 0, 0);
+
+    // 路径与落点预约一并清掉：停下来的车不该继续占着别的格子。
+    Path.Clear();
+    Release_Path_Reservation();
+    PathFinalDestination = CoordStruct(0, 0, 0);
+    PathGoalCell         = CellStruct(-1, -1);
 
     // 停车保留占用：位置不变就把登记迁到当前格（原地停车时是同格 no-op）。
     SyncCellOccupation();
@@ -487,6 +745,12 @@ void DriveLocomotionClass::UpdateDrive()
     // --- 地形速度修正 ---
     Movement_AI();
 
+    // --- 路径跟随：前方地形变化/被挡时重算（G4） ---
+    Update_Path_Following();
+    if (!IsDriving) {
+        return;
+    }
+
     // --- 坡道速度收敛（爬坡降速、下坡恢复） ---
     UpdateSlopeSpeed();
 
@@ -589,6 +853,38 @@ void DriveLocomotionClass::StepTowardsDestination(int32 effectiveSpeed)
                 Owner->SetCoords(CurrentCoord);
                 Owner->CachedLocation = CurrentCoord;
             }
+
+            // ── 航点推进：路径还没走完就换到下一个航点，不算到达 ────────
+            bool advanced = false;
+            while (Path.Advance()) {
+                CoordStruct nextWaypoint;
+                if (!Path_Next_Waypoint(nextWaypoint))
+                    break;
+                if (nextWaypoint == CurrentCoord)
+                    continue;                    // 重复的格，跳过
+                Destination  = nextWaypoint;
+                HeadToCoord  = nextWaypoint;
+                TargetFacing = CoordMath::DirectionTo(CurrentCoord, nextWaypoint);
+                advanced = true;
+                break;
+            }
+            if (advanced) {
+                SyncCellOccupation();
+                continue;                        // 剩余 SpeedAccum 继续推进
+            }
+
+            // ── 真正到达 ─────────────────────────────────────────────────
+            //   落点精确对齐调用方给的坐标（航点只是格中心）：上层判"到了"
+            //   用的是 Destination/原命令点，差半个格会被当成没到而反复重发。
+            if (PathFinalDestination != CoordStruct(0, 0, 0) && Path.Count() > 0 &&
+                Path.Goal() == CoordMath::CoordToCell(PathFinalDestination)) {
+                CurrentCoord = PathFinalDestination;
+                if (Owner) {
+                    Owner->SetCoords(CurrentCoord);
+                    Owner->CachedLocation = CurrentCoord;
+                }
+            }
+
             IsDriving = false;
             IsMoving  = false;
 
@@ -602,6 +898,11 @@ void DriveLocomotionClass::StepTowardsDestination(int32 effectiveSpeed)
             Destination = CoordStruct(0, 0, 0);
             HeadToCoord = CoordStruct(0, 0, 0);
             SpeedAccum  = 0;
+
+            Path.Clear();
+            Release_Path_Reservation();
+            PathFinalDestination = CoordStruct(0, 0, 0);
+            PathGoalCell         = CellStruct(-1, -1);
             break;
         }
     }
@@ -962,6 +1263,11 @@ void DriveLocomotionClass::Limbo()
     IsRotating = false;
     IsRocking = false;
     SpeedAccum = 0;
+
+    Path.Clear();
+    Release_Path_Reservation();
+    PathFinalDestination = CoordStruct(0, 0, 0);
+    PathGoalCell         = CellStruct(-1, -1);
 }
 
 // ============================================================================

@@ -32,6 +32,42 @@
 
 // 降级渲染提示只打一次。
 
+// ----------------------------------------------------------------------------
+// 飞机任务分派探针（OPENYR_AIR_DBG=1 时开启）
+//
+//   原版的飞机任务表是 vftable 上的 32 个槽位，MissionClass::ExecuteMission
+//   按任务号索引成员函数指针再走虚分派。这套转发此前只接了 8 个槽，剩下 5 个
+//   落在基类 `mov eax,1C2h` 上 —— 从外部完全看不出"分派到没到"。
+//   探针只在这些覆写里打印，因此它出现本身就证明分派真的落到了飞机覆写上
+//   （tools/run_air_mission_test.sh 靠这一点做断言）。
+// ----------------------------------------------------------------------------
+namespace {
+
+bool AirDbgEnabled()
+{
+    static const bool on = []() {
+        const char* v = std::getenv("OPENYR_AIR_DBG");
+        return (v != nullptr && v[0] != '\0' && v[0] != '0');
+    }();
+    return on;
+}
+
+// 打印一行 "[AIR] mission=<arg> -> <handler> pos=<x>,<y>,<z> altitude=<alt>"。
+void AirDbgMission(const char* handler, int32 mission, const CoordStruct& pos,
+                   int32 altitude)
+{
+    if (!AirDbgEnabled())
+        return;
+
+    std::printf("[AIR] mission=%d -> %s pos=%d,%d,%d altitude=%d\n",
+                static_cast<int>(mission), handler,
+                static_cast<int>(pos.X), static_cast<int>(pos.Y),
+                static_cast<int>(pos.Z), static_cast<int>(altitude));
+    std::fflush(stdout);
+}
+
+} // namespace
+
 // ============================================================================
 // Static member definitions
 // ============================================================================
@@ -1286,10 +1322,16 @@ void AircraftClass::Patrol(CoordStruct point) {
     if (!IsFlyingNow) {
         TakeOff();
     }
-    // Store the patrol point.
-    unknown_858 = static_cast<DWORD>(point.X);
-    unknown_85C = static_cast<DWORD>(point.Y);
-    unknown_860 = static_cast<DWORD>(point.Z);
+    // 盘旋中心记在 unknown_800/804/808 —— 这正是 MissionCircle() 读的那组
+    //   "工作点"字段（与空投投放点、侦察目标共用同一组，asm 里是同一个
+    //   aircraft->field around +0x6xx 的三元坐标）。
+    //
+    //   ★ 旧实现把巡逻点写进 unknown_858/85C/860，而 Update 段 A 每帧都会把
+    //     unknown_858 清成 0（它是 asm 的"本帧着陆请求"），结果巡逻点每帧被
+    //     抹掉、Mi_Patrol 拿到的是 (0,0,0)。改成写工作点，巡逻才真的有中心。
+    unknown_800 = static_cast<DWORD>(point.X);
+    unknown_804 = static_cast<DWORD>(point.Y);
+    unknown_808 = static_cast<DWORD>(point.Z);
     unknown_86C = 1;  // is patrolling flag
 
     Clear_Path();
@@ -1939,24 +1981,22 @@ void AircraftClass::TakeDamage(int32 damage, TechnoClass* pSource, WarheadTypeCl
     // Iron Curtain / Force Shield grants invulnerability.
     if (IsIronCurtained() || IsForceShielded()) return;
 
-    // Apply damage.
-    Health -= damage;
-    if (Health < 0) Health = 0;
+    // ★ 单一入口：AircraftClass::ReceiveDamage → TechnoClass::ReceiveDamage
+    //   → TakeDamage_Impl。旧实现先 `Health -= damage`、随后又调
+    //   TakeDamage_Impl 再扣一次 —— 飞机挨打实际掉双倍血。
+    //   ReceiveDamage 在致死时内部已经走 Crash()，所以这里不再重复触发。
+    int32 dmg = damage;
+    HouseClass* pSourceHouse = (pSource != nullptr) ? pSource->Owner : nullptr;
+    ReceiveDamage(&dmg, 0, pWarhead, pSource, 0, 0, pSourceHouse);
+
+    if (Health <= 0 || IsCrashing)
+        return;
 
     // If the aircraft is a kamikaze unit and takes damage, it may trigger early detonation.
     if (IsKamikaze && Health <= MaxHealth / 2) {
         Crash();
         return;
     }
-
-    // If health reaches zero, crash.
-    if (Health <= 0) {
-        Crash();
-        return;
-    }
-
-    // Call the parent class damage implementation for additional effects.
-    TakeDamage_Impl(damage, pSource, pWarhead);
 
     // If critically damaged, consider returning to base.
     if (Health < MaxHealth / 4 && IsFlyingNow) {
@@ -3314,6 +3354,27 @@ int32 AircraftClass::Mi_Unload()
 // ----------------------------------------------------------------------------
 int32 AircraftClass::Mi_Patrol()
 {
+    // 盘旋中心必须有效，否则 MissionCircle 会在"中心 = 自身"的退化情形里
+    //   算出原地路径（awayPoint == currentPos），飞机永远不动。
+    //   取值顺序：Patrol() 记下的工作点 → 当前目的地 → 机体前方 4 格。
+    if (unknown_800 == 0 && unknown_804 == 0)
+    {
+        const CoordStruct dest = GetDestination();
+        if (dest.X != 0 || dest.Y != 0)
+        {
+            unknown_800 = static_cast<DWORD>(dest.X);
+            unknown_804 = static_cast<DWORD>(dest.Y);
+            unknown_808 = static_cast<DWORD>(dest.Z);
+        }
+        else
+        {
+            const CoordStruct cur = GetCoords();
+            unknown_800 = static_cast<DWORD>(cur.X + 4 * 256);
+            unknown_804 = static_cast<DWORD>(cur.Y);
+            unknown_808 = static_cast<DWORD>(cur.Z);
+        }
+    }
+
     this->MissionCircle();
     return 0;
 }
@@ -4502,6 +4563,89 @@ int32 AircraftClass::Mission_Unload()
 int32 AircraftClass::Mission_Capture()
 {
     return 1;
+}
+
+// ----------------------------------------------------------------------------
+// asm: int __thiscall AircraftClass::Mission_Patrol(AircraftClass *this)
+//      跳表槽 25 → AircraftClass_Mi_Patrol (asm:92935)
+//
+//  巡逻：把当前空域交给 Mi_Patrol（在巡逻点周围盘旋，一圈算一轮）。
+//  原实现从未接进跳表，飞机接了 Patrol 命令也只会退到基类空实现。
+// ----------------------------------------------------------------------------
+int32 AircraftClass::Mission_Patrol()
+{
+    AirDbgMission("Mi_Patrol", static_cast<int32>(Mission::Patrol),
+                  GetCoords(), Altitude);
+    return Mi_Patrol();
+}
+
+// ----------------------------------------------------------------------------
+// asm: int __thiscall AircraftClass::Mission_AreaGuard(AircraftClass *this)
+//      跳表槽 11 → AircraftClass_Mi_AreaGuard (asm:99525)
+//
+//  区域警戒：机场绑定的机体贴回停机坪，其余退到足类区域警戒。
+// ----------------------------------------------------------------------------
+int32 AircraftClass::Mission_AreaGuard()
+{
+    AirDbgMission("Mi_AreaGuard", static_cast<int32>(Mission::AreaGuard),
+                  GetCoords(), Altitude);
+    return Mi_AreaGuard();
+}
+
+// ----------------------------------------------------------------------------
+// asm: int __fastcall AircraftClass::Mission_ParaDropApproach(AircraftClass *)
+//      跳表槽 26 → AircraftClass_Mi_ParaDropApproach (asm:90023)
+//
+//  空投接近段：运输机朝投放点飞，抵达后由任务层切到掠过段。
+// ----------------------------------------------------------------------------
+int32 AircraftClass::Mission_ParaDropApproach()
+{
+    AirDbgMission("Mi_ParaDropApproach",
+                  static_cast<int32>(Mission::ParaDropApproach),
+                  GetCoords(), Altitude);
+    return Mi_ParaDropApproach();
+}
+
+// ----------------------------------------------------------------------------
+// asm: int __fastcall AircraftClass::Mission_ParaDropOverfly(AircraftClass *)
+//      跳表槽 27 → AircraftClass_Mi_ParaDropOverfly (asm:90095)
+//
+//  空投掠过段：保持航向从投放点上空掠过，乘员放空后本段完成。
+// ----------------------------------------------------------------------------
+int32 AircraftClass::Mission_ParaDropOverfly()
+{
+    AirDbgMission("Mi_ParaDropOverfly",
+                  static_cast<int32>(Mission::ParaDropOverfly),
+                  GetCoords(), Altitude);
+    return Mi_ParaDropOverfly();
+}
+
+// ----------------------------------------------------------------------------
+// asm: int __fastcall AircraftClass::Mission_SpyPlaneApproach(AircraftClass *)
+//      跳表槽 30 → AircraftClass_Mi_SpyPlaneApproach (asm:89698)
+//
+//  侦察机接近段：朝侦察区域飞，抵达后切入掠过段。
+// ----------------------------------------------------------------------------
+int32 AircraftClass::Mission_SpyPlaneApproach()
+{
+    AirDbgMission("Mi_SpyPlaneApproach",
+                  static_cast<int32>(Mission::SpyPlaneApproach),
+                  GetCoords(), Altitude);
+    return Mi_SpyPlaneApproach();
+}
+
+// ----------------------------------------------------------------------------
+// asm: int __fastcall AircraftClass::Mission_SpyPlaneOverfly(AircraftClass *)
+//      跳表槽 31 → AircraftClass_Mi_SpyPlaneOverfly (asm:89898)
+//
+//  侦察机掠过段：从目标区域上空掠过，飞过去之后转返航。
+// ----------------------------------------------------------------------------
+int32 AircraftClass::Mission_SpyPlaneOverfly()
+{
+    AirDbgMission("Mi_SpyPlaneOverfly",
+                  static_cast<int32>(Mission::SpyPlaneOverfly),
+                  GetCoords(), Altitude);
+    return Mi_SpyPlaneOverfly();
 }
 
 // ----------------------------------------------------------------------------

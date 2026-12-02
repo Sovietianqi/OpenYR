@@ -117,6 +117,17 @@ public:
     virtual bool IsClearlyVisibleTo(HouseClass* House) const override;
     virtual bool CanScatter() const override;
 
+    // ------------------------------------------------------------------------
+    // asm: vt_TechnoClass.IsSelling (返回 `[this+0x6DD]` 一类的"正在出售"谓词)。
+    //
+    //  全引擎通过这个槽判断"这座建筑正在拆卖"，绘制/选中/修理/AI 都据此让路。
+    //  基类 TechnoClass 给的是 `return false`，本类必须覆写，否则出售中的
+    //  建筑在所有调用方眼里都是"正常建筑"。
+    //
+    //  ★ 这是**覆写基类已有虚槽**，不新增槽位，vtable 布局不变。
+    // ------------------------------------------------------------------------
+    virtual bool IsSelling() const override;
+
     // ========================================================================
     // BuildingClass virtuals
     // ========================================================================
@@ -192,6 +203,13 @@ public:
     virtual CellStruct FindExitCell(DWORD dwUnk, DWORD dwUnk2) const;
     virtual int32 DistanceToDockingCoord(ObjectClass* pObj) const;
     virtual void BeginMode(BStateType bType);
+    // asm: BuildingClass::Grand_Opening 的尾段 —— 建筑正式落成的那一刻把
+    //   本类型的 InfantryGainSelfHeal / UnitsGainSelfHeal 折进所属阵营的
+    //   累计加成（HouseClass+164h / +168h），这也是
+    //   Get_Inf_Self_Heal_Step / Get_Unit_Self_Heal_Step 唯一的数据来源。
+    //   非虚：原版没有对应虚槽，调用点固定（BeginMode/Place/ForceCreate/
+    //   OnCaptured）。GrandOpened 保证同一建筑只累加一次。
+    void Grand_Opening();
     virtual void GoOnline();
     virtual void GoOffline();
     virtual int32 GetPowerOutput() const;
@@ -303,6 +321,12 @@ public:
     //   偏移调用 vtable 的代码都会错位（实测画面直接全黑）。
     virtual int32 Mission_Construction() override;
     virtual int32 Mission_Repair() override;
+    // ------------------------------------------------------------------------
+    // asm: BuildingClass::Mission_Deconstruction (asm:193292) —— 任务 19
+    //  （Mission::Selling）的步进器。这里只覆写分派槽（ExecuteMission 的
+    //  32 路表以 `(this->*handler)()` 虚分派），不新增槽位。
+    // ------------------------------------------------------------------------
+    virtual int32 Mission_Selling() override;
     virtual void MissionConstruction();
     virtual void MissionSelling();
     virtual void MissionRepair();
@@ -876,4 +900,22 @@ public:
 
     // 最近一次本体绘制的屏幕包围盒（SHP 帧 dst），供血条/选中框定位。
     RectangleStruct LastRenderRect;
+
+    // ------------------------------------------------------------------------
+    // SellTimer —— 出售倒计相（0 = 未在出售）。
+    //
+    //  原版把出售相位记在任务相计数 `[this+0xBC]`（0→1→2 三相，见
+    //  BuildingClass::Mission_Deconstruction），每相由 vtable+0x200
+    //  （BuildingClass_200，读 `[this+0x6DD]` 的"拆除动画播完"标志）放行。
+    //  本树没有这条动画完成回调，改用显式相数：Sell() 起步时写入
+    //  SELL_PHASE_COUNT，Mission_Selling() 每步递减，归零那一帧才退款并摘除。
+    //
+    //  ★ 追加在类末尾：不影响任何既有成员的偏移。
+    // ------------------------------------------------------------------------
+    int32 SellTimer;
+
+    // GrandOpened —— Grand_Opening() 是否已经给所属阵营累加过自愈加成。
+    //   建筑可能经过 Place() → BeginMode(Idle) →（被占领）OnCaptured 多条
+    //   落成/换主路径，用这个标志避免同一座建筑重复累加。
+    bool  GrandOpened;
 };

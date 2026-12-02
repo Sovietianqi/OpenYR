@@ -985,19 +985,21 @@ int32 WeaponTypeClass::GetProjectileAGAA_Flags(const WeaponTypeClass* pWeapon)
     int32 flags = 0;
     const BulletTypeClass* pBullet = pWeapon->Projectile;
 
-    if (pBullet->AG) {
+    // 判据走 BulletTypeClass 的访问器（原版这四处是类型字段的直读，
+    //   Is_AG / Is_AA / Is_ASW / Is_AN 就是同一语义的取数入口）。
+    if (pBullet->Is_AG()) {
         flags |= ProjectileTypeFlags::ttInf
                | ProjectileTypeFlags::ttVeh
                | ProjectileTypeFlags::ttBuild
                | ProjectileTypeFlags::ttHarvest;
     }
-    if (pBullet->AA) {
+    if (pBullet->Is_AA()) {
         flags |= ProjectileTypeFlags::ttAircraft;
     }
-    if (pBullet->ASW) {
+    if (pBullet->Is_ASW()) {
         flags |= ProjectileTypeFlags::ttVeh;
     }
-    if (pBullet->AN) {
+    if (pBullet->Is_AN()) {
         flags |= ProjectileTypeFlags::ttAircraft;
     }
 

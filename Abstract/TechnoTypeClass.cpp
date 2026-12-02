@@ -189,6 +189,10 @@ TechnoTypeClass::TechnoTypeClass() noexcept
 {
     Speed                 = 0;
     ArmorType             = Armor::None;
+    // asm:1604541 / 1604539：Cost 初值 0、BuildTimeMultiplier 初值 1.0。
+    //   不赋值时两者是构造器外的栈垃圾（Read_INI 会把它当"缺省值"传下去）。
+    Cost                  = 0;
+    BuildTimeMultiplier   = 1.0;
     SpeedTypeVal          = SpeedType::Foot;
     MoveZone              = MovementZone::Normal;
     Factory               = AbstractType::None;

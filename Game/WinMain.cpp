@@ -75,6 +75,8 @@
 #include "Rendering/GameScreenClass.h"
 #include "Rendering/Surface.h"
 #include "Rendering/TacticalClass.h"
+#include "Rendering/TileArt.h"
+#include "Rendering/MouseClass.h"
 #include "Rendering/RadarClass.h"
 #include "Rendering/RadarEventClass.h"
 #include "UI/KeyboardClass.h"
@@ -1490,10 +1492,23 @@ static bool Find_Scenario_Map(char* pOut, size_t nOutSize)
         return false;
 
     const char* pEnv = std::getenv("OPENYR_MAP");
-    if (pEnv != nullptr && pEnv[0] != '\0' && FileSystem::FileExists(pEnv))
+    if (pEnv != nullptr && pEnv[0] != '\0')
     {
-        std::snprintf(pOut, nOutSize, "%s", pEnv);
-        return true;
+        // 显式指定时磁盘优先，其次 MIX —— 零售战役图都在 MAPSMD##.MIX /
+        //   MULTIMD.MIX 里，只认磁盘等于永远打不开它们。CCFileClass 的
+        //   可用性判定本身就是「磁盘 → MIX 注册表」两条腿。
+        if (FileSystem::FileExists(pEnv))
+        {
+            std::snprintf(pOut, nOutSize, "%s", pEnv);
+            return true;
+        }
+
+        CCFileClass probe(pEnv);
+        if (probe.Exists())
+        {
+            std::snprintf(pOut, nOutSize, "%s", pEnv);
+            return true;
+        }
     }
 
     static const char* const kMapPatterns[] = { "*.map", "*.mpr", "*.MAP", "*.MPR" };
@@ -1832,6 +1847,19 @@ static void Load_Theater_Tilesets()
                  (TileTypeClass_Array != nullptr)
                      ? static_cast<int>(TileTypeClass_Array->Count) : 0,
                  static_cast<int>(TileSet_TotalTileCount));
+
+    // 零售版一个剧场有几十套 tile set（草地/水/路/悬崖/矿…）。只有 0~1 套
+    //   说明拿到的是测试占位资产（本工程 build/clear01.tem 的像素全是
+    //   调色板索引 5），画出来整张地图是一片洋红 —— "游戏在跑但看不见
+    //   地面"。此时切到程序化地形（等距菱形 + 按 LandType 上色），
+    //   保证无零售资产时依然有可辨认的战场。
+    if (TileSet_TotalTileCount <= 1)
+    {
+        TileArt::Set_Procedural_Terrain(true);
+        std::fprintf(stderr,
+                     "[THEATER] only %d tile(s) -> procedural terrain enabled\n",
+                     static_cast<int>(TileSet_TotalTileCount));
+    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2002,9 +2030,9 @@ static void Init_AI_Tables(CCINIClass* pINI)
 // BUILTIN_AI_INI —— AI 数据五表的兜底集
 //
 //   本机没有 ai(md).ini 时用它顶替，规模只求"能成军、能出击"：两支攻击队
-//   （4 辆 MTNK / 6 名 E1），一个 Search-and-Destroy 脚本，两条触发器在
-//   AI 拥有对应工厂后放行。字段顺序严格按 AITriggerTypeClass::LoadFromINI
-//   的 18 槽布局（第 4/12 槽留空只作占位）：
+//   （4 辆 MTNK / 6 名 E1），一条"集结→守备→跟随→索敌交战"的循环脚本，
+//   两条触发器在 AI 拥有对应工厂后放行。字段顺序严格按
+//   AITriggerTypeClass::LoadFromINI 的 18 槽布局（第 4/12 槽留空只作占位）：
 //     Name, Team1, Owner, -, CondType, CondObject, params, W, Wmin, Wmax,
 //     IsSkirmish, -, Side, IsBaseDef, Team2, Easy, Normal, Hard
 //   params 是"两个十六进制字符一个字节"的串：params[0]=比较器（4 即 ">"），
@@ -2014,8 +2042,29 @@ static const char BUILTIN_AI_INI[] =
     "[ScriptTypes]\n"
     "0=AtkBase\n"
     "\n"
+    // 动作编号严格按原版 switch_Team_ScriptCmd 跳转表（0..64），见
+    // AI/ScriptClass.cpp 的 kActionNames 与 audits/wp-A-脚本动作表.md：
+    //   11 AssignNewMission / 5 GuardArea / 10 FollowFriendlies /
+    //   0  AttackTargetType / 6 JumpToLine
+    // 这条链的可见行为：归位集结 → 原地守备 30 帧等编队补齐 →
+    // 跟随友军靠拢 → 自动索敌开打（有目标就停在本行持续攻击）→
+    // 无敌人时回到**第 1 行（守备）**重来。
+    //
+    //   ★ 循环目标必须是第 1 行，不能是第 0 行。
+    //   第 0 行是 AssignNewMission(Guard)：把全队任务改成 Guard。若每圈都
+    //   回第 0 行，队伍就变成「守卫 → 索敌 → 刚走两步 → 又被 Guard 打回
+    //   原地」的抖动。实测（OPENYR_TEAMDBG + OPENYR_TRIGDBG）：队伍每 120
+    //   帧一轮，Mission_Attack 只维持到下一次回卷，5000 帧走不出自家门前
+    //   4600 lepton，一次火都没开。改回第 1 行后，Guard 只在首次成军时
+    //   执行一次，后续循环是「短守备 → 跟随 → 攻击」。
+    //   旧表写的 "37,0" 在原版里是 Leave（离场），与本意（Search & Destroy）
+    //   正好相反。
     "[AtkBase]\n"
-    "0=37,0\n"          // Search and Destroy -> Mission::Hunt
+    "0=11,5\n"          // AssignNewMission 5 = Guard     归位集结（仅首次）
+    "1=5,2\n"           // GuardArea 2                    短守备 30 帧等编队
+    "2=10,0\n"          // FollowFriendlies               跟随友军靠拢
+    "3=0,0\n"           // AttackTargetType               自动索敌并保持交战
+    "4=6,2\n"           // JumpToLine 2（1 基）= 回到第 1 行（短守备）
     "\n"
     "[TaskForces]\n"
     "0=TF_Tank4\n"
@@ -2093,6 +2142,135 @@ static void Load_AI_Data()
     aiINI.LoadFromBuffer(BUILTIN_AI_INI, std::strlen(BUILTIN_AI_INI), false);
     Init_AI_Tables(&aiINI);
     LogMessage("AI data FALLBACK: no ai(md).ini found; using built-in set.");
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 素材引用绑定：art INI 的名字 → 已载入的 SHP / VXL 句柄
+//
+//   原版把这一步放在每个类型的 LoadFromINI 尾部（vt[+0x1C]）。本树的
+//   ObjectTypeClass / TechnoTypeClass / UnitTypeClass / AircraftTypeClass
+//   都实现了对应覆写，但一直没人调用 —— 属于「函数写好了没接线」。
+//
+//   绑定顺序按继承链从上往下：Unit/Aircraft 的覆写内部已经先链
+//   TechnoTypeClass::Resolve_SHP_References()（cameo + ImageShape）。
+//   建筑/步兵/地形/污渍/覆盖物只有 SHP，没有体素。
+// ───────────────────────────────────────────────────────────────────────────
+static void Resolve_All_Art_References()
+{
+    int32 boundSHP = 0;
+    int32 boundVXL = 0;
+
+    // 载具：SHP（cameo/Image）+ VXL/HVA 名字
+    if (UnitTypeClass::Array != nullptr)
+    {
+        const int32 n = UnitTypeClass::Array->GetCount();
+        for (int32 i = 0; i < n; ++i)
+        {
+            UnitTypeClass* pType = UnitTypeClass::Array->GetItem(i);
+            if (pType == nullptr)
+                continue;
+
+            pType->Resolve_VXL_References();     // 链内先做 Resolve_SHP_References
+
+            if (pType->GetImage() != nullptr || pType->GetCameo() != nullptr)
+                ++boundSHP;
+            if (pType->VoxelName[0] != '\0')
+                ++boundVXL;
+        }
+    }
+
+    // 飞机：同载具
+    if (AircraftTypeClass::Array != nullptr)
+    {
+        const int32 n = AircraftTypeClass::Array->GetCount();
+        for (int32 i = 0; i < n; ++i)
+        {
+            AircraftTypeClass* pType = AircraftTypeClass::Array->GetItem(i);
+            if (pType == nullptr)
+                continue;
+
+            pType->Resolve_VXL_References();
+
+            if (pType->GetImage() != nullptr || pType->GetCameo() != nullptr)
+                ++boundSHP;
+            if (pType->VoxelName[0] != '\0')
+                ++boundVXL;
+        }
+    }
+
+    // 建筑 / 步兵 / 地形 / 污渍 / 覆盖物：只有 SHP。
+    // 建筑/步兵是 TechnoTypeClass 的子类，但不能当成同一张表用；
+    // 这里按各自数组逐项取基类指针调用虚函数（vtable 分派到正确覆写）。
+    int32 nBuildings = 0;
+    int32 nInfantry  = 0;
+
+    if (BuildingTypeClass::Array != nullptr)
+    {
+        const int32 n = BuildingTypeClass::Array->GetCount();
+        for (int32 i = 0; i < n; ++i)
+        {
+            BuildingTypeClass* pType = BuildingTypeClass::Array->GetItem(i);
+            if (pType == nullptr)
+                continue;
+            pType->Resolve_SHP_References();
+            if (pType->GetImage() != nullptr || pType->GetCameo() != nullptr)
+                ++nBuildings;
+        }
+    }
+
+    if (InfantryTypeClass::Array != nullptr)
+    {
+        const int32 n = InfantryTypeClass::Array->GetCount();
+        for (int32 i = 0; i < n; ++i)
+        {
+            InfantryTypeClass* pType = InfantryTypeClass::Array->GetItem(i);
+            if (pType == nullptr)
+                continue;
+            pType->Resolve_SHP_References();
+            if (pType->GetImage() != nullptr || pType->GetCameo() != nullptr)
+                ++nInfantry;
+        }
+    }
+
+    if (TerrainTypeClass::Array != nullptr)
+    {
+        const int32 n = TerrainTypeClass::Array->GetCount();
+        for (int32 i = 0; i < n; ++i)
+        {
+            if (TerrainTypeClass* pType = TerrainTypeClass::Array->GetItem(i))
+                pType->Resolve_SHP_References();
+        }
+    }
+
+    if (SmudgeTypeClass::Array != nullptr)
+    {
+        const int32 n = SmudgeTypeClass::Array->GetCount();
+        for (int32 i = 0; i < n; ++i)
+        {
+            if (SmudgeTypeClass* pType = SmudgeTypeClass::Array->GetItem(i))
+                pType->Resolve_SHP_References();
+        }
+    }
+
+    if (OverlayTypeClass::Array != nullptr)
+    {
+        const int32 n = OverlayTypeClass::Array->GetCount();
+        for (int32 i = 0; i < n; ++i)
+        {
+            if (OverlayTypeClass* pType = OverlayTypeClass::Array->GetItem(i))
+                pType->Resolve_SHP_References();
+        }
+    }
+
+    boundSHP += nBuildings + nInfantry;
+
+    char msg[256];
+    std::snprintf(msg, sizeof(msg),
+                  "[ART] references resolved: %d type(s) with SHP, %d with VXL name "
+                  "(buildings=%d infantry=%d)",
+                  static_cast<int>(boundSHP), static_cast<int>(boundVXL),
+                  static_cast<int>(nBuildings), static_cast<int>(nInfantry));
+    LogMessage(msg);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2266,6 +2444,14 @@ bool Init_GameObjects_Impl()
     //   TechnoClass::DrawExtras 会静默跳过话泡。
     ObjectTypeClass::One_Time();
 
+    // ── 12.5 素材引用绑定（art INI 的 Image/Cameo → SHP/VXL 句柄）──────
+    //   原版在每种类型的 LoadFromINI 尾部调 vt[+0x1C]（Resolve_SHP_References），
+    //   载具/飞机再调 vt Resolve_VXL_References 把 VoxelName/HVAName 落定。
+    //   本树这两个实现都写好了，但**全工程没有任何调用点** —— 于是
+    //   ImageSHP / CameoShape / VoxelName 永远是空，所有单位退回程序化色块，
+    //   侧边栏 cameo 也只能画占位格。这里在类型表铺完之后统一补一次绑定。
+    Resolve_All_Art_References();
+
     // ── 13. 对象工厂 ────────────────────────────────────────────────────
     // FactoryClass::Array 已在上面铺底；具体工厂实例在建筑物 Unlimbo 时建立
     // （FactoryClass_CTOR 自己 Add 进 vec_Factories）。
@@ -2348,6 +2534,7 @@ bool Init_GameMode_Impl()
 #include "Abstract/TechnoClass.h"
 #include "Houses/HouseClass.h"
 #include "Houses/HouseTypeClass.h"
+#include "Combat/WarheadTypeClass.h"
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Scenario_Impl —— 原版 Init_Scenario 链：
@@ -3828,6 +4015,33 @@ bool Init_Scenario_Impl()
     if (TheTactical == nullptr)
         TheTactical = GameCreate<TacticalClass>();
 
+    // ── 4.5b 静态单例回填 ────────────────────────────────────────────────
+    // 原版 TacticalMap / Mouse 都是全局单例，其它模块直接用。本树把它们
+    // 建模成类的静态成员 `Instance`，但**初始化路径只赋了 TheDisplay /
+    // TheTactical，从没赋过 Instance** —— 于是所有 `if (X::Instance ==
+    // nullptr) return;` 的鼠标/命令链全部静默空转（点单位没反应、右键不
+    // 下令、侧边栏点不动），这是"游戏跑不起来"最早的一道闸。
+    // 诊断开关：OPENYR_NO_INSTANCE_FILL=1 时跳过回填，用于把"引入单例后
+    //   才暴露的行为差异"（AI 主动索敌、任务分派恢复等）隔离出来对比。
+    if (std::getenv("OPENYR_NO_INSTANCE_FILL") == nullptr)
+    {
+    if (DisplayClass::Instance == nullptr && TheDisplay != nullptr)
+        DisplayClass::Instance = TheDisplay;
+
+    if (TacticalClass::Instance == nullptr && TheTactical != nullptr)
+        TacticalClass::Instance = TheTactical;
+
+    if (MouseClass::Instance == nullptr)
+    {
+        MouseClass::Instance = GameCreate<MouseClass>();
+        if (MouseClass::Instance != nullptr)
+        {
+            MouseClass::Instance->Init();
+            TheMouse = MouseClass::Instance;
+        }
+    }
+    }
+
     // ── 4.6 视频系统 + 五张离屏面 ─────────────────────────────────────────
     // asm: GScreenClass / DisplayClass 的视频模式建立顺序是
     //   SetVideoMode(w,h,bpp) -> (内部) RecreateSurfaces(vis, alt, tile, sidebar)
@@ -4363,6 +4577,36 @@ bool Init_Scenario_Impl()
         }
     }
 
+    // ── 伤害入口冒烟（OPENYR_DMGENTRY_SMOKE=1）────────────────────────────
+    //   钉住 `TechnoClass::TakeDamage(int32, ObjectClass*, WarheadTypeClass*)`
+    //   这个**基类虚槽**。它原先被内联成 `{}`（空实现），而下面这些调用点
+    //   全都持 `TechnoClass*` 静态类型，只看得见这个槽：
+    //     · Special/DiskLaserClass.cpp   —— 光棱塔扫描
+    //     · Special/EMPulseClass.cpp     —— 电磁脉冲
+    //     · Houses/HouseClass.cpp        —— 全灭（0x7FFFFFFF）
+    //     · Locomotion/DriveLocomotionClass.cpp —— 碾压（步兵重载）
+    //   于是这些"非弹道伤害"静默变成 0：不报错、不崩溃、日志干净。
+    //
+    //   注意它**不是**普通溅射的入口：DamageArea::ApplyCellDamage 在
+    //   MapClass 非空时直接走 Damage_At_Cell → ReceiveDamage，那条链一直是好的。
+    //   本钩子只证明"基类槽不再是空实现"，不夸大成"修好了所有溅射"。
+    if (const char* pDmgMode = std::getenv("OPENYR_DMGENTRY_SMOKE"))
+    {
+        TechnoClass* pT = pViewAnchor;
+        const int32 hpBefore = pT->Health;
+        const int32 maxHp    = pT->MaxHealth;
+        WarheadTypeClass* pWH = WarheadTypeClass::GetDefault();
+        // lethal 模式走"全灭"那条路径（HouseClass 用的 0x7FFFFFFF）：
+        //   它必须真的进死亡分支，否则对象永远留在表里。
+        const int32 dmg = (std::strcmp(pDmgMode, "lethal") == 0) ? 0x7FFFFFFF : 50;
+        pT->TakeDamage(dmg, nullptr, pWH);
+        std::fprintf(stderr,
+                     "[DMGENTRY] self=%p hp=%d->%d max=%d wh=%p type=%d dead=%d\n",
+                     static_cast<void*>(pT), (int)hpBefore, (int)pT->Health,
+                     (int)maxHp, static_cast<void*>(pWH),
+                     (int)pT->WhatAmI(), (int)pT->IsDead());
+    }
+
     // ── 受击还击冒烟（OPENYR_RETAL_SMOKE=1）────────────────────────────────
     //   锚点是玩家载具，把它指到最近的敌方载具身上并强制 Attack；敌方那辆
     //   被压成 Sleep（没目标、不主动索敌），挨打之前不会有任何反应。
@@ -4469,6 +4713,83 @@ bool Init_Scenario_Impl()
         else
         {
             std::fprintf(stderr, "[RETAL] no enemy vehicle on map\n");
+        }
+    }
+
+    // ── 生产队列冒烟（OPENYR_PROD_SMOKE=1）───────────────────────────────
+    //   钉住 HouseClass::AbandonProductionOf 的**队列摘除**语义。
+    //
+    //   旧实现只按 Cost*mult/4 退钱、完全不动工厂队列 —— 于是右键取消一个
+    //   已排队的图标，钱退了一点、图标还留在队列里、工厂照旧把它造出来；
+    //   FactoryClass::RemoveFromQueue 也因此一直是孤儿函数。
+    //
+    //   asm(556879) 的真实顺序是：Fetch_Factory(六槽之一) →
+    //   FactoryClass_RemoveFromQueue(pType) → 若在制品正是它则
+    //   FactoryClass::Abandon() 退已付部分。这里逐步打印 CountThisInQueue
+    //   （= 在产 1 项 + 队列同名项数）来证明每一步都真的生效。
+    if (std::getenv("OPENYR_PROD_SMOKE") != nullptr && HouseClass::Player != nullptr)
+    {
+        HouseClass* pHouse = HouseClass::Player;
+
+        auto findInfType = [](const char* id) -> TechnoTypeClass* {
+            if (InfantryTypeClass::Array == nullptr) return nullptr;
+            for (int32 i = 0; i < InfantryTypeClass::Array->Count; ++i) {
+                TechnoTypeClass* p = InfantryTypeClass::Array->Items[i];
+                if (p != nullptr && p->ID != nullptr && std::strcmp(p->ID, id) == 0)
+                    return p;
+            }
+            return nullptr;
+        };
+
+        // 地图预置的兵营在启动时还没跑过任何一帧，生产线对象（Factory）
+        //   尚未创建 —— 先手动推进两次 Update_Factory：第一次建线、第二次
+        //   让线真正开工。这一步只补"时间"，不改变被测函数。
+        for (int32 pass = 0; pass < 2; ++pass)
+        {
+            for (int32 i = 0; i < pHouse->OwnedBuildings.GetCount(); ++i)
+            {
+                BuildingClass* pB = pHouse->OwnedBuildings[i];
+                if (pB == nullptr || pB->IsDead() || pB->Type == nullptr)
+                    continue;
+                if (pB->Type->Factory == AbstractType::None)
+                    continue;
+                pB->Update_Factory();
+            }
+        }
+
+        TechnoTypeClass* pE1 = findInfType("E1");
+        FactoryClass* pInfFac = pHouse->Fetch_Factory(
+            static_cast<int32>(AbstractType::InfantryType), false, 0);
+
+        std::fprintf(stderr, "[PROD] begin house=%p e1=%p inf_factory=%p\n",
+                     static_cast<void*>(pHouse), static_cast<void*>(pE1),
+                     static_cast<void*>(pInfFac));
+
+        if (pE1 != nullptr && pInfFac != nullptr)
+        {
+            const bool queued = pHouse->BeginProductionOf(pE1, 3);
+            const int32 afterQueue = pInfFac->CountThisInQueue(pE1);
+            std::fprintf(stderr, "[PROD] enqueue x3 -> %d, count=%d, queue=%d, cur=%p\n",
+                         (int)queued, (int)afterQueue,
+                         (int)pInfFac->GetQueueCount(),
+                         static_cast<void*>(pInfFac->GetCurrentOrder()));
+
+            static int32 s_step = 0;
+            const char* steps[3] = { "cancel#1", "cancel#2", "cancel#3" };
+            for (; s_step < 3; ++s_step)
+            {
+                const bool okc = pHouse->AbandonProductionOf(pE1);
+                std::fprintf(stderr,
+                             "[PROD] %s -> %d, count=%d, queue=%d, cur=%p\n",
+                             steps[s_step], (int)okc,
+                             (int)pInfFac->CountThisInQueue(pE1),
+                             (int)pInfFac->GetQueueCount(),
+                             static_cast<void*>(pInfFac->GetCurrentOrder()));
+            }
+        }
+        else
+        {
+            std::fprintf(stderr, "[PROD] missing E1 type or infantry factory\n");
         }
     }
 

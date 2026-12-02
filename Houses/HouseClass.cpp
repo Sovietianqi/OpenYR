@@ -1,5 +1,6 @@
 #include <Houses/HouseClass.h>
 #include <Houses/FactoryClass.h>
+#include <Rendering/DisplayClass.h>
 #include <Houses/HouseTypeClass.h>
 #include <Core/Definitions.h>
 #include <Core/Memory.h>
@@ -1180,6 +1181,10 @@ void HouseClass::Update()
     if (PowerOutageTimer.GetTimeLeft() == 1) {
         PowerOutageTimer.Stop();
         PowerOutageFrame = 0;
+        // asm: 原版断电只由 [this+2A4h] 计时器承载；计时到点即视为恢复。
+        //   本工程多存了一个 IsPowerSabotaged 位（Update_Power 的判据），
+        //   到点必须清掉，否则一次间谍断电会永久把发电量钉成 0。
+        IsPowerSabotaged = false;
         RecheckItems = true;
     }
 
@@ -1192,7 +1197,10 @@ void HouseClass::Update()
     }
 
     // asm L5520E5: RecheckItems 置位 -> Update_Power 并把雷达置为待刷新。
-    if (RecheckItems) {
+    //   ★ 这里走 HouseClass::Recheck_Items()（读 + 清零），与 asm 读
+    //     [this+1ECh] 后由 Update_Power 再清一次的行为等价；此前 Update 直接
+    //     读字段，导致该访问器在真实链路里没有任何调用点。
+    if (Recheck_Items()) {
         Update_Power();
         RadarDisabled = true;
     }
@@ -3193,6 +3201,22 @@ bool HouseClass::LoadFromINIList(CCINIClass* pINI, int32 nInitialMoney)
 
         HouseClass* pHouse = new HouseClass(pType);
 
+        // 技术等级兜底（同 Init_Data 尾声的那段逻辑）。
+        //   ★ 这条路径是遭遇战地图的实际创建点，但它不走 Init_Data；
+        //     缺了这一步 TechLevel 会停在构造时的 0，于是
+        //     Can_Produce_Type 把所有 TechLevel>=1 的类型全部挡掉 ——
+        //     表现是侧边栏空白、点图标也不下单。原版 [General] TechLevel
+        //     缺省 10，剧本给了 Scen->TechLevel 就优先用剧本的。
+        if (pHouse->TechLevel <= 0)
+        {
+            const int32 scenTech = (ScenarioClass::Instance != nullptr)
+                ? ScenarioClass::Instance->TechLevel : 0;
+            if (scenTech > 0)
+                pHouse->TechLevel = scenTech;
+            else if (TheRules != nullptr)
+                pHouse->TechLevel = TheRules->TechLevel;
+        }
+
         std::strncpy(pHouse->InitialName, name, sizeof(pHouse->InitialName) - 1);
         pHouse->InitialName[sizeof(pHouse->InitialName) - 1] = '\0';
 
@@ -3352,7 +3376,7 @@ inline MultCategory Classify_Type(const TechnoTypeClass* pType)
     static const uint8 kTable[0x26] = {
     //   0   1   2   3   4   5   6   7   8   9
          0,  4,  4,  4,  1,  4,  4,  4,  4,  4,   //  0.. 9   (3=AircraftType, 7=BuildingType)
-         4,  4,  4,  4,  4,  4,  2,  4,  4,  4,   // 10..19   (16=InfantryType)
+         4,  4,  4,  2,  4,  4,  4,  4,  4,  4,   // 10..19   (16=InfantryType -> 下标 13)
          4,  4,  4,  4,  4,  4,  4,  4,  4,  4,   // 20..29
          4,  4,  4,  4,  4,  4,  4,  3            // 30..37   (37=UnitType)
     };
@@ -3443,14 +3467,19 @@ double HouseClass::Get_Type_Armor_Mult(TechnoTypeClass* pType) const
  // asm: int __thiscall HouseClass_GetTypeBuildTimeMult(HouseClass_old *this, _TechnoTypeClass *a2)   (asm:590841)
 double HouseClass::Get_Type_Build_Time_Mult(TechnoTypeClass* pType) const
 {
+    // ★ 这里读的是 HouseTypeClass 的 float 倍率组（Buildtime*Mult），与
+    //   Get_Cost_Mult / Get_Type_Armor_Mult / Get_Type_Speed_Mult 同源。
+    //   HouseTypeClass 末尾另有一组同名的 double 字段（BuildTime*Mult，属于
+    //   "Rules / Art INI fields" 块），构造函数从未初始化它们 —— 读那组会
+    //   在规则文件没写这几个键时拿到 0，把建造时间整体折成 0。
     switch (Classify_Type(pType))
     {
-    case MultCategory::Infantry: return Type->BuildTimeInfantryMult;
-    case MultCategory::Unit:     return Type->BuildTimeUnitsMult;
-    case MultCategory::Aircraft: return Type->BuildTimeAircraftMult;
+    case MultCategory::Infantry: return static_cast<double>(Type->BuildtimeInfantryMult);
+    case MultCategory::Unit:     return static_cast<double>(Type->BuildtimeUnitsMult);
+    case MultCategory::Aircraft: return static_cast<double>(Type->BuildtimeAircraftMult);
     case MultCategory::Building:
-        return Is_Defense_Structure(pType) ? Type->BuildTimeDefensesMult
-                                           : Type->BuildTimeBuildingsMult;
+        return static_cast<double>(Is_Defense_Structure(pType) ? Type->BuildtimeDefensesMult
+                                                               : Type->BuildtimeBuildingsMult);
     default:
         return 1.0;
     }
@@ -3867,14 +3896,17 @@ void HouseClass::Clear_Base_Center()
 // ============================================================================
  // asm: void __thiscall HouseClass_CreatePowerOutage(HouseClass_old *this, int duration)   (asm:590310)
 //
-//  间谍潜入电厂成功后触发：把本阵营标记为"电力已被破坏"，并启动一段断电
-//  倒计时，倒计时长度由调用方给出。倒计时期间本阵营的电力按规则受罚。
+//  间谍潜入电厂成功后触发：启动一段断电倒计时，倒计时长度由调用方给出，
+//  并置 RecheckItems（+5778h）让下一次 Update 立刻重算电力。
+//  计时期间本阵营的发电量被清零（见 Update_Power）。
 // ============================================================================
 void HouseClass::Create_Power_Outage(int32 duration)
 {
+    // asm 0x50BDC4: mov byte ptr [ecx+5778h],1 —— 立刻要求重算电力。
     IsPowerSabotaged  = true;
     PowerOutageFrame  = Game::CurrentFrame;
     PowerOutageTimer.Start(duration);
+    RecheckItems = true;
 }
 
  // HouseClass_SetSomeTargetCell.  Writes the "best target cell"
@@ -5021,7 +5053,9 @@ CellStruct HouseClass::Pick_Offensive_SWTarget_AtWaypoint(int32 waypointIndex)
         if (pTeam->idxTeam != waypointIndex)
             continue;
 
-        TechnoClass* pLeader = pTeam->GetMember(0);
+        // asm 593010: `call TeamClass_FindLeader` —— 取队内真正的队长（按
+        // LeadershipRating 挑，跳过阵亡/离场者），而不是名单里的第一个成员。
+        TechnoClass* pLeader = pTeam->FindLeader();
         if (pLeader == nullptr)
             break;
 
@@ -5311,10 +5345,11 @@ void HouseClass::Update_Power()
         }
     }
 
-    // asm: 若本房处于间谍断电，或（供电计时已到点且被汲取），发电量清零。
-    if (IsPowerSabotaged) {
-        PowerOutput = 0;
-    } else if (anyDrained && PowerOutageTimer.GetTimeLeft() == 0) {
+    // asm loc_508D45..loc_508D7F：断电计时未到点，或本次扫描发现"有建筑被
+    //   汲取电力"（anyDrained），发电量一律清零。
+    //   旧实现写成 `else if (anyDrained && PowerOutageTimer.GetTimeLeft()==0)`，
+    //   判据取反：断电计时**进行中**时反而不清零、计时结束才清 —— 与 asm 相反。
+    if (IsPowerSabotaged || anyDrained) {
         PowerOutput = 0;
     }
 
@@ -5671,7 +5706,12 @@ bool HouseClass::ShouldDisableCameo(TechnoTypeClass* pType) const
     }
 
     // asm: mov eax,[a2+TechLevel]; cmp eax,[this+TechLevel]; jg -> 1
-    if (pType->TechLevel > this->TechLevel) {
+    //   TechLevel 为 0 = 尚未初始化（理由同 Can_Produce_Type），此时按
+    //   Rules 缺省值算；否则所有 TechLevel>=1 的图标都会被置灰、点不动。
+    int32 tech = this->TechLevel;
+    if (tech <= 0 && TheRules != nullptr)
+        tech = TheRules->TechLevel;
+    if (pType->TechLevel > tech) {
         return true;
     }
 
@@ -5690,55 +5730,19 @@ bool HouseClass::ShouldDisableCameo(TechnoTypeClass* pType) const
 //  建筑提供）时才生效；每次推进给每个还活着、且没满血的目标补上规则里规定
 //  的那一小格血。步兵与载具走两套独立的加成值，所以是两个入口。
 // ============================================================================
-void HouseClass::DoInfantrySelfHeal()
+bool HouseClass::DoInfantrySelfHeal() const
 {
-    // asm: char __thiscall HouseClass_DoUnitsSelfHeal(HouseClass *this)   (asm:594084)
-    const int32 step = this->Get_Inf_Self_Heal_Step();
-    if (step <= 0) {
-        return;
-    }
-
-    for (int32 i = 0; i < this->OwnedInfantry.GetCount(); ++i) {
-        InfantryClass* pInf = this->OwnedInfantry[i];
-        if (pInf == nullptr || pInf->IsDead()) {
-            continue;
-        }
-
-        // asm: char __thiscall HouseClass_DoUnitsSelfHeal(HouseClass *this)   (asm:594084)
-        const int32 strength = pInf->Health;
-        const int32 maxStrength = pInf->MaxHealth;
-        if (strength <= 0 || maxStrength <= 0 || strength >= maxStrength) {
-            continue;
-        }
-
-        // asm: char __thiscall HouseClass_DoUnitsSelfHeal(HouseClass *this)   (asm:594084)
-        const int32 healed = strength + step;
-        pInf->Health = (healed > maxStrength) ? maxStrength : healed;
-    }
+    // asm HouseClass_DoInfantrySelfHeal:
+    //   mov edx,[ecx+164h] / xor eax,eax / test edx,edx / setnle al / retn
+    //   即：本阵营的 InfantrySelfHeal 累计加成 > 0。
+    return InfantrySelfHeal > 0;
 }
 
-void HouseClass::DoUnitsSelfHeal()
+bool HouseClass::DoUnitsSelfHeal() const
 {
-    const int32 step = this->Get_Unit_Self_Heal_Step();
-    if (step <= 0) {
-        return;
-    }
-
-    for (int32 i = 0; i < this->OwnedUnits.GetCount(); ++i) {
-        UnitClass* pUnit = this->OwnedUnits[i];
-        if (pUnit == nullptr || pUnit->IsDead()) {
-            continue;
-        }
-
-        const int32 strength = pUnit->Health;
-        const int32 maxStrength = pUnit->MaxHealth;
-        if (strength <= 0 || maxStrength <= 0 || strength >= maxStrength) {
-            continue;
-        }
-
-        const int32 healed = strength + step;
-        pUnit->Health = (healed > maxStrength) ? maxStrength : healed;
-    }
+    // asm HouseClass_DoUnitsSelfHeal:
+    //   mov edx,[ecx+168h] / xor eax,eax / test edx,edx / setnle al / retn
+    return UnitsSelfHeal > 0;
 }
 
 // ============================================================================
@@ -5948,6 +5952,10 @@ void HouseClass::RegisterTechnoGain_PrereqCounters(TechnoClass* pTechno)
     switch (pTechno->WhatAmI()) {
         case AbstractType::Building:
             this->OwnedBuildingTypeCountsEver[typeIndex]++;
+            // 注：自愈加成的累加**不在这里** —— asm 把它放在
+            //   BuildingClass::Grand_Opening（建筑落成动画播完那一刻）和
+            //   BuildingClass_Captured（被占领时给新主），见
+            //   Abstract/BuildingClass.cpp 的 Grand_Opening()。
             break;
         case AbstractType::Infantry:
             this->OwnedInfantryTypeCountsEver[typeIndex]++;
@@ -6294,22 +6302,62 @@ bool HouseClass::SuspendProductionOf(TechnoTypeClass* pType)
     return true;
 }
 
+// ============================================================================
+// asm: signed int __thiscall HouseClass_AbandonProductionOf(
+//          HouseClass *this, int abstractID, int idx, char a4, char all)
+//      (asm:556879)
+//
+//   按 abstractID 从六张工厂缓存槽（+0x53AC 建筑 / +0x53B0 步兵 /
+//   +0x53B4 陆战载具 / +0x53B8 水上载具 / +0x53BC 防御 / +0x53CC）取
+//   FactoryClass*，然后：
+//     1. FactoryClass_RemoveFromQueue(pType) —— 把已排队的同名项摘掉；
+//        命中则让侧边栏对应图标标脏（asm: StripClass::Flag_To_Redraw）。
+//     2. 若当前在制品正是这个类型 → FactoryClass::Abandon()，由它按
+//        "应付 − 剩余" 退还已付部分（asm: loc_4FABA4）。
+//
+//   ★ 这里**没有** 25% 违约金。旧实现自己发明了 `Cost*mult/4` 退款，
+//     既不符合 asm，又因为完全没有动队列，导致右键取消后图标仍留在
+//     队列里、工厂继续把它造出来 —— 这也是 FactoryClass::RemoveFromQueue
+//     一直是孤儿的根本原因。
+// ============================================================================
 bool HouseClass::AbandonProductionOf(TechnoTypeClass* pType)
 {
-    BuildingClass* pFactory = this->GetFactoryProducingThis(pType);
-    if (pFactory == nullptr) {
+    if (pType == nullptr) {
         return false;
     }
 
-    // asm: int __thiscall HouseClass_SetScoutDestination(HouseClass_old *this, HouseClass_old *target)   (asm:576677)
-    //  剩余部分作为违约金扣掉。
-    const int32 refund = static_cast<int32>(pType->Cost * this->Get_Cost_Mult(pType)) / 4;
-    if (refund > 0) {
-        this->GiveMoney(refund);
+    // 1) 普通工厂：按类型类别查六槽之一
+    FactoryClass* pFac = this->Fetch_Factory(static_cast<int32>(pType->WhatAmI()),
+                                             pType->Naval, 0);
+
+    // 2) 超武等不走普通工厂的项目：退回"秘密生产"建筑上的工厂
+    if (pFac == nullptr) {
+        BuildingClass* pSecret = this->GetFactoryProducingThis(pType);
+        if (pSecret != nullptr) {
+            pFac = pSecret->Factory;
+        }
+    }
+    if (pFac == nullptr) {
+        return false;
     }
 
-    // asm: int __thiscall HouseClass_SetScoutDestination(HouseClass_old *this, HouseClass_old *target)   (asm:576677)
+    // 3) 摘队列（asm: FactoryClass_RemoveFromQueue）
+    const bool removed = pFac->RemoveFromQueue(pType);
 
+    // 4) 正在生产的就是它 → 取消并退已付部分（asm: FactoryClass::Abandon）
+    const bool wasCurrent = (pFac->GetCurrentOrder() == pType);
+    if (wasCurrent) {
+        pFac->AbandonProduction();
+    }
+
+    if (!removed && !wasCurrent) {
+        return false;
+    }
+
+    // 5) 让侧边栏重绘该图标（asm: StripClass::Flag_To_Redraw）
+    if (DisplayClass::Instance != nullptr) {
+        DisplayClass::Instance->MarkToRedraw();
+    }
     return true;
 }
 
@@ -7134,16 +7182,25 @@ bool HouseClass::GetPlanningWaypointProperties(const CellStruct& cell, int32* id
     return false;
 }
 
-void HouseClass::AcquiredThreatNode(const CellStruct& cell)
+// ----------------------------------------------------------------------------
+// asm: void __thiscall HouseClass_AcquiredThreatNode(HouseClass_old *this)   (asm:584985)
+//
+//   mov [ecx+HasThreatNode], 1
+//
+//   由 BuildingClass::Unlimbo 在落成建筑带 IsThreatRatingNode 时调用：本房
+//   自此拥有一个"威胁评级节点"，AI 扩张决策（HouseClass::Update_AI 的基地
+//   评估段）会读取该位。原版是纯粹的置位，没有参数。
+// ----------------------------------------------------------------------------
+void HouseClass::AcquiredThreatNode()
 {
-    // asm: HouseClass_Fire_PsyDom
-    Set_Target_Cell(cell);
+    HasThreatNode = true;
 }
 
-void HouseClass::Fire_PsyDom(const CellStruct& target)
+void HouseClass::Fire_PsyDom(int32 a3)
 {
-    // asm: int __fastcall HouseClass_TryFindEligibleAITriggers(VectorPtrAITeamTypeClass *resultVector_, HouseClass_old *Owner, int arg)   (asm:1543744)
-    (void)target;
+    // asm 0x587128 HouseClass_Fire_PsyDom(this, byte arg0)：外层那个字节实参
+    //   在原版里不被读取，真正的选点逻辑与 Fire_PsychicDominator 同源。
+    (void)a3;
     Fire_PsychicDominator();
 }
 
@@ -7553,10 +7610,12 @@ void HouseClass::Update_AI_TryFireSW()
             Fire_LightningStorm();
             break;
         case SuperWeaponType::PsychicDominator:
-            Fire_PsychicDominator();
+            // asm Update_AI_TryFireSW jumptable case 7 → HouseClass_Fire_PsyDom
+            Fire_PsyDom(pSuper->Type->GetArrayIndex());
             break;
         case SuperWeaponType::GeneticConverter:
-            Fire_GeneticMutator();
+            // asm Update_AI_TryFireSW jumptable case 9 → HouseClass_Fire_GenMutator
+            Fire_GenMutator(pSuper->Type->GetArrayIndex());
             break;
         case SuperWeaponType::ParaDrop:
         case SuperWeaponType::AmerParaDrop:
@@ -7973,14 +8032,12 @@ bool HouseClass::ClickWaypoint_unused(const CoordStruct* pPos)
             continue;
         }
 
-        const int32 count = pPath->GetWaypointCount();
-        for (int32 j = 0; j < count; ++j) {
-            const CellStruct* pNode = pPath->GetWaypoint(j);
-            if (pNode != nullptr && pNode->X == cell.X && pNode->Y == cell.Y) {
-                // asm: cmp 路线号, [this+20Ch] ; jnz -> 返回
-                if (i != NextPlanningWaypointSlot) {
-                    return false;
-                }
+        // asm: 5022A3 call WaypointPathClass_WaypointExistsHere —— 该格是否
+        //   已经是本路线的节点（原版命中时还会把节点下标写回 wpt+24h）。
+        if (pPath->WaypointExistsHere(cell)) {
+            // asm: cmp 路线号, [this+20Ch] ; jnz -> 直接返回
+            if (i != NextPlanningWaypointSlot) {
+                return false;
             }
         }
     }
@@ -8121,7 +8178,13 @@ bool HouseClass::Can_Produce_Type(TechnoTypeClass* pType) const
     }
 
     // asm: 类型 TechLevel 高于本房科技等级则不可造（-1 = 不限）。
-    if (pType->TechLevel != -1 && pType->TechLevel > TechLevel) {
+    //   ★ TechLevel 为 0 表示"还没从剧本/Rules 初始化"（两条 House 创建
+    //     路径都可能早于 TheRules 就绪）。此时按 Rules 的缺省值算，
+    //     否则玩家一个东西都造不了：侧边栏空白、点图标也不下单。
+    int32 tech = TechLevel;
+    if (tech <= 0 && TheRules != nullptr)
+        tech = TheRules->TechLevel;
+    if (pType->TechLevel != -1 && pType->TechLevel > tech) {
         return false;
     }
 

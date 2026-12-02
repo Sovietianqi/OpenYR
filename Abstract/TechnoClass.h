@@ -122,6 +122,7 @@ public:
         , SlaveOwner(nullptr)      // asm: _TechnoClass.t.SlaveOwner (+0x2DC)
         , BehindAnim(nullptr)      // asm: _TechnoClass.t.BehindAnim (+0x128)
         , DeployingAnim(nullptr)   // asm: _TechnoClass.t.DeployingAnim (+0x12C)
+        , DamageState(1)           // 初始健康（eDamageState::Green）
     {
         // asm: TechnoClass_CTOR links the new instance into the global
         //   TechnoClass::Array; every engine sweep (AI, radar, save) walks
@@ -424,10 +425,16 @@ public:
     //    同一个伤害被缩放两次（50% Verses 实际只吃 25%）。
     //
     //    pFinalDamage 非空时回报实际扣掉的血量（缩放 + Verses 之后）。
+    //
+    //    distance —— 目标到爆心的距离（leptons），来自原版 ReceiveDamage 的
+    //      TypeSource 形参（ObjectClass_ReceiveDamage 把它当 GetTotalDamage
+    //      的第 4 实参 `wat` 使用）。0 = 正中心 = 满伤；>= CellSpread*256 时
+    //      衰减到 PercentAtMax。默认 0 让旧调用点行为不变。
     bool TakeDamage_Impl(int32 damage, ObjectClass* pSource,
                          WarheadTypeClass* pWarhead,
                          int32* pFinalDamage = nullptr,
-                         bool ignoreDefenses = false);
+                         bool ignoreDefenses = false,
+                         int32 distance = 0);
 
     // ------------------------------------------------------------------------
     // asm: eDamageState __thiscall TechnoClass_ReceiveDamage(
@@ -547,7 +554,12 @@ public:
     virtual bool HasTurret() const;
     virtual bool CanDeploySlashUnload() const { return false; }
     virtual bool IsUnitFactory() const { return false; }
-    virtual void TakeDamage(int32 damage, ObjectClass* source, WarheadTypeClass* warhead) {}
+    // asm: 溅射/碾压/脚本伤害的统一入口（原版 ObjectClass_ReceiveDamage 的
+    //   通用调用点）。**原先这里是空实现 `{}`**，于是 DamageArea::ApplyToTechno
+    //   里那句 `pTarget->TakeDamage(...)` 什么都不做 —— 所有 CellSpread 武器、
+    //   炸弹、闪电风暴对车辆/建筑/飞机完全无效（只加燃烧、恐慌状态，不扣血）。
+    //   实现见 .cpp：统一转调 ReceiveDamage，与直击共用一条结算链。
+    virtual void TakeDamage(int32 damage, ObjectClass* source, WarheadTypeClass* warhead);
     virtual bool IsEngineer() const { return false; }
     virtual bool IsCloseEnough(AbstractClass* pTarget, int32 idxWeapon) const { return false; }
     virtual bool IsCloseEnoughToAttack(AbstractClass* pTarget) const { return false; }
@@ -623,6 +635,19 @@ public:
  // TechnoClass_GetHealthState: 0 = healthy, 1 = damaged,
     // 2 = critical, matching the rules-side health thresholds.
     virtual int32 GetHealthState() const;
+
+    // ------------------------------------------------------------------------
+    // UpdateDamageState —— 把当前血量换算成 eDamageState 并记到 DamageState。
+    //
+    //   返回值：状态发生变化时返回新状态（1 绿 / 2 黄 / 3 红 / 4 死），
+    //           未变化返回 0（eDamageState::Unchanged）。
+    //   原版在每个伤害入口（ReceiveDamage / TakeDamage 系列）末尾调一次，
+    //   血线变化会触发一次动画/音效（本树没有 OnDamageStateChange 虚槽，
+    //   因此只更新字段并返回状态，调用方可据此播放）。
+    //   asm: ObjectClass_ReceiveDamage loc_5F5498..loc_5F5505 的
+    //        dsNowYellow / dsNowRed 判定。
+    // ------------------------------------------------------------------------
+    int32 UpdateDamageState();
  // TechnoClass_GetXYDistanceFrom: planar distance to another
     // object, in leptons.
     virtual double GetXYDistanceFrom(const AbstractClass* pOther) const;
@@ -1472,6 +1497,12 @@ public:
     //   因为工程没有按字节偏移存取的代码（无 reinterpret_cast<TechnoClass*>(+n)）。
     AnimClass*      BehindAnim;
     AnimClass*      DeployingAnim;
+
+    // asm: _TechnoClass.t.HealthState / eDamageState —— 上一次结算后的血条
+    //   状态（1 绿 / 2 黄 / 3 红 / 4 死）。UpdateDamageState 用它做"是否跨线"
+    //   的比较基准；初值 1（健康），所以满血单位第一次挨打不会误报状态变化。
+    //   ★ 新成员只能追加在类尾，保证已有成员偏移与虚表不变。
+    int32           DamageState;
 
 protected:
     explicit TechnoClass(noinit_t) noexcept : RadioClass(noinit) {}

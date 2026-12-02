@@ -31,6 +31,8 @@
 #include <cctype>
 #include <cmath>
 #include <cwchar>
+#include <string>
+#include <vector>
 
 //========================================================================
 // INIClass - Implementation
@@ -260,14 +262,80 @@ void INIClass::Clear(const char* pSection, const char* pKey)
     }
 }
 
-// asm: CCINIClass::Load (0x474200) —— 从 CCFileClass 读整份文件，再交给
-//   INIFile 管道逐行解析。原版用 FileStraw 流式读，重建侧一次性读进内存：
-//   文件规格最多几 MB，代价可以忽略，且能顺带算一次内容摘要（见 ReadCCFile）。
-bool INIClass::LoadFile(CCFileClass* pFile)
-{
-    if (pFile == nullptr)
-        return false;
+// ===========================================================================
+// [#include] 递归包含
+//
+//   gamemd 的 INI 库没有包含指令（asm 里搜不到 "#include" 字符串常量），
+//   这条是本树的扩展：一个 `[#include]` 节，键名随意（习惯写 1/2/3…），
+//   值是文件名。解析完当前文件后按节内顺序逐个读入并递归展开，效果等同于
+//   把被包含文件的内容原地插到当前文件末尾（因为 LoadFromBuffer 是合并语义，
+//   后读的键覆盖先读的键）。
+//
+//   保护：
+//     · 深度上限 INI_INCLUDE_MAX_DEPTH，超过即静默放弃该分支；
+//     · 用"文件名栈"做循环检测（大小写不敏感、'\\' 与 '/' 视为同一字符），
+//       自包含 A→A、A→B→A 都会被截断；
+//     · 键列表先快照再遍历，避免子文件继续往同一个 [#include] 节里加键导致
+//       同一条目被重复展开。
+// ===========================================================================
 
+namespace {
+
+const int INI_INCLUDE_MAX_DEPTH = 16;
+
+// 去首尾空白；'\\' 统一成 '/'。比较与打开都用这个形态。
+void INI_NormalizePath(const char* pIn, std::string& out)
+{
+    out.clear();
+    if (pIn == nullptr) return;
+
+    while (*pIn != '\0' && static_cast<unsigned char>(*pIn) <= 0x20)
+        ++pIn;
+
+    size_t len = std::strlen(pIn);
+    while (len > 0 && static_cast<unsigned char>(pIn[len - 1]) <= 0x20)
+        --len;
+
+    out.assign(pIn, len);
+    for (size_t i = 0; i < out.size(); ++i)
+        if (out[i] == '\\') out[i] = '/';
+}
+
+// 相对路径解析：parent 为 "Dir/Sub/A.ini" 时，child "B.ini" ->
+// "Dir/Sub/B.ini"。child 自身带目录或是绝对路径时原样返回。
+void INI_ResolveRelative(const std::string& parent, const std::string& child,
+                         std::string& out)
+{
+    out = child;
+    if (child.empty()) return;
+    if (child[0] == '/') return;
+    if (child.size() > 1 && child[1] == ':') return;     // 盘符
+    if (child.find('/') != std::string::npos) return;     // 自带目录
+
+    const size_t slash = parent.find_last_of('/');
+    if (slash == std::string::npos) return;
+    out.assign(parent, 0, slash + 1);
+    out += child;
+}
+
+bool INI_PathInStack(const std::vector<std::string>& stack, const std::string& path)
+{
+    for (size_t i = 0; i < stack.size(); ++i)
+    {
+        if (strcasecmp(stack[i].c_str(), path.c_str()) == 0)
+            return true;
+    }
+    return false;
+}
+
+// 读整份文件到新分配的缓冲（调用方负责 YRMemory::Deallocate）。
+bool INI_ReadWholeFile(CCFileClass* pFile, char** ppBuffer, size_t* pSize)
+{
+    if (ppBuffer == nullptr || pSize == nullptr) return false;
+    *ppBuffer = nullptr;
+    *pSize = 0;
+
+    if (pFile == nullptr) return false;
     if (!pFile->Open(static_cast<int32>(FileAccessMode::Read)))
         return false;
 
@@ -278,26 +346,117 @@ bool INIClass::LoadFile(CCFileClass* pFile)
         return false;
     }
 
-    char* buffer = static_cast<char*>(YRMemory::Allocate(static_cast<size_t>(fileSize) + 1));
-    if (buffer == nullptr)
+    char* pBuffer = static_cast<char*>(YRMemory::Allocate(static_cast<size_t>(fileSize) + 1));
+    if (pBuffer == nullptr)
     {
         pFile->Close();
         return false;
     }
 
-    const int32 bytesRead = pFile->Read(buffer, fileSize);
+    const int32 bytesRead = pFile->Read(pBuffer, fileSize);
     pFile->Close();
 
     if (bytesRead <= 0)
     {
-        YRMemory::Deallocate(buffer);
+        YRMemory::Deallocate(pBuffer);
         return false;
     }
-    buffer[bytesRead] = '\0';
 
-    const bool parsed = LoadFromBuffer(buffer, static_cast<size_t>(bytesRead), false);
+    pBuffer[bytesRead] = '\0';
+    *ppBuffer = pBuffer;
+    *pSize = static_cast<size_t>(bytesRead);
+    return true;
+}
+
+// 展开 pINI 里已解析出的 [#include] 节点。selfPath 是"谁包含了我"，
+// 用于相对路径与循环检测。
+void INI_ExpandIncludes(INIClass* pINI, const std::string& selfPath,
+                        int depth, std::vector<std::string>& stack)
+{
+    if (pINI == nullptr) return;
+    if (depth > INI_INCLUDE_MAX_DEPTH) return;
+
+    const char* const kIncludeSection = "#include";
+    const int32 count = pINI->GetKeyCount(kIncludeSection);
+    if (count <= 0) return;
+
+    // 快照：子文件会继续往同名节里加键，边遍历边取会重复处理。
+    std::vector<std::string> names;
+    names.reserve(static_cast<size_t>(count));
+    for (int32 i = 0; i < count; ++i)
+    {
+        const char* pName = pINI->GetKeyName(kIncludeSection, i);
+        if (pName != nullptr)
+            names.push_back(pName);
+    }
+
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        const char* pValue = pINI->GetString(kIncludeSection, names[i].c_str());
+        if (pValue == nullptr) continue;
+
+        std::string raw;
+        INI_NormalizePath(pValue, raw);
+        if (raw.empty()) continue;
+
+        // 先按"相对于包含者"解析，失败再按原样（MIX 里的路径通常是根相对）。
+        std::string resolved;
+        INI_ResolveRelative(selfPath, raw, resolved);
+
+        CCFileClass probe(resolved.c_str());
+        if (!probe.IsAvailable())
+        {
+            CCFileClass probeRaw(raw.c_str());
+            if (!probeRaw.IsAvailable())
+                continue;                       // 缺文件：静默跳过，与原版"缺键=缺省"一致
+            resolved = raw;
+        }
+
+        if (INI_PathInStack(stack, resolved))
+            continue;                           // 循环包含：截断
+
+        CCFileClass includeFile(resolved.c_str());
+        char* pBuffer = nullptr;
+        size_t size = 0;
+        if (!INI_ReadWholeFile(&includeFile, &pBuffer, &size))
+            continue;
+
+        pINI->LoadFromBuffer(pBuffer, size, false);
+        YRMemory::Deallocate(pBuffer);
+
+        stack.push_back(resolved);
+        INI_ExpandIncludes(pINI, resolved, depth + 1, stack);
+        stack.pop_back();
+    }
+}
+
+} // namespace
+
+// asm: CCINIClass::Load (0x474200) —— 从 CCFileClass 读整份文件，再交给
+//   INIFile 管道逐行解析。原版用 FileStraw 流式读，重建侧一次性读进内存：
+//   文件规格最多几 MB，代价可以忽略，且能顺带算一次内容摘要（见 ReadCCFile）。
+bool INIClass::LoadFile(CCFileClass* pFile)
+{
+    if (pFile == nullptr)
+        return false;
+
+    char* buffer = nullptr;
+    size_t bytesRead = 0;
+    if (!INI_ReadWholeFile(pFile, &buffer, &bytesRead))
+        return false;
+
+    const bool parsed = LoadFromBuffer(buffer, bytesRead, false);
     YRMemory::Deallocate(buffer);
-    return parsed;
+    if (!parsed)
+        return false;
+
+    // 解析成功后展开 [#include]（本树扩展，见上方注释）。
+    std::vector<std::string> stack;
+    std::string selfPath;
+    INI_NormalizePath(pFile->GetFileName(), selfPath);
+    stack.push_back(selfPath);
+    INI_ExpandIncludes(this, selfPath, 0, stack);
+    return true;
 }
 
 // ===========================================================================
@@ -426,8 +585,46 @@ bool INIClass::LoadFromBuffer(const char* pData, size_t nSize, bool bLoadComment
         INI_Trim(pKey);
         if (*pKey == '\0')
             continue;
+
+        // ------------------------------------------------------------------
+        // `Key+=Value` 追加语义。
+        //
+        //   gamemd 的 INI 库（asm: INIFile/FileStraw 管道，sub_525A60）里
+        //   **没有** `+=` 这条指令——键名整体按字符串比较，`Foo+` 会被当成
+        //   另一个键。这里实现的是本树的扩展，供 mod 工具链与合成测试使用，
+        //   语义固定为：去掉键尾的 '+'，把值追加到同名键已有值之后，中间补
+        //   一个 ','（YR 里所有"列表型"键都是逗号分隔，追加必须是列表语义）。
+        //   键不存在时等价于普通赋值（不产生前导逗号）。
+        // ------------------------------------------------------------------
+        bool bAppend = false;
+        {
+            const size_t keyLen = std::strlen(pKey);
+            if (keyLen > 0 && pKey[keyLen - 1] == '+')
+            {
+                bAppend = true;
+                pKey[keyLen - 1] = '\0';
+                INI_Trim(pKey);
+                if (*pKey == '\0')
+                    continue;
+            }
+        }
+
         while (*pValue != '\0' && static_cast<unsigned char>(*pValue) <= 0x20)
             ++pValue;
+
+        if (bAppend)
+        {
+            INIEntry* pExisting = FindEntry(pSection->Name, pKey);
+            if (pExisting != nullptr && pExisting->Value != nullptr &&
+                pExisting->Value[0] != '\0')
+            {
+                std::string merged(pExisting->Value);
+                merged += ',';
+                merged += pValue;
+                SetEntryValue(pExisting, merged.c_str());
+                continue;
+            }
+        }
 
         INIEntry* pEntry = GetOrCreateEntry(pSection->Name, pKey);
         if (pEntry != nullptr)
@@ -576,7 +773,16 @@ int32 INIClass::ReadString(const char* pSection, const char* pKey,
         pSrc = pDefault;
     }
 
-    std::strncpy(pBuffer, pSrc, bufferSize);
+    // 调用方常把自己已有的缓冲当 pDefault 传进来（例如
+    //   ReadString(sec, key, this->Name, this->Name, sizeof(this->Name))）。
+    //   此时 pSrc == pBuffer，strncpy 的源/目标重叠是 UB（ASAN 直接报
+    //   strncpy-param-overlap）。内容本来就一样，跳过拷贝即可。
+    if (pSrc != pBuffer)
+    {
+        std::strncpy(pBuffer, pSrc, bufferSize);
+    }
+    // 无条件补终止符：旧实现即使 pSrc == pBuffer 也会把最后一字节写成 0
+    //   （等价于把自引用缓冲截断到 bufferSize-1）。去掉它是行为变更。
     pBuffer[bufferSize - 1] = '\0';
     INI_Trim(pBuffer);
     return static_cast<int32>(std::strlen(pBuffer));
@@ -1567,6 +1773,17 @@ bool CCINIClass::ReadCCFile(CCFileClass* pFile, bool bDigest, bool bLoadComments
     }
 
     YRMemory::Deallocate(pBuffer);
+
+    // 摘要按"本文件原始字节"计算（见上），所以 [#include] 的展开放在摘要
+    // 比对之后：被包含文件不参与本文件的 SHA-1。本树扩展，见文件上方注释。
+    {
+        std::vector<std::string> stack;
+        std::string selfPath;
+        INI_NormalizePath(pFile->GetFileName(), selfPath);
+        stack.push_back(selfPath);
+        INI_ExpandIncludes(this, selfPath, 0, stack);
+    }
+
     return true;
 }
 

@@ -78,6 +78,26 @@ enum class ArmorType : int32 {
     Heavy = 5, Wood = 6, Steel = 7, Concrete = 8, Drone = 9, Special_1 = 10
 };
 
+// ----------------------------------------------------------------------------
+// eDamageState —— 原版 ObjectClass_ReceiveDamage / TechnoClass_ReceiveDamage
+//   的返回值（dsUnaffected / dsUnchanged / dsNowGreen / dsNowYellow /
+//   dsNowRed / dsNowDead / dsPostMortem）。
+//
+//   asm 依据：ObjectClass_ReceiveDamage（asm:1050238）用
+//     cmp tmpTransitionState, dsNowYellow / dsNowRed 判"这一发是否跨过血线"，
+//     并在 Health <= 0 时把返回值改成 4（dsNowDead，见 asm:1050720 一带）。
+//   调用方（AircraftClass_ReceiveDamage / TechnoClass_ReceiveDamage 末尾的
+//     switch）只认 0..4：0 不变、1 绿、2 黄、3 红、4 死。5 = 已被移除（PostMortem）。
+// ----------------------------------------------------------------------------
+enum class eDamageState : int32 {
+    Unchanged = 0,   // 血线未变（dsUnaffected / dsUnchanged 同为 0）
+    Green     = 1,   // 健康
+    Yellow    = 2,   // 受伤（跨过 ConditionYellow）
+    Red       = 3,   // 重创（跨过 ConditionRed）
+    Dead      = 4,   // 本发致死
+    PostMortem = 5   // 已从场上摘除后仍被扫到
+};
+
 enum class HouseType : int32 {
     None = 0, GDI = 1, Nod = 2, Neutral = 3, Special = 4,
     Soviet = 5, Allies = 6, Yuri = 7, Civilian = 8

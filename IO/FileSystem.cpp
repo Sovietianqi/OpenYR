@@ -706,9 +706,16 @@ bool CCFileClass::Exists() const
     if (FileName[0] == '\0')
         return false;
 
-    struct stat st;
-    int result = stat(FileName, &st);
-    return (result == 0 && S_ISREG(st.st_mode));
+    // 与 RawFileClass::Open 用同一条路径解析规则：大小写 / 分隔符回退。
+    //   零售档案名全大写（RA2MD.MIX），Linux 上常是小写，裸 stat 会漏。
+    char resolved[MAX_PATH_LEN];
+    if (Resolve_Disk_Path(FileName, resolved, sizeof(resolved)))
+        return true;
+
+    // 磁盘上没有：再查 MIX 注册表（原版 CCFileClass::Is_Available 同样是
+    //   「先磁盘、后 MIX」两条腿）。零售素材大多只存在于 ra2md.mix 里，
+    //   只认磁盘会让调色板/语音这类"先 Exists 再读"的调用全部落空。
+    return MixFileClass::FindFileByName(FileName) != nullptr;
 }
 
 int64 CCFileClass::Size() const
@@ -719,12 +726,20 @@ int64 CCFileClass::Size() const
     if (FileName[0] == '\0')
         return 0;
 
-    struct stat st;
-    int result = stat(FileName, &st);
-    if (result != 0 || !S_ISREG(st.st_mode))
-        return 0;
+    char resolved[MAX_PATH_LEN];
+    if (Resolve_Disk_Path(FileName, resolved, sizeof(resolved)))
+    {
+        struct stat st;
+        if (::stat(resolved, &st) == 0 && S_ISREG(st.st_mode))
+            return static_cast<int64>(st.st_size);
+    }
 
-    return static_cast<int64>(st.st_size);
+    // 磁盘上没有：MIX 索引里查长度（不复制数据）。
+    int32 mixLength = 0;
+    if (MixFileClass::FindFileByName(FileName, &mixLength) != nullptr)
+        return static_cast<int64>(mixLength);
+
+    return 0;
 }
 
 // ============================================================================

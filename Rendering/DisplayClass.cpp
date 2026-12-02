@@ -14,10 +14,14 @@
 #include "../Rendering/MouseClass.h"
 #include "../Abstract/FootClass.h"
 #include "../Abstract/TechnoClass.h"
+#include "../Abstract/BuildingClass.h"
+#include "../Abstract/BuildingTypeClass.h"
 #include "../Game/Game.h"
 #include "../Game/Externs.h"
 
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -30,6 +34,186 @@
 
 DisplayClass* DisplayClass::Instance = nullptr;
 
+// ============================================================================
+// 悬停提示文本（原版 DisplayClass::Help_Text 的落地存储）
+//
+//   asm: DisplayClass::Mouse_Left_Up / MouseMove 把光标下目标的 UI 名写进
+//   显示层的一块提示文本缓存，随后由 Draw 在光标附近贴出。本树此前
+//   Help_Text 写进函数内 static、且无人读取 —— 等于整个悬停提示链断开。
+//   这里把它提到文件作用域，供 Help_Text 写入、Draw 读取并真正画出来。
+// ============================================================================
+static wchar_t g_HelpText[256] = {0};
+
+// ============================================================================
+// 放置预览地基标记的跟随状态
+//
+//   asm: DisplayClass::Set_Cursor_Shape 在每次光标移动时先对上一次的地基
+//   中心调 MarkFoundation(旧, false)，再对新中心调 MarkFoundation(新, true)。
+//   这里用文件级状态记住上次中心格，避免旧标记在格子上累积。
+// ============================================================================
+namespace {
+CellStruct g_LastPreviewCenter;
+bool       g_PreviewActive = false;
+
+void Update_Placement_Preview(DisplayClass* pDisp, const CellStruct& center)
+{
+    if (pDisp == nullptr || pDisp->CurrentBuildingType == nullptr)
+        return;
+    if (g_PreviewActive)
+        pDisp->MarkFoundation(&g_LastPreviewCenter, false);
+    g_LastPreviewCenter = center;
+    g_PreviewActive = true;
+    pDisp->MarkFoundation(&g_LastPreviewCenter, true);
+}
+
+void Clear_Placement_Preview(DisplayClass* pDisp)
+{
+    if (g_PreviewActive && pDisp != nullptr)
+        pDisp->MarkFoundation(&g_LastPreviewCenter, false);
+    g_PreviewActive = false;
+}
+
+// ----------------------------------------------------------------------------
+// 放置预览回归夹具（OPENYR_PLACEMENT_SMOKE=1，仅用于无头自证）
+//
+//   放置模式的真实入口在侧边栏"建筑生产完成"分支（见 SidebarClass::
+//   ProcessCameoClick 的 cc_main），无头 200 帧剧本里不会跑到"完成"。为了
+//   能把 MarkFoundation / Draw_Placement_Grid / IsInView 这条链画出来，本夹具
+//   用**真实**的 BuildingTypeClass 与地图，按它的真实脚印尺寸构造偏移表，把
+//   光标中心设到视口中心格，走与侧边栏完全相同的预览路径（不涉及任何伪造
+//   的建筑数据）。帧 5 进入、帧 40 退出，供 OPENYR_DUMP 抓图核对。
+// ----------------------------------------------------------------------------
+void Maybe_Run_Placement_Smoke(DisplayClass* pDisp)
+{
+    if (std::getenv("OPENYR_PLACEMENT_SMOKE") == nullptr || pDisp == nullptr)
+        return;
+
+    static int32  s_tick = 0;
+    static CellStruct s_offsets[66];
+    ++s_tick;
+
+    if (s_tick == 5)
+    {
+        // 在可建建筑里挑脚印面积最大的那个类型（更直观地看到多格押印）。
+        BuildingTypeClass* pType = nullptr;
+        int32 bestArea = 0;
+        if (BuildingTypeClass::Array != nullptr)
+        {
+            for (int32 i = 0; i < BuildingTypeClass::Array->Count; ++i)
+            {
+                BuildingTypeClass* p = BuildingTypeClass::Array->Items[i];
+                if (p == nullptr) continue;
+                const int32 a = p->X_Foundation_Value() * p->Y_Foundation_Value(false);
+                if (a > bestArea) { bestArea = a; pType = p; }
+            }
+        }
+        if (pType == nullptr)
+            return;
+
+        int32 w = pType->X_Foundation_Value();
+        int32 h = pType->Y_Foundation_Value(false);
+        if (w <= 0) w = 1;
+        if (h <= 0) h = 1;
+        if (static_cast<long long>(w) * h > 64) { w = 1; h = 1; }
+
+        int32 n = 0;
+        for (int32 y = 0; y < h; ++y)
+            for (int32 x = 0; x < w; ++x)
+                s_offsets[n++] = CellStruct(static_cast<int16>(x), static_cast<int16>(y));
+        s_offsets[n++] = CellStruct(0x7FFF, 0x7FFF);
+
+        // 找一块"在视口内且可建"的落点：从地图中心向四周扩圈扫。
+        CellStruct center(0, 0);
+        bool found = false;
+        MapClass* pMap = MapClass::Instance;
+        if (pMap != nullptr)
+        {
+            const int32 cxm = pMap->MapWidth / 2;
+            const int32 cym = pMap->MapHeight / 2;
+            for (int32 r = 0; r < 24 && !found; ++r)
+            {
+                for (int32 dy = -r; dy <= r && !found; ++dy)
+                {
+                    for (int32 dx = -r; dx <= r && !found; ++dx)
+                    {
+                        CellStruct c(static_cast<int16>(cxm + dx),
+                                     static_cast<int16>(cym + dy));
+                        if (!pMap->Is_Placement_Allowed(c)) continue;
+                        if (!pDisp->IsInView(CellClass::Cell2Coord(c))) continue;
+                        center = c;
+                        found = true;
+                    }
+                }
+            }
+        }
+        if (!found)
+            return;
+
+        pDisp->CurrentBuildingType     = pType;
+        pDisp->CurrentFoundation_Data  = s_offsets;
+        pDisp->CurrentFoundation_CenterCell = center;
+        Update_Placement_Preview(pDisp, center);
+        std::fprintf(stderr, "[PLACEMENT] smoke on type=%s fp=%dx%d center=(%d,%d)\n",
+                     (pType->get_ID() != nullptr) ? pType->get_ID() : "?",
+                     w, h, (int)center.X, (int)center.Y);
+    }
+    else if (s_tick == 40)
+    {
+        Clear_Placement_Preview(pDisp);
+        pDisp->CurrentBuildingType    = nullptr;
+        pDisp->CurrentFoundation_Data = nullptr;
+        std::fprintf(stderr, "[PLACEMENT] smoke off\n");
+    }
+}
+
+// ============================================================================
+// 动作 → 光标形状（asm: DisplayClass::Mouse_Left_Up 末尾的巨大 switch）
+//
+//   asm 在把左键动作折算成 Action 后，用一张 73 分支的跳转表选出光标指针：
+//     c_Guard      (case 0x1A = Action::GuardArea)      -> DisplayClass_Cursor_Guard
+//     c_AttackMove (case 0x3E/3F = Action::AttackMove*)  -> DisplayClass_Cursor_AttackMove
+//     其余分支各自 push mpXXX（Move/Attack/Enter/Sell/Repair/...）后 call vt+48h。
+//   本树此前完全没有这段 switch —— Cursor_Guard / Cursor_AttackMove 因此零调用。
+//   这里按 asm 的映射重建，返回 MouseCursorType，供鼠标层真正切换。
+// ============================================================================
+MouseCursorType Resolve_Action_Cursor(DisplayClass* pDisp, Action action)
+{
+    // asm: c_Guard -> call DisplayClass_Cursor_Guard
+    if (action == Action::GuardArea)
+        return pDisp ? pDisp->Cursor_Guard() : MouseCursorType::GuardArea;
+
+    // asm: c_AttackMove -> call DisplayClass_Cursor_AttackMove
+    if (action == Action::AttackMoveNav || action == Action::AttackMoveTar)
+        return pDisp ? pDisp->Cursor_AttackMove() : MouseCursorType::Attack;
+
+    // 其余分支与原版 mpXXX 的语义一一对应。
+    switch (action)
+    {
+    case Action::Move:      return MouseCursorType::Move;
+    case Action::NoMove:    return MouseCursorType::NoMove;
+    case Action::Attack:
+    case Action::AreaAttack:return MouseCursorType::Attack;
+    case Action::Enter:     return MouseCursorType::Enter;
+    case Action::NoEnter:   return MouseCursorType::NoEnter;
+    case Action::Capture:
+    case Action::Heal:      return MouseCursorType::Enter;
+    case Action::Sell:
+    case Action::SellUnit:  return MouseCursorType::Sell;
+    case Action::NoSell:    return MouseCursorType::Sellable;
+    case Action::Repair:
+    case Action::GRepair:   return MouseCursorType::Repair;
+    case Action::NoRepair:
+    case Action::NoGRepair: return MouseCursorType::Repairable;
+    case Action::PlaceBeacon:      return MouseCursorType::PlaceBeacon;
+    case Action::PlaceWaypoint:
+    case Action::EnterWaypointMode:return MouseCursorType::PlaceWaypoint;
+    case Action::Demolish:  return MouseCursorType::Demolish;
+    case Action::Select:
+    case Action::ToggleSelect:
+    default:                return MouseCursorType::Normal;
+    }
+}
+}  // namespace
 // ============================================================================
 // Construction / Destruction
 // ============================================================================
@@ -67,7 +251,7 @@ DisplayClass::DisplayClass()
     , PowerToggleMode(false)
     , PlanningMode(false)
     , PlaceBeaconMode(false)
-    , CurrentSWTypeIndex(0)
+    , CurrentSWTypeIndex(-1)
     , unknown_11BC(0)
     , unknown_11C0(0)
     , unknown_11C4(0)
@@ -720,11 +904,15 @@ bool IssueActionToSelection(Action action, const CoordStruct& coords,
                             ObjectClass* pTarget)
 {
     DynamicVectorClass<ObjectClass*>& sel = TacticalClass::SelectedObjects;
+    (void)sel;
     bool any = false;
 
-    for (int32 i = 0; i < sel.Count; ++i)
+    // 通过 TacticalClass 的公开选择访问器遍历（原版 Draw/命令派发都走
+    //   CountSelected + GetNthSelected，而不是直接摸内部表）。
+    const int32 selCount = TacticalClass::CountSelected();
+    for (int32 i = 0; i < selCount; ++i)
     {
-        ObjectClass* pObj = sel[i];
+        ObjectClass* pObj = TacticalClass::GetNthSelected(i);
         if (pObj == nullptr)
             continue;
 
@@ -781,7 +969,19 @@ bool IssueActionToSelection(Action action, const CoordStruct& coords,
             break;
         case Action::Sell:
         case Action::SellUnit:
-            any |= pTechno->DispatchMission(Mission::Selling);
+            // 建筑出售在原版是 DisplayClass 直接调 BuildingClass::Sell(1)，
+            //   不是走 TechnoClass::DispatchMission —— 后者有一道"必须有
+            //   武器"的门（Can_Be_Commanded），把电厂 / 矿厂这类无武器建筑
+            //   全部挡在外面，点出售毫无反应。这里按原版语义直接调。
+            if (kind == AbstractType::Building)
+            {
+                static_cast<BuildingClass*>(pTechno)->Sell(1);
+                any = true;
+            }
+            else
+            {
+                any |= pTechno->DispatchMission(Mission::Selling);
+            }
             break;
         case Action::Harvest:
             any |= pTechno->DispatchMission(Mission::Harvest);
@@ -810,6 +1010,13 @@ void DisplayClass::LeftMouseButtonUp(
     // 格子被迷雾遮住时，除移动/区域警戒外一律不给指令。
     if (!ConvertAction(cell, false, pObject, action, false))
         return;
+
+    // asm: DisplayClass::Mouse_Left_Up 末尾按 Action 选光标形状（Guard /
+    //   AttackMove / Move / Attack / ...）。这里把折算出的 Action 交给同一个
+    //   映射函数并真正切到鼠标层 —— GuardArea 走 Cursor_Guard()，
+    //   AttackMove* 走 Cursor_AttackMove()。
+    if (MouseClass::Instance != nullptr)
+        MouseClass::Instance->UpdateCursor(Resolve_Action_Cursor(this, action), false);
 
     if (action == Action::Select)
     {
@@ -854,6 +1061,7 @@ void DisplayClass::RightMouseButtonUp(DWORD dwUnk) {
     bool changed = false;
 
     if (CurrentBuilding || CurrentBuildingType) {
+        Clear_Placement_Preview(this);
         CurrentBuilding = nullptr;
         CurrentBuildingType = nullptr;
         changed = true;
@@ -883,23 +1091,44 @@ void DisplayClass::RightMouseButtonUp(DWORD dwUnk) {
     // 移动或攻击。原版由 ConvertAction 依据目标归属折算，这里取其默认
     // 结果：敌方目标 -> Attack，友方/空地 -> Move。
     // ------------------------------------------------------------------
-    if (MouseClass::Instance == nullptr)
-        return;
-
-    const Point2D pt = MouseClass::Instance->CursorPosition;
+    // 光标位置：本层自己的 CursorPosition 由 Mouse_Move 持续更新，是权威值；
+    //   MouseClass 那份只在它自己的状态机里更新，两者可能不同步（侧边栏
+    //   分支会提前返回，不写 MouseClass）。这里以 DisplayClass 的为准。
+    const Point2D pt = CursorPosition;
     CoordStruct world;
     ScreenToTactical(pt, &world);
 
-    ObjectClass* pTarget = MouseClass::Instance->HoveredObject;
+    // 目标命中：走 TacticalClass 的可点选表（与画面同一套屏幕坐标）。
+    //   原来读 MouseClass::HoveredObject，那条链依赖 MouseClass::Instance
+    //   且用的是另一套投影，实例为空时右键永远只能"移动"不能"攻击"。
+    ObjectClass* pTarget = nullptr;
+    if (TacticalClass::Instance != nullptr)
+        pTarget = TacticalClass::Instance->HitTest(pt, TacticalClass::IsometricTileWidth);
+    else if (MouseClass::Instance != nullptr)
+        pTarget = MouseClass::Instance->HoveredObject;
+
     if (pTarget != nullptr && pTarget->Is_Selected())
         pTarget = nullptr;      // 点自己人身上不当作目标
 
-    Action action = Action::Move;
-    if (pTarget != nullptr)
+    // 动作判定统一走 DecideAction（原版 DisplayClass::TacticalClass::Action）：
+    //   模式位（出售/修理/电力/规划/信标）在函数开头已先行撤退，走到这里
+    //   只剩"空地 → Move、敌方单位 → Attack、己方 → Select"三种结果。
+    //   地形/污渍不算攻击目标，仍按 Move 处理。
+    CellStruct targetCell = CellClass::Coord2Cell(world);
+    Action action = DecideAction(targetCell, pTarget, 0);
+
+    if (action == Action::Attack)
     {
         const AbstractType kind = pTarget->WhatAmI();
-        if (kind != AbstractType::Terrain && kind != AbstractType::Smudge)
+        if (kind == AbstractType::Terrain || kind == AbstractType::Smudge)
+            action = Action::Move;
+        else
             action = ConvertAttack(Action::Attack);
+    }
+    else if (action != Action::Move)
+    {
+        // Select / None：右键不是"选择"手势，按原版退回移动。
+        action = Action::Move;
     }
 
     if (IssueActionToSelection(action, world, pTarget))
@@ -1051,6 +1280,9 @@ void DisplayClass::Draw(bool forced) {
     // delegated to the TacticalClass renderer which reads the view state
     // from this instance. forced != 0 时 UI 帧号用高亮色。
 
+    // 放置预览回归夹具（仅 OPENYR_PLACEMENT_SMOKE=1 时生效）。
+    Maybe_Run_Placement_Smoke(this);
+
     // Follow-cam: keep the tracked object centred on screen while it moves.
     if (FollowObject && ObjectToFollow && !ObjectToFollow->IsInLimbo) {
         CoordStruct coord;
@@ -1087,6 +1319,11 @@ void DisplayClass::Draw(bool forced) {
 
     if (TacticalClass::Instance) {
         TacticalClass::Instance->Draw();
+        // 放置预览：进入建筑放置后把地基逐格画成绿/红押印。TacticalClass::Draw
+        //   有"每帧只画一次"的帧号门，Phase 2-4 已先画过地形/对象，于是 Phase 6
+        //   这里往往被门挡住；预览必须在本函数（每帧必到）里补画，否则不显示。
+        if (CurrentBuildingType != nullptr)
+            TacticalClass::Instance->Draw_Placement_Grid();
     }
 
     // ------------------------------------------------------------------
@@ -1172,10 +1409,63 @@ void DisplayClass::Draw(bool forced) {
     }
 
     // ---- 4) 建造图标格（asm: 2 列 × N 行，步进 50×63）----
+    // 惰性建立侧边栏单例：本树此前 SidebarClass::Instance 恒为 nullptr，
+    // 于是 ProcessCameoClick / Draw_UI 全是死代码，屏幕上只有空降级格子。
+    // ★ 无条件调用：Ensure_Instance 内部自己判空，并负责"单例已存在但
+    //   cameo 表还没按当前玩家填过"的补填。只在 Instance==nullptr 时调，
+    //   会漏掉 Game 初始化建好 MouseClass（同时填了 SidebarClass::Instance）
+    //   的那条路径 —— 表现就是侧边栏一片灰格子、点也点不动。
+    SidebarClass::Ensure_Instance();
+    if (std::getenv("OPENYR_UI_DBG") != nullptr)
+    {
+        static bool s_reported = false;
+        if (!s_reported)
+        {
+            s_reported = true;
+            std::fprintf(stderr,
+                         "[UIBOOT] sidebar=%p mouse=%p player=%p panel=%d,%d,%d,%d\n",
+                         static_cast<void*>(SidebarClass::Instance),
+                         static_cast<void*>(MouseClass::Instance),
+                         static_cast<void*>(HouseClass::Player),
+                         panel.X, panel.Y, panel.Width, panel.Height);
+        }
+    }
     if (SidebarClass::Instance != nullptr)
         pxTotal += SidebarClass::Instance->Draw_UI(pSrf, panel);
     else
         pxTotal += UiDrawEmptyCameoGrid(pSrf, panel);
+
+    // ---- 5) 悬停提示（Help_Text 写入的 UI 名）----
+    //   DrawOnTop 在无头路径里不会跑（MainLoop 只调 BlitToScreen），所以
+    //   提示文本必须在这里真正落到本帧后缓冲上。放置模式下不弹提示，避免
+    //   与地基预览叠在一起。
+    if (g_HelpText[0] != L'\0' && CurrentBuildingType == nullptr)
+    {
+        int32 len = 0;
+        while (g_HelpText[len] != L'\0' && len < 255) ++len;
+
+        constexpr int32 kCharCellW = 7;   // Fancy_Text 字宽 6 + 间距 1
+        constexpr int32 kCharCellH = 8;
+        int32 tipW = len * kCharCellW + 8;
+        int32 tipH = kCharCellH + 4;
+        if (tipW < 12) tipW = 12;
+
+        int32 tipX = CursorPosition.X + 12;
+        int32 tipY = CursorPosition.Y + 12;
+        if (tipX + tipW > srfW) tipX = srfW - tipW - 1;
+        if (tipY + tipH > srfH) tipY = CursorPosition.Y - tipH - 4;
+        if (tipX < 0) tipX = 0;
+        if (tipY < 0) tipY = 0;
+
+        const Rectangle tipRect(tipX, tipY, tipW, tipH);
+        pxTotal += UiFill(pSrf, surfaceRect, tipRect, kUiPanelDark);
+        pxTotal += UiFrame(pSrf, surfaceRect, tipRect, kUiPanelLight, 0x0000);
+        textCount += UiText(pSrf, surfaceRect, g_HelpText, tipX + 4, tipY + 2,
+                            kUiTextColor);
+        if (g_bDebugMode)
+            std::fprintf(stderr, "[TIP] len=%d at (%d,%d) w=%d\n",
+                         len, tipX, tipY, tipW);
+    }
 
     if (g_bDebugMode)
     {
@@ -1239,29 +1529,58 @@ void DisplayClass::ZoomOut() {
     }
 }
 
+// ============================================================================
+// 坐标换算：屏幕像素 <-> 世界 leptons
+//
+// ⚠ 这里必须跟渲染侧是**同一个**变换，否则"看到的位置"和"点到的格子"会
+//   差一个视口偏移 —— 表现就是右键下令单位往反方向走、点单位选不中。
+//
+// 渲染侧的权威变换在 TacticalClass：
+//     CoordsToScreen(coord)            -> 世界投影（未减原点）
+//     GetTacticalOrigin()              -> TacticalPos - 半屏
+//     ScreenToCell(screenRelative)     -> 格子
+// 原版 DisplayClass::TacticalToScreen 就是 `CoordsToScreen - origin`（见
+// Is_In_Viewport / RegisterCellAsVisible 的注释），本函数现按同一式子实现。
+// 早期版本用的是自带 ViewPosition/ZoomLevel 的另一套式子，与渲染不一致，
+// 且整数除法把 1 格算成 1/256 格，点击几乎必然落在 (0,0)。
+// ============================================================================
 void DisplayClass::TacticalToScreen(const CoordStruct& coord, Point2D* outPoint) {
     if (!outPoint) return;
 
-    // Isometric projection: world (X, Y) to screen (x, y)
-    int32 screenX = (coord.X - coord.Y) * (CellWidthInPixels / 2) / LeptonsPerCell;
-    int32 screenY = (coord.X + coord.Y) * (CellHeightInPixels / 2) / LeptonsPerCell;
+    if (TacticalClass::Instance != nullptr) {
+        const Point2D projected = TacticalClass::Instance->CoordsToScreen(coord);
+        const Point2D origin    = TacticalClass::Instance->GetTacticalOrigin();
+        outPoint->X = projected.X - origin.X;
+        outPoint->Y = projected.Y - origin.Y - TacticalClass::AdjustForZ(coord.Z);
+        return;
+    }
 
-    // Adjust for Z (height) and apply zoom
-    screenY -= (coord.Z / LevelHeight);
-
-    outPoint->X = static_cast<int32>((screenX - ViewPosition.X) * ZoomLevel);
-    outPoint->Y = static_cast<int32>((screenY - ViewPosition.Y) * ZoomLevel);
+    // 退路（战术层尚未建立时）：等距解析式，与 CoordsToScreen 同构。
+    outPoint->X = (coord.X - coord.Y) * (CellWidthInPixels / 2) / LeptonsPerCell;
+    outPoint->Y = (coord.X + coord.Y) * (CellHeightInPixels / 2) / LeptonsPerCell
+                  - TacticalClass::AdjustForZ(coord.Z);
 }
 
 void DisplayClass::ScreenToTactical(const Point2D& point, CoordStruct* outCoord) {
     if (!outCoord) return;
 
-    // Reverse isometric projection: screen (x, y) to world (X, Y)
-    int32 worldX = (point.X / (CellWidthInPixels / 2) + point.Y / (CellHeightInPixels / 2)) * LeptonsPerCell / 2;
-    int32 worldY = (point.Y / (CellHeightInPixels / 2) - point.X / (CellWidthInPixels / 2)) * LeptonsPerCell / 2;
+    if (TacticalClass::Instance != nullptr) {
+        const Point2D origin = TacticalClass::Instance->GetTacticalOrigin();
+        const CellStruct cell = TacticalClass::Instance->ScreenToCell(
+            Point2D(point.X + origin.X, point.Y + origin.Y));
+        *outCoord = CellClass::Cell2Coord(cell);
+        outCoord->Z = 0;
+        return;
+    }
 
-    outCoord->X = worldX;
-    outCoord->Y = worldY;
+    // 退路：先补回视口原点，再做反等距。
+    const int32 sx = point.X + ViewPosition.X;
+    const int32 sy = point.Y + ViewPosition.Y;
+    const int32 cx = (sx / (CellWidthInPixels / 2) + sy / (CellHeightInPixels / 2)) / 2;
+    const int32 cy = (sy / (CellHeightInPixels / 2) - sx / (CellWidthInPixels / 2)) / 2;
+
+    *outCoord = CellClass::Cell2Coord(CellStruct(static_cast<int16>(cx),
+                                                 static_cast<int16>(cy)));
     outCoord->Z = 0;
 }
 
@@ -1302,22 +1621,19 @@ void DisplayClass::Read_INI() {
 }
 
 void DisplayClass::Help_Text(const wchar_t* text) {
-    // Cache the supplied help/tooltip string for overlay display. The text
-    // is stored in a function-local static buffer because the DisplayClass
-    // header exposes no dedicated storage for transient help text.
-    static wchar_t helpTextBuffer[256] = {0};
-
+    // 把悬停提示写进文件级缓存（Draw 会读它并在光标旁贴出）。
+    //   asm: DisplayClass 的提示串在鼠标移动时刷新；空串表示"无提示"。
     if (!text) {
-        helpTextBuffer[0] = L'\0';
+        g_HelpText[0] = L'\0';
         return;
     }
 
-    // Copy up to one less than the buffer capacity and null-terminate.
+    // 拷贝至多一个字符留出结尾的 NUL。
     size_t i = 0;
     for (; i < 255 && text[i] != L'\0'; ++i) {
-        helpTextBuffer[i] = text[i];
+        g_HelpText[i] = text[i];
     }
-    helpTextBuffer[i] = L'\0';
+    g_HelpText[i] = L'\0';
 }
 
 void DisplayClass::Mouse_Left_Release() {
@@ -1391,9 +1707,51 @@ CellStruct DisplayClass::FoundationBoundsSize(const CellStruct* pFoundationData)
 }
 
 void DisplayClass::MarkFoundation(CellStruct* BaseCell, bool Mark) {
-    // Mark or unmark foundation cells for building placement
-    (void)BaseCell;
-    (void)Mark;
+    // asm: sub_4A95A0(MapClass* this, wXY* coords, int a3) ——
+    //   ebp = coords（建筑中心格），bl = a3（置位/清除标志）。
+    //   esi = [this+117Ch] = FoundationStart（= CurrentFoundation_Data，偏移表，
+    //   以 {0x7FFF,0x7FFF} 结尾）。逐项：
+    //     cell = coords + offset
+    //     if (!In_Radar(cell)) continue
+    //     pCell = Coord_Cell(cell)
+    //     a3 ? (pCell->flags |= 2) : (pCell->flags &= ~2)
+    //
+    //   原版 +0x12Ch 是格子标志字，bit1(0x2) 就是"该格属于本次放置地基"
+    //   的标记。本树把 +0x12C 拆成了 Field_12C（原始字）与 AltFlags（强类型），
+    //   两者都要落，否则 HasAltFlag() 的消费者看不到（同 CellClass::Smth2）。
+    if (BaseCell == nullptr)
+        return;
+
+    MapClass* pMap = MapClass::Instance;
+    if (pMap == nullptr)
+        return;
+
+    // 无脚印偏移表 → 按单格处理（原版 FoundationData 缺失时的等价语义）。
+    auto markCell = [Mark](CellClass* pCell) {
+        if (pCell == nullptr)
+            return;
+        if (Mark) {
+            pCell->Field_12C |= 0x2u;
+        } else {
+            pCell->Field_12C &= ~0x2u;
+        }
+        pCell->SetAltFlag(AltCellFlags::ContainsBuilding, Mark);
+    };
+
+    if (CurrentFoundation_Data == nullptr) {
+        markCell(pMap->GetCellAt(*BaseCell));
+        return;
+    }
+
+    const CellStruct* pIter = CurrentFoundation_Data;
+    while (pIter->X != 0x7FFF || pIter->Y != 0x7FFF) {
+        CellStruct cell;
+        cell.X = static_cast<int16>(BaseCell->X + pIter->X);
+        cell.Y = static_cast<int16>(BaseCell->Y + pIter->Y);
+        ++pIter;
+
+        markCell(pMap->GetCellAt(cell));
+    }
 }
 
 void DisplayClass::SetActiveFoundation(CellStruct* Coords) {
@@ -2487,8 +2845,9 @@ void DisplayClass::Mouse_Right_Press(const Point2D& /*point*/)
     // 7) asm: [esi+11B4h] = PlaceBeaconMode
     if (PlaceBeaconMode){ PlaceBeaconMode = false; MarkToRedraw(); return; }
 
-    // 8) asm: call Unselect_All
-    TacticalClass::DeselectAll();
+    // 8) asm: 无任何模式需要撤退时，右键不改变当前选择集 ——
+    //   真正的"移动/攻击"指令由紧随其后的 RightMouseButtonUp 按选择集下达。
+    //   这里只标记重绘；若在此 Unselect_All，抬键时就没有可下令的对象了。
     MarkToRedraw();
 }
 
@@ -2644,16 +3003,92 @@ void DisplayClass::Mouse_Left_Up(const Point2D& point)
 // Mouse_Move - Cursor tracking / hover (asm: asm:768)
 //
 // asm: DisplayClass_MouseMove(this, int* elementID, dwXY* mouseCoords) retn
-//   0Ch —— 记录最新光标位置并刷新 UI 悬停态。
+//   0Ch —— 记录最新光标位置，刷新悬停态：
+//     1) 命中光标下对象 → Help_Text(该对象 UI 名)；无对象 → 清空提示；
+//     2) 按 DecideAction 折算悬停动作 → 切换光标形状（含 Guard/AttackMove）；
+//     3) 放置模式下地基预览跟随光标（MarkFoundation 标/撤）。
 // =============================================================================
 void DisplayClass::Mouse_Move(const Point2D& point)
 {
     CursorPosition = point;
 
-    // asm: 悬停格 → 帮助文本/光标形状由 Gadget 层随最新坐标刷新；
-    // 若处于放置模式则保持屏幕 live，供脚印预览跟随光标。
-    if (CurrentBuildingType != nullptr)
-        MarkToRedraw();
+    // 光标停在侧边栏上时，战场不该有悬停反馈（侧边栏自己接管 tooltip/点击）。
+    const Rectangle sidePanel = SidebarClass::Panel_Rect(ScreenWidth, ScreenHeight);
+    const bool overSidebar = (point.X >= sidePanel.X &&
+                              point.X < sidePanel.X + sidePanel.Width &&
+                              point.Y >= sidePanel.Y &&
+                              point.Y < sidePanel.Y + sidePanel.Height);
+
+    // 光标下对象（与右键下令同一套命中测试/投影）。
+    ObjectClass* pTarget = nullptr;
+    if (!overSidebar && TacticalClass::Instance != nullptr)
+        pTarget = TacticalClass::Instance->HitTest(point, TacticalClass::IsometricTileWidth);
+
+    CoordStruct world;
+    ScreenToTactical(point, &world);
+    const bool inView = !overSidebar && IsInView(world);
+
+    // ---- 1) 悬停提示文本 ----
+    if (inView && pTarget != nullptr)
+    {
+        const wchar_t* pName = nullptr;
+        const AbstractType kind = pTarget->WhatAmI();
+        if (kind == AbstractType::Unit || kind == AbstractType::Infantry ||
+            kind == AbstractType::Aircraft || kind == AbstractType::Building)
+        {
+            TechnoClass* pTechno = static_cast<TechnoClass*>(pTarget);
+            if (pTechno->TechnoType != nullptr)
+            {
+                pName = pTechno->TechnoType->GetUIName();
+                // UIName 由 CSF 载入，本树无 CSF 时为空 —— 退回类型 ID，
+                //   保证悬停仍能给出一行可辨识的提示。
+                if (pName == nullptr || pName[0] == L'\0')
+                {
+                    static wchar_t s_nameBuf[128];
+                    const char* pID = pTechno->TechnoType->get_ID();
+                    int32 i = 0;
+                    if (pID != nullptr)
+                    {
+                        for (; pID[i] != '\0' && i < 127; ++i)
+                            s_nameBuf[i] = static_cast<wchar_t>(
+                                static_cast<unsigned char>(pID[i]));
+                    }
+                    s_nameBuf[i] = L'\0';
+                    if (i > 0)
+                        pName = s_nameBuf;
+                }
+            }
+        }
+        Help_Text(pName);
+    }
+    else
+    {
+        Help_Text(nullptr);
+    }
+
+    // ---- 2) 悬停动作 → 光标形状 ----
+    if (MouseClass::Instance != nullptr)
+    {
+        Action hoverAction = overSidebar ? Action::None
+                                         : DecideAction(CellClass::Coord2Cell(world), pTarget, 0);
+        MouseCursorType cur = Resolve_Action_Cursor(this, hoverAction);
+        MouseClass::Instance->UpdateCursor(cur, false);
+
+        if (g_bDebugMode)
+        {
+            std::fprintf(stderr, "[HOVER] pt=(%d,%d) sidebar=%d inView=%d target=%p action=%d cursor=%d help=\"%ls\"\n",
+                         point.X, point.Y, overSidebar ? 1 : 0, inView ? 1 : 0,
+                         static_cast<void*>(pTarget),
+                         static_cast<int>(hoverAction), static_cast<int>(cur),
+                         g_HelpText);
+        }
+    }
+
+    // ---- 3) 放置预览跟随（asm: Set_Cursor_Shape 的地基标记）----
+    if (CurrentBuildingType != nullptr && inView)
+        Update_Placement_Preview(this, CellClass::Coord2Cell(world));
+
+    MarkToRedraw();
 }
 
 // =============================================================================
@@ -2698,8 +3133,60 @@ bool DisplayClass::Place_Object(const CellStruct& cell)
     if (!allValid)
         return false;
 
-    // asm: 建造成功后清除购买对象与脚印数据（对象创建由 BuildingClass 工厂
-    // 承担；此处按语义等价停下在"校验通过"这一步，交由上层触发工厂）。
+    // ------------------------------------------------------------------
+    // 真正把建筑落到地图上
+    //
+    // 之前这里只做脚印校验就返回 true，注释说"对象创建由工厂承担"，
+    // 但全工程没有任何调用方 —— 点地图永远不会有楼出现，等于建造链
+    // 在最后一步断掉。
+    //
+    // 这里按 FactoryClass::PlaceProducedUnit 的建筑分支照做，唯一区别
+    // 是落点取玩家点的格子而不是工厂出口：设坐标 → IsInLimbo（Unlimbo
+    // 的前置）→ Unlimbo（登记进 TechnoClass::Array / vec_Logics /
+    // 显示层）。建成瞬间标记 IsConstructed，避免又走一遍在建动画。
+    // ------------------------------------------------------------------
+    if (CurrentBuildingType != nullptr &&
+        CurrentBuildingType->WhatAmI() == AbstractType::BuildingType)
+    {
+        HouseClass* pOwner = (CurrentBuilding != nullptr)
+                                 ? CurrentBuilding->Owner
+                                 : HouseClass::Player;
+        BuildingTypeClass* pType =
+            static_cast<BuildingTypeClass*>(CurrentBuildingType);
+
+        if (pOwner != nullptr && pType != nullptr)
+        {
+            BuildingClass* pBuilding = new BuildingClass(pOwner);
+            if (pBuilding != nullptr)
+            {
+                pBuilding->Type       = pType;
+                pBuilding->TechnoType = pType;
+                pBuilding->Owner      = pOwner;
+
+                CoordStruct pos = CellClass::Cell2Coord(cell);
+                CellClass* pCell = (MapClass::Instance != nullptr)
+                                       ? MapClass::Instance->GetCellAt(cell)
+                                       : nullptr;
+                if (pCell != nullptr)
+                    pos.Z = pCell->Get_Ground_Height();
+
+                pBuilding->Set_Coord(pos);
+                pBuilding->IsInLimbo = true;
+                if (pBuilding->Unlimbo())
+                {
+                    pBuilding->IsConstructed = true;
+                    pOwner->Tracking_Add(pBuilding);
+                }
+                else
+                {
+                    delete pBuilding;
+                    return false;
+                }
+            }
+        }
+    }
+
+    Cancel_Placement();
     MarkToRedraw();
     return true;
 }
@@ -2711,6 +3198,9 @@ bool DisplayClass::Place_Object(const CellStruct& cell)
 // =============================================================================
 void DisplayClass::Cancel_Placement()
 {
+    // 退出放置模式前先撤销地基预览标记（asm: 放置收尾清 flag）。
+    Clear_Placement_Preview(this);
+
     CurrentBuilding     = nullptr;
     CurrentBuildingType = nullptr;
     unknown_11AC        = 0xFFFFFFFF;

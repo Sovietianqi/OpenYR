@@ -21,6 +21,7 @@
 #include "../Core/Definitions.h"
 #include "../Rules/RulesClass.h"
 #include "../SW/SuperClass.h"
+#include "../Special/SpecialEffects.h"
 #include "../AI/TriggerClass.h"
 #include "../AI/TagClass.h"
 #include "../AI/TeamTypeClass.h"
@@ -1151,9 +1152,14 @@ bool ActionClass::FireIronCurtain(int32 idxHouse, int32 a3,
         for (ObjectClass* pObj = pCell->Get_Occupier(); pObj != nullptr;
              pObj = pObj->NextObject)
         {
-            TechnoClass* pTechno = static_cast<TechnoClass*>(pObj);
-            if (pTechno->WhatAmI() == AbstractType::Techno)
-                pTechno->ApplyIronCurtain(duration);
+            // 原写法 `WhatAmI() == AbstractType::Techno` 恒假 —— 具体对象的
+            // WhatAmI() 只会返回 Unit/Aircraft/Building/Infantry，永远不等于
+            // 基类枚举值 Techno，于是脚本动作打不上一层铁幕
+            // （见 audits/01_战斗与伤害.md）。改为按四类实际类型判定，
+            // 并复用 Special/ 的统一写入函数。
+            if (!Is_Techno_Object(pObj))
+                continue;
+            Apply_Iron_Curtain(static_cast<TechnoClass*>(pObj), duration);
         }
     }
     return true;

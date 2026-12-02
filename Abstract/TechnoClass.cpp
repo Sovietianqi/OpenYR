@@ -10,6 +10,7 @@
 #include <Helpers/AsmMath.h>   // Float_To_Int_Floor (asm 0x7C5F10)
 #include <Combat/WeaponTypeClass.h>
 #include <Combat/WarheadTypeClass.h>
+#include <Combat/DamageFormula.h>
 #include <Combat/BulletClass.h>
 #include <Combat/CaptureManagerClass.h>
 #include <Animations/AnimClass.h>   // DrawHidden: Rules->Behind 动画的 Attach_To
@@ -230,9 +231,71 @@ void TechnoClass::Update()
     if (!Alive)
         return;
 
-    // asm: 1562063 `call [vt+SelfHealNow]`（受创单位的缓慢自愈）。
-    //   OpenYR 以 Update_Repair 表达维修厂的持续修理；脱战自愈的门槛与步长
-    //   由 HouseClass 的 SelfHeal 规则决定，本层不重复扣帧。
+    // ── asm 1562063 `call [vt+SelfHealNow]`：单位自带再生 ─────────────────
+    //   与下面的"阵营建筑范围自愈"是两套独立机制，asm 里这一段在
+    //   done_selfheal 之前、无条件走：命中就走 +1 血。
+    //   OpenYR 的 NeedsToSelfHeal() 对应这个虚槽（SelfHealing=yes 的类型，
+    //   或老兵等级 >= 2 且未满血）。
+    //   asm 随后用 Health_Ratio 判阈值来决定是否挂火花粒子；本树没有
+    //   DamageParticleSys，跳过纯视觉部分。
+    if (std::getenv("OPENYR_NO_SELFHEAL") == nullptr && NeedsToSelfHeal())
+    {
+        ++Health;
+        if (TechnoType != nullptr && Health > TechnoType->Strength)
+            Health = TechnoType->Strength;
+    }
+
+    // ── asm done_selfheal..done_selfheal_all：阵营范围自愈 ───────────────
+    //   原版由医院 / 机械店等建筑提供 InfantryGainSelfHeal / UnitsGainSelfHeal，
+    //   累加到 HouseClass 的 +164h / +168h；这里按 Rules 的
+    //   SelfHeal{Infantry,Unit}Frames 节流，每过 N 帧给本单位补 step 点血。
+    //
+    //   分支判据（asm）：
+    //     · Unit 且非 Organic  → 载具路（SelfHealUnitFrames / DoUnitsSelfHeal）
+    //     · Infantry，或 Unit 且 Organic → 步兵路（SelfHealInfantryFrames）
+    //     · 已满血 / 血量为 0 → 跳过（asm 的 bl 标志：满血或死亡置 1）
+    if (std::getenv("OPENYR_NO_SELFHEAL") == nullptr
+        && Owner != nullptr && TechnoType != nullptr
+        && Health > 0 && Health < TechnoType->Strength)
+    {
+        RulesClass* pRules = RulesClass::Instance;
+        const AbstractType what = WhatAmI();
+        const int32 frame = Game::CurrentFrame;
+
+        auto healBy = [this, what, frame](int32 step) {
+            const int32 gap = TechnoType->Strength - Health;
+            if (step > 0 && gap > 0)
+            {
+                const int32 before = Health;
+                Health += (step < gap) ? step : gap;
+                // 生产代码里的调试探针（OPENYR_HEAL_DBG 才输出，原版无此日志）：
+                //   自愈测试用它确认"哪一类单位、在哪一帧、补了多少"。
+                if (std::getenv("OPENYR_HEAL_DBG") != nullptr)
+                    std::fprintf(stderr,
+                        "[HEAL] f=%d self=%p what=%d hp=%d->%d max=%d step=%d owner=%p\n",
+                        static_cast<int>(frame), static_cast<void*>(this),
+                        static_cast<int>(what), static_cast<int>(before),
+                        static_cast<int>(Health), static_cast<int>(TechnoType->Strength),
+                        static_cast<int>(step), static_cast<void*>(Owner));
+            }
+        };
+
+        if (pRules != nullptr && what == AbstractType::Unit && !TechnoType->Organic)
+        {
+            const int32 frames = pRules->SelfHealUnitFrames;
+            if (frames > 0 && (frame % frames) == 0 && Owner->DoUnitsSelfHeal())
+                healBy(Owner->Get_Unit_Self_Heal_Step());
+        }
+        else if (pRules != nullptr
+                 && (what == AbstractType::Infantry
+                     || (what == AbstractType::Unit && TechnoType->Organic)))
+        {
+            const int32 frames = pRules->SelfHealInfantryFrames;
+            if (frames > 0 && (frame % frames) == 0 && Owner->DoInfantrySelfHeal())
+                healBy(Owner->Get_Inf_Self_Heal_Step());
+        }
+    }
+
     //   （军衔推进已在 AI() 的 1561610 段完成，勿重复调用。）
 
     // asm: 1562293 `call [vt+UpdateTimers]` —— 弹药装填计时器。
@@ -803,9 +866,47 @@ BulletClass* TechnoClass::Fire_Impl(AbstractClass* pTarget, int32 nWeaponIndex)
 //    call Float_To_Int_Floor                        ; ★ 向下取整(非四舍五入)
 //    mov  [ebx],eax                                 ; *Damage = 结果
 // ============================================================================
+// ============================================================================
+// TechnoClass::TakeDamage
+//
+//  溅射 / 碾压 / 脚本伤害的统一入口。**原先这里是空实现**（`{}`），于是
+//  `DamageArea::ApplyToTechno` 里那句 `pTarget->TakeDamage(...)` 什么都不做：
+//  所有 CellSpread 武器、炸弹、闪电风暴对车辆、建筑、飞机完全无效 ——
+//  不是"伤害偏小"，是 0，而且不报错、不崩溃。
+//
+//  根因是重载签名分叉：子类声明的是 `TakeDamage(int32, TechnoClass*, WH*)`，
+//  与基类槽 `(int32, ObjectClass*, WH*)` 参数类型不同，属于**新增虚槽**而不是
+//  覆写。持有 `TechnoClass*` 的调用点只看得见基类槽 → 落到空实现。
+//
+//  正确做法是让这一层也转调 ReceiveDamage，与直击共用同一条结算链
+//  （护甲除法 → Verses → 封顶 → 死亡 → 还击），不另写一套伤害数学。
+// ============================================================================
+void TechnoClass::TakeDamage(int32 damage, ObjectClass* pSource, WarheadTypeClass* pWarhead)
+{
+    if (damage <= 0)
+        return;
+
+    // ObjectClass* → TechnoClass* 只在 techno 家族内有效；其余（Terrain 等）
+    // 一律当作"无攻击者"，否则后续 Owner / 还击判定会越界解引用。
+    TechnoClass* pAttacker = nullptr;
+    if (pSource != nullptr)
+    {
+        const AbstractType what = pSource->WhatAmI();
+        if (what == AbstractType::Unit || what == AbstractType::Infantry
+            || what == AbstractType::Aircraft || what == AbstractType::Building)
+        {
+            pAttacker = static_cast<TechnoClass*>(pSource);
+        }
+    }
+
+    int32 dmg = damage;
+    ReceiveDamage(&dmg, 0, pWarhead, pAttacker, 0, 0, nullptr);
+}
+
 bool TechnoClass::TakeDamage_Impl(int32 damage, ObjectClass* pSource,
                                   WarheadTypeClass* pWarhead,
-                                  int32* pFinalDamage, bool ignoreDefenses)
+                                  int32* pFinalDamage, bool ignoreDefenses,
+                                  int32 distance)
 {
     if (pFinalDamage != nullptr)
         *pFinalDamage = 0;
@@ -817,62 +918,89 @@ bool TechnoClass::TakeDamage_Impl(int32 damage, ObjectClass* pSource,
     if (IsShielded() || IsTemporalized())
         return false;
 
-    // asm: 先做"敌方护甲倍率 × 自身护甲倍率"的除法缩放。
-    //   fdivr 的顺序是 Damage / (ArmorMult * ArmorMultiplier)，即把伤害按
-    //   倍率缩小 —— 倍率越大承受伤害越低。
-    int32 scaledDamage = damage;
-    if (!ignoreDefenses && Owner != nullptr && TechnoType != nullptr)
+    // ------------------------------------------------------------------
+    // 心灵武器免疫（asm loc_701C31）：
+    //   if (WH->PsychicDamage && Type->ImmuneToPsionicWeapons) → 0 伤害。
+    //   放在装甲结算之前，与 asm 的判定位置一致（先免疫门，后算伤害）。
+    // ------------------------------------------------------------------
+    if (pWarhead != nullptr && pWarhead->PsychicDamage
+        && TechnoType != nullptr && TechnoType->ImmuneToPsionicWeapons)
+        return false;
+
+    // ------------------------------------------------------------------
+    // 把全部数字交给 Combat/DamageFormula::Resolve —— 装甲除法、距离插值、
+    // Verses、匍匐减伤、建筑保底、击杀封顶只有这一份实现。
+    //
+    // asm 链：TechnoClass_ReceiveDamage(1575554) 装甲除法
+    //         → GetTotalDamage(312607) 距离插值 + Verses
+    //         → ObjectClass_ReceiveDamage(loc_5F5416/5F54C2) 保底 + 封顶
+    // ------------------------------------------------------------------
+    DamageFormula::Params p{};
+    p.Damage         = damage;
+    p.IgnoreDefenses = ignoreDefenses;
+    p.ArmorDivisor   = 1.0;
+    if (Owner != nullptr && TechnoType != nullptr)
     {
         // asm: HouseClass_GetTypeArmorMult（38 分支 switch，按 WhatAmI 分派）
-        const double typeArmor = Owner->Get_Type_Armor_Mult(TechnoType);
-        const double divisor   = typeArmor * ArmorMultiplier;
-
-        // asm: fdivr + Float_To_Int_Floor —— 必须向下取整，
-        //      原版用 floor 而非 round，这里不能写成 +0.5f。
-        if (divisor > 0.0)
-            scaledDamage = static_cast<int32>(Float_To_Int_Floor(
-                               static_cast<double>(damage) / divisor));
+        //      × this->ArmorMultiplier，随后 fdivr + Float_To_Int_Floor。
+        p.ArmorDivisor = Owner->Get_Type_Armor_Mult(TechnoType) * ArmorMultiplier;
     }
-    // asm: cmp dword ptr [ebx],1 / mov dword ptr [ebx],1 ——
-    //   ★ 这句在 ObjectClass_ReceiveDamage 里**不是全局门**：它位于
-    //     `if (WhatAmI()==eBuilding && !BuildingType->CanC4)` 分支内
-    //     （asm loc_5F5416..loc_5F5454），而且作用在 GetTotalDamage 的**结果**上
-    //     （护甲与 Verses 已经合完），不是作用在护甲除法之后。
-    //   旧实现把它当全局门放在 Verses 之前，厚甲单位挨 0 伤也会被抬成 1 点。
-    //   真正的保底只给"不装 C4 的建筑"，见下面 Verses 之后那一段。
 
-    // Apply the warhead's armor-class multiplier (Verses[]).
-    int32 finalDamage = scaledDamage;
-    if (pWarhead != nullptr && TechnoType != nullptr)
+    p.HasWarhead = (pWarhead != nullptr && TechnoType != nullptr);
+    if (p.HasWarhead)
     {
-        float mult = pWarhead->GetDamageMultiplier(static_cast<int32>(TechnoType->Get_Armor()));
-        // asm: 同一公式路径，仍按 floor 取整保持行为一致。
-        finalDamage = static_cast<int32>(Float_To_Int_Floor(
-                          static_cast<double>(scaledDamage) * static_cast<double>(mult)));
+        p.Verses       = pWarhead->GetDamageMultiplier(
+                             static_cast<int32>(TechnoType->Get_Armor()));
+        p.PercentAtMax = pWarhead->PercentAtMax;
+        p.CellSpread   = pWarhead->CellSpread;
+    }
+    else
+    {
+        p.Verses       = 1.0;
+        p.PercentAtMax = 1.0;
+        p.CellSpread   = 0.0;
     }
 
-    // asm loc_5F5416..loc_5F5454：建筑且 CanC4=假 → 伤害保底 1。
-    //   其余对象允许 0（"装甲/Verses 挡住了"，不是"至少掉 1 点"）。
-    if (finalDamage < 1 && WhatAmI() == AbstractType::Building)
+    p.Distance       = distance;
+    p.HealthBefore   = Health;
+
+    // 匍匐减伤：只有"步兵 + 当前处于 Prone/Crawl/FireProne 序列"才吃这个倍率。
+    // asm 对应 InfantryClass_ReceiveDamage（asm:617235）里的
+    //   fmul [WH+ProneDamage] + Float_To_Int_Floor；原版在基类结算之前做，
+    // 本树把它并入同一条链（InfantryClass 不在本轮白名单内）。
+    p.ProneMultiplier = 1.0;
+    if (pWarhead != nullptr && WhatAmI() == AbstractType::Infantry)
+    {
+        const FootClass* pFoot = static_cast<const FootClass*>(this);
+        const Sequence seq = pFoot->GetSequence();
+        if (seq == Sequence::Prone || seq == Sequence::Crawl ||
+            seq == Sequence::FireProne)
+        {
+            const double prone = pWarhead->GetProneDamage();
+            if (prone > 0.0)
+                p.ProneMultiplier = prone;
+        }
+    }
+
+    // asm loc_5F5416..loc_5F5454：WhatAmI==Building && !BuildingType->CanC4
+    //   → 伤害保底 1（且在 GetTotalDamage / Verses 之后）。
+    p.IsBuildingNoC4 = false;
+    if (WhatAmI() == AbstractType::Building)
     {
         const BuildingClass* pBld = static_cast<const BuildingClass*>(this);
         if (pBld->Type != nullptr && !pBld->Type->CanC4)
-            finalDamage = 1;
+            p.IsBuildingNoC4 = true;
     }
 
-    if (finalDamage <= 0)
+    const DamageFormula::Result res = DamageFormula::Resolve(p);
+
+    if (res.FinalDamage <= 0)
         return false;
 
-    // asm: predmgHealth <= damage → damage = predmgHealth（loc_5F54C2）。
-    //   伤害不允许超过剩余血量：否则 *pFinalDamage 报的是"请求值"而不是
-    //   "真正扣掉的血"，击杀那一发会把 50 报成实际只剩 12 的情况。
-    if (finalDamage > Health)
-        finalDamage = Health;
-
     if (pFinalDamage != nullptr)
-        *pFinalDamage = finalDamage;
+        *pFinalDamage = res.FinalDamage;
 
-    Health -= finalDamage;
+    Health = res.HealthAfter;
 
     if (Health <= 0)
     {
@@ -901,6 +1029,44 @@ bool TechnoClass::TakeDamage_Impl(int32 damage, ObjectClass* pSource,
         return true;
     }
     return false;
+}
+
+// ============================================================================
+// TechnoClass::UpdateDamageState
+//
+//   把 Health 换算成 eDamageState 并写回 DamageState；仅在跨线时返回新状态。
+//   原版每个伤害入口末尾都会走这一段（ObjectClass_ReceiveDamage
+//   loc_5F5498..loc_5F5505 的 dsNowYellow / dsNowRed 判定 + Health<=0 → 4）。
+//
+//   阈值来源：RulesClass::ConditionYellow（默认 0.5）、ConditionRed（默认 0.25）。
+//   ★ 构造函数里这两个字段初值是 0.0，只有在零售 rules.ini 的 [AudioVisual]
+//     被读入后才有值；因此这里对"未加载规则"做 0.5 / 0.25 的回落，保证无
+//     资产跑测试时四态仍然正确。
+// ============================================================================
+int32 TechnoClass::UpdateDamageState()
+{
+    // 满血基准：优先用类型的 Strength（原版 GetTotalDamage / 血线都按它算），
+    // 类型缺失时退回 MaxHealth。
+    int32 full = MaxHealth;
+    if (TechnoType != nullptr && TechnoType->Strength > 0)
+        full = TechnoType->Strength;
+
+    double yellow = 0.5;
+    double red    = 0.25;
+    const RulesClass* pRules = RulesClass::Instance;
+    if (pRules != nullptr)
+    {
+        if (pRules->ConditionYellow > 0.0) yellow = pRules->ConditionYellow;
+        if (pRules->ConditionRed    > 0.0) red    = pRules->ConditionRed;
+    }
+
+    const int32 newState = DamageFormula::ClassifyState(Health, full, yellow, red);
+
+    if (newState == DamageState)
+        return static_cast<int32>(eDamageState::Unchanged);
+
+    DamageState = newState;
+    return newState;
 }
 
 // ============================================================================
@@ -1229,7 +1395,13 @@ bool TechnoClass::IsCloseEnoughToTarget(AbstractClass* pTarget, int32 idxWeapon)
          || what == AbstractType::Building || what == AbstractType::Aircraft)
             pTgtTech = static_cast<TechnoClass*>(pTarget);
     }
-    if (pTgtTech != nullptr && pWeapon->Warhead != nullptr)
+    // asm loc_6F7474: 高地射程加成只在**弹体类型**的 SubjectToElevation(+29Dh)
+    //   置位时计入 —— TechnoClass_IsCloseEnoughToTarget 的第二个参数就是
+    //   BulletTypeClass*（`mov cl,[eax+BulletTypeClass.SubjectToElevation]`）。
+    //   旧实现用 `Warhead != nullptr` 作闸，等于所有带弹头的武器都吃加成，
+    //   与原版不符；此处改走 BulletTypeClass::Is_SubjectToElevation 判据。
+    if (pTgtTech != nullptr && pWeapon->Projectile != nullptr
+        && pWeapon->Projectile->Is_SubjectToElevation())
         range += static_cast<int32>(GetElevationRangeBonus(pTgtTech));
 
     // asm: target->GetCoords；目标贴地则落点 Z 取该格地面高度。
@@ -4017,7 +4189,6 @@ int32 TechnoClass::ReceiveDamage(int32* pDamage, int32 typeSource,
                                  int32 ignoreDefenses, int32 arg10,
                                  HouseClass* pSourceHouse)
 {
-    (void)typeSource;
     (void)arg10;
     (void)pSourceHouse;
 
@@ -4037,8 +4208,11 @@ int32 TechnoClass::ReceiveDamage(int32* pDamage, int32 typeSource,
         return 0;
 
     int32 finalDamage = 0;
+    // asm: TypeSource 形参在 ObjectClass_ReceiveDamage 里被当 GetTotalDamage 的
+    //   第 4 实参 `wat`（目标到爆心距离，leptons）使用。这里原样透传，让
+    //   CellSpread/PercentAtMax 的距离衰减真正生效。
     TakeDamage_Impl(requested, pAttacker, pWarhead, &finalDamage,
-                    ignoreDefenses != 0);
+                    ignoreDefenses != 0, typeSource);
 
     // asm: mov [ebx],eax —— 把结算后的伤害写回调用方的变量。
     *pDamage = finalDamage;
@@ -4046,9 +4220,10 @@ int32 TechnoClass::ReceiveDamage(int32* pDamage, int32 typeSource,
     if (finalDamage <= 0)
         return 0;                       // 被铁幕/免疫/护甲完全吃掉
 
-    // asm: eDamageState 的 4 = 死亡（AircraftClass 的坠毁判定就认这个值）。
-    //   1..3（绿/黄/红血条状态）需要 ConditionYellow/ConditionRed 阈值，
-    //   本树尚无消费方，一律按 0 = 无状态变化返回。
+    // asm: eDamageState 的 4 = 死亡（AircraftClass 的坠毁判定就认这个值）；
+    //   1..3（绿/黄/红）在跨过 ConditionYellow/ConditionRed 时返回。
+    const int32 stateAfter = UpdateDamageState();
+
     if (Health <= 0 || IsDead())
     {
         // 致命那一发也要留证：还击探针只在"没死"的分支里打印，击杀时这里
@@ -4060,15 +4235,21 @@ int32 TechnoClass::ReceiveDamage(int32* pDamage, int32 typeSource,
         {
             std::fprintf(stderr,
                          "[RETAL] killed self=%p attacker=%p dmg=%d hp=%d"
-                         " mission=%d cell=(%d,%d)\n",
+                         " mission=%d cell=(%d,%d) f=%d\n",
                          static_cast<void*>(this), static_cast<void*>(pAttacker),
                          (int)finalDamage, (int)Health,
                          (int)GetMission(),
                          (int)CellClass::Coord2Cell(GetCoords()).X,
-                         (int)CellClass::Coord2Cell(GetCoords()).Y);
+                         (int)CellClass::Coord2Cell(GetCoords()).Y,
+                         (int)Game::GetCurrentFrame());
         }
-        return 4;
+        return static_cast<int32>(eDamageState::Dead);
     }
+
+    // 跨过血线：把新状态（1/2/3）交回调用方（播放受伤音/动画），
+    //   与 asm 末尾 switch(off_702D24[targ]) 的分派一致。
+    if (stateAfter != static_cast<int32>(eDamageState::Unchanged))
+        return stateAfter;
 
     // ── 受击还击（asm loc_702A25 .. loc_702B47）────────────────────────────
     //   调试开关 OPENYR_RETAL_DBG=1：每次挨打打印一条还击判定，端到端
@@ -4082,10 +4263,11 @@ int32 TechnoClass::ReceiveDamage(int32* pDamage, int32 typeSource,
     {
         std::fprintf(stderr,
                      "[RETAL] hit self=%p attacker=%p dmg=%d hp=%d canRetal=%d"
-                     " should=%d mission=%d tgt=%p cell=(%d,%d)\n",
+                     " f=%d should=%d mission=%d tgt=%p cell=(%d,%d)\n",
                      static_cast<void*>(this), static_cast<void*>(pAttacker),
                      (int)finalDamage, (int)Health,
                      (TechnoType != nullptr) ? (int)TechnoType->CanRetaliate : -1,
+                     (int)Game::GetCurrentFrame(),
                      (int)should, (int)missionBefore,
                      static_cast<void*>(GetTarget()),
                      (int)CellClass::Coord2Cell(GetCoords()).X,
@@ -5945,6 +6127,32 @@ void TechnoClass::Per_Cell_Process(int32 a2)
     const CellStruct cell(static_cast<int16>((Location.X + 0x80) >> 8),
                           static_cast<int16>((Location.Y + 0x80) >> 8));
 
+    // asm: UnitClass::Per_Cell_Process (0x739F0B 一带) —— 由"电力中心"供能的
+    //   单位（Robot Tank 一系，type->PoweredUnit=1）走到新格子后：
+    //     if (!house->HasPoweredCenters() && cell->Cell_Building() == 0)
+    //         TechnoClass_Deactivate(this);
+    //   即离开供电中心所在建筑的当格就离线。原版这段在 UnitClass 的逐格处理
+    //   里；本工程没有 UnitClass 覆写、逐格钩子只有 TechnoClass 这一层，
+    //   故按 WhatAmI 限定为载具、其余步骤一一对应。
+    if (WhatAmI() == AbstractType::Unit)
+    {
+        TechnoTypeClass* pSelfType = GetType();
+        if (pSelfType != nullptr && pSelfType->PoweredUnit)
+        {
+            HouseClass* pHouse = GetOwningHouse();
+            if (pHouse == nullptr || !pHouse->HasPoweredCenters())
+            {
+                CellClass* pPowerCell = (MapClass::Instance != nullptr)
+                                            ? MapClass::Instance->GetCellAt(cell)
+                                            : nullptr;
+                if (pPowerCell == nullptr || pPowerCell->Cell_Building() == nullptr)
+                {
+                    Deactivate();
+                }
+            }
+        }
+    }
+
     // asm: if ([esi+34h] Tag != 0) TagClass_RaiseEvent(34, this, coords, 0, 0)
     if (Tag != nullptr)
         Tag->RaiseEvent(34, this, cell, false, nullptr);
@@ -6248,15 +6456,27 @@ bool TechnoClass::Captured(HouseClass* pNewOwner)
 int32 TechnoClass::Can_Fire(AbstractClass* pTarget, int32 idxWeapon, int32 a3)
 {
     (void)a3;
+    // [DBG] 开火前置判定逐门探针（OPENYR_FIRE_DBG=1）：把每个 Movement 门的
+    //   命中情况单独打出来，便于定位"在射程内却永远不开火"。
+    static const bool s_cfDbg = (std::getenv("OPENYR_FIRE_DBG") != nullptr);
+    static int32 s_cfN = 0;
+    auto cfTag = [&](const char* why, int32 rv) -> int32 {
+        if (s_cfDbg && ++s_cfN <= 40)
+            std::fprintf(stderr, "[CANF] f=%d %s why=%s\n",
+                         (int)Game::GetCurrentFrame(),
+                         (TechnoType && TechnoType->get_ID()) ? TechnoType->get_ID() : "?",
+                         why);
+        return rv;
+    };
 
     // asm: test ebx,ebx / jz loc_6FC86A          （target == null → 5）
     if (pTarget == nullptr)
-        return static_cast<int32>(FireError::Movement);
+        return cfTag("null-target", static_cast<int32>(FireError::Movement));
 
 
     // asm: mov eax,[esi+2DCh] / test / jnz loc_6FC86A
     if (CaptureManager != nullptr)
-        return static_cast<int32>(FireError::Movement);
+        return cfTag("capture-mgr", static_cast<int32>(FireError::Movement));
 
     // asm loc_6FC0EE: cmp [esi+2ACh],ebx / jnz loc_6FC105 / mov eax,3
     //
@@ -6270,15 +6490,15 @@ int32 TechnoClass::Can_Fire(AbstractClass* pTarget, int32 idxWeapon, int32 a3)
 
     // asm: mov al,[esi+1C8h] / test / jnz loc_6FC86A
     if (IsDizzy)
-        return static_cast<int32>(FireError::Movement);
+        return cfTag("dizzy", static_cast<int32>(FireError::Movement));
 
     // asm: mov al,[esi+3CDh] / test / jnz loc_6FC86A
     if (IsBeingWarpedOut())
-        return static_cast<int32>(FireError::Movement);
+        return cfTag("warp-out", static_cast<int32>(FireError::Movement));
 
     // asm: cmp ebx,[esi+11Ch] / jz loc_6FC86A
     if (pTarget == this)
-        return static_cast<int32>(FireError::Movement);
+        return cfTag("self", static_cast<int32>(FireError::Movement));
 
     // asm: vt+1DCh() && [274h] TemporalImUsing->Victim == target → 3
     if (TemporalImUsing != nullptr && TemporalImUsing->Victim == pTarget)
@@ -6297,12 +6517,27 @@ int32 TechnoClass::Can_Fire(AbstractClass* pTarget, int32 idxWeapon, int32 a3)
 
         // asm: [ebp+81h]（目标已被俘获/压置）非零 → 5
         if (pTargetTechno->IsCapturedFlag)
-            return static_cast<int32>(FireError::Movement);
+            return cfTag("tgt-captured", static_cast<int32>(FireError::Movement));
 
         // asm: 攻击友军门控：Is_Ally && type 无 AttackFriendlies && !暴走 → 5
-        if (Is_Ally(pTargetTechno) && TechnoType != nullptr
-            && !TechnoType->AttackFriendlies)
-            return static_cast<int32>(FireError::Movement);
+        const bool ally = Is_Ally(pTargetTechno);
+        if (s_cfDbg && ally)
+        {
+            static int32 s_alN = 0;
+            if (++s_alN <= 6)
+                std::fprintf(stderr,
+                    "[ALLY] self=%p own=%p(myIdx=%d allyBits=%08x) tgt=%p(own=%p idx=%d allyBits=%08x)\n",
+                    static_cast<void*>(this),
+                    static_cast<void*>(Owner),
+                    (Owner != nullptr) ? (int)Owner->ActLikeIndex : -999,
+                    (Owner != nullptr) ? (unsigned)Owner->AllyBitfield : 0u,
+                    static_cast<void*>(pTargetTechno),
+                    static_cast<void*>(pTargetTechno->Owner),
+                    (pTargetTechno->Owner != nullptr) ? (int)pTargetTechno->Owner->ActLikeIndex : -999,
+                    (pTargetTechno->Owner != nullptr) ? (unsigned)pTargetTechno->Owner->AllyBitfield : 0u);
+        }
+        if (ally && TechnoType != nullptr && !TechnoType->AttackFriendlies)
+            return cfTag("friendly", static_cast<int32>(FireError::Movement));
     }
 
     // ── 武器门 ────────────────────────────────────────────────────────────

@@ -6,9 +6,11 @@
 // ============================================================================
 
 #include "FactoryClass.h"
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include "../Houses/HouseClass.h"
+#include "../Rules/RulesClass.h"
 #include "../Abstract/BuildingClass.h"
 #include "../Abstract/BuildingTypeClass.h"
 #include "../Abstract/TechnoClass.h"
@@ -56,20 +58,77 @@ void FactoryClass::Delete_Array()
 //
 // asm: 产品对象在 +0x21C 处缓存其生产建时（TechnoClass::BuildTime）。
 // OpenYR 侧由各具体 TechnoClass 子类的 virtual GetBuildTime() 覆写提供。
+//
+// ★ 原版 TechnoClass_GetBuildTime（0x6F479x）不止取 type->BuildTime，而是按
+//   下面的顺序逐层折算（asm:1550960..1551140）：
+//       ① eax = type->BuildTime（虚表 +0x88）
+//       ② eax = floor(eax * HouseClass_GetTypeBuildTimeMult(type))   ← asm:1551003
+//       ③ eax = floor(eax * type->BuildTimeMultiplier)
+//       ④ 电力不足惩罚：mult = 1 - (1 - CurrentPowerPercentage) * LowPowerPenaltyModifier
+//          （asm:1551015..1551090，按 Rules+578h 折算后 floor(eax / mult)）
+//       ⑤ 多工厂加成：n = HouseClass_GetFactoryCounts(...)，每多一座
+//          eax = floor(eax * Rules.MultipleFactory)
+//   本工程此前只做了 ①（甚至 Buildings 直接用 Cost/10），房型的
+//   BuildTimeUnitsMult 之类从未生效。② 是 HouseClass::Get_Type_Build_Time_Mult
+//   的唯一真实调用点，故补偿在工厂侧完成 —— 全工程只有这里消费产品建时
+//   （Unsuspend / Recalc_Build_Estimate / GetBuildTimeFrames 都汇到本函数）。
+//   ⑤ 依赖的 FactoryCount* 计数在本工程没有维护点（原版由
+//   HouseClass::Active_Add / Active_Remove 按 type->Factory 累加），故未接，
+//   见 audits 报告。
 // ============================================================================
 static int32 Get_Product_Build_Time(TechnoClass* pProduct)
 {
     if (pProduct == nullptr)
         return 0;
 
+    int32 base = 0;
     switch (pProduct->WhatAmI())
     {
-    case AbstractType::Building:  return static_cast<BuildingClass*>(pProduct)->GetBuildTime();
-    case AbstractType::Unit:      return static_cast<UnitClass*>(pProduct)->GetBuildTime();
-    case AbstractType::Infantry:  return static_cast<InfantryClass*>(pProduct)->GetBuildTime();
-    case AbstractType::Aircraft:  return static_cast<AircraftClass*>(pProduct)->GetBuildTime();
+    case AbstractType::Building:  base = static_cast<BuildingClass*>(pProduct)->GetBuildTime(); break;
+    case AbstractType::Unit:      base = static_cast<UnitClass*>(pProduct)->GetBuildTime(); break;
+    case AbstractType::Infantry:  base = static_cast<InfantryClass*>(pProduct)->GetBuildTime(); break;
+    case AbstractType::Aircraft:  base = static_cast<AircraftClass*>(pProduct)->GetBuildTime(); break;
     default:                      return 0;
     }
+
+    if (base <= 0)
+        return 0;
+
+    HouseClass* pOwner = pProduct->GetOwningHouse();
+    TechnoTypeClass* pType = pProduct->GetType();
+    if (pOwner == nullptr || pType == nullptr)
+        return base;
+
+    double t = static_cast<double>(base);
+
+    // ② 房型建造时间倍率（asm: HouseClass_GetTypeBuildTimeMult）。
+    t = std::floor(t * pOwner->Get_Type_Build_Time_Mult(pType));
+
+    // ③ 类型自带的全局建造时间倍率。
+    if (pType->BuildTimeMultiplier != 1.0)
+        t = std::floor(t * static_cast<double>(pType->BuildTimeMultiplier));
+
+    // ④ 电力不足惩罚。原版另有两条上下限夹取（Rules+570h/+574h），本工程
+    //    RulesClass 未绑定这两个键，取保守的"倍率不得低于 1%"，避免除零。
+    const double power = pOwner->Current_Power_Percentage();
+    if (power < 1.0)
+    {
+        const RulesClass* pRules = RulesClass::Instance;
+        const double k = (pRules != nullptr)
+                             ? static_cast<double>(pRules->LowPowerPenaltyModifier)
+                             : 0.0;
+        double slow = 1.0 - (1.0 - power) * k;
+        if (slow < 0.01)
+            slow = 0.01;
+        if (slow < 1.0)
+            t = std::floor(t / slow);
+    }
+
+    if (t < 1.0)
+        t = 1.0;
+    if (t > 2147483000.0)
+        t = 2147483000.0;
+    return static_cast<int32>(t);
 }
 
 // asm: (est * 4BDA12F7h) >> 36  ==  est / 54，随后 clamp 到 [1,255]。
@@ -904,10 +963,30 @@ void FactoryClass::Update()
     //   "开工即定拍"。
     if (CurrentProduction != nullptr && ProductionEstimateFrames == 0)
     {
-        const int32 est = Scale_Build_Time(Get_Product_Build_Time(CurrentProduction));
+        const int32 buildTime = Get_Product_Build_Time(CurrentProduction);
+        const int32 est = Scale_Build_Time(buildTime);
         ProductionEstimateFrames = est;
         ProductionStartFrame = Game::CurrentFrame;
         ProductionDuration = est;
+
+        // 观测点：一条产线每次开工只打一行，用来核对 Get_Product_Build_Time
+        //   的折算（房型倍率 / BuildTimeMultiplier / 电力惩罚）是否生效。
+        {
+            TechnoTypeClass* pType = CurrentProduction->GetType();
+            HouseClass* pProductOwner = CurrentProduction->GetOwningHouse();
+            const double hMult = (pProductOwner != nullptr && pType != nullptr)
+                                     ? pProductOwner->Get_Type_Build_Time_Mult(pType)
+                                     : 1.0;
+            const double tMult = (pType != nullptr) ? pType->BuildTimeMultiplier : 1.0;
+            const double pow = (pProductOwner != nullptr)
+                                   ? pProductOwner->Current_Power_Percentage()
+                                   : 1.0;
+            std::fprintf(stderr,
+                         "[FACT] start type=%s buildtime=%d hmul=%.3f tmul=%.3f"
+                         " power=%.3f est=%d\n",
+                         (pType != nullptr) ? pType->get_ID() : "?",
+                         buildTime, hMult, tMult, pow, est);
+        }
     }
 
     // asm: mov eax,[esi+58h] / test / jnz loc_4C9B49

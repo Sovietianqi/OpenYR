@@ -6,6 +6,7 @@
 #include "../Core/Memory.h"
 #include "../Math/Timer.h"
 #include "../Math/Facing.h"
+#include "../Map/Pathfinding.h"
 
 class DriveLocomotionClass : public LocomotionClass, public IPiggyback {
 public:
@@ -69,6 +70,23 @@ public:
     void Unlock();
     void Tilt_Pitch_AI();
 
+    // ========================================================================
+    // 寻路跟随（MapClass::Find_Path → Pathfind::PathFollower）
+    //
+    //   载具此前只会沿"起点→终点"的直线推进，遇到墙/建筑就顶着走。这里把
+    //   逐格 A* 的结果拆成一串航点：Move_To 时求一次路径并把 Destination
+    //   指向第一个航点，走到航点后自动推进到下一个；正前方地形变化（例如
+    //   中途拍下一座建筑变成墙）时立即重算，避免原地卡死。
+    // ========================================================================
+    // 求解并设置航点；找不到路时清空路径（上层据 IsDriving 判定停车）。
+    void Compute_Path(const CoordStruct& to);
+    // 当前游标对应的航点世界坐标（格中心）；没有航点返回 false。
+    bool Path_Next_Waypoint(CoordStruct& out) const;
+    // 释放本移动器在预约表里的所有格。
+    void Release_Path_Reservation();
+    // 每帧检查：前方格不可走 / 长时间无进展 → 重算（带冷却）。
+    void Update_Path_Following();
+
     DriveLocomotionClass();
 
 protected:
@@ -99,4 +117,16 @@ public:
     DirStruct CurrentFacing;
     DirStruct TargetFacing;
     int32 RotationSpeed;
+
+    // ── 寻路跟随状态（追加在类末尾，不改既有成员布局） ───────────────────
+    //   Path 是 MapClass::Find_Path 给出的格序列；PathFinalDestination 是
+    //   调用方真正要去的点（用于重算与"同一目标不重复求解"判重）；
+    //   PathUnitId 是预约表里的稳定编号（构造时分配，全生命周期不变）。
+    Pathfind::PathFollower Path;
+    CoordStruct PathFinalDestination;
+    CellStruct  PathGoalCell;
+    int32       PathUnitId;
+    int32       PathStallFrames;
+    int32       PathRepathCooldown;
+    CellStruct  PathLastCell;
 };

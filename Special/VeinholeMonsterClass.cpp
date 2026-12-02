@@ -946,10 +946,34 @@ void VeinholeMonsterManagerClass::RemoveAllMonsters() {
     ActiveCount = 0;
 }
 
+// ============================================================================
+// 蔓藤逐帧驱动
+//
+// asm: vec_VeinholeMonsters 在 LogicClass_Update 的对象轮之外单独推进
+//   （每个元素 `call [vt+5Ch]` == VeinholeMonsterClass_Update，即本类的
+//   Update()）。本工程的地图装载链（Map/MapClass.cpp:Setup_Veins）只把
+//   怪物登记进静态表 VeinholeMonsterClass::Array，从不逐帧调 Update ——
+//   于是蔓藤永远停在 Initialize1/2 的初态：不长、不伤、不自毁。
+//
+// 这里两路都走：
+//   ① 管理器自有槽位（CreateMonster 建的，等价于 asm 的 vec 成员）；
+//   ② 真实全局表 Array（地图/场景填的），这两路不会重叠 —— CreateMonster
+//      直接 new，不入 Array。
+// 调用点：SpecialEffects_PerFrameTick()（LogicClass_Update 第 8 段可达）。
+// ============================================================================
 void VeinholeMonsterManagerClass::UpdateAllMonsters() {
     for (int32 i = 0; i < MAX_VEINHOLES; ++i) {
         if (Monsters[i] && Monsters[i]->IsActive) {
             Monsters[i]->Update();
+        }
+    }
+
+    if (VeinholeMonsterClass::Array != nullptr) {
+        for (int32 i = VeinholeMonsterClass::Array->Count - 1; i >= 0; --i) {
+            VeinholeMonsterClass* pMonster = (*VeinholeMonsterClass::Array)[i];
+            if (pMonster != nullptr && pMonster->IsActive) {
+                pMonster->Update();
+            }
         }
     }
 }

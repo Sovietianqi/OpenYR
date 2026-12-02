@@ -70,17 +70,13 @@ void FillRow565(Surface* pSrf, int32 x, int32 y, int32 width, uint16 color)
     if (width <= 0)
         return;
 
-    if (Use_Interface(pSrf))
-    {
-        Rectangle line(x, y, width, 1);
-        pSrf->FillRectEx(nullptr, &line, static_cast<DWORD>(color));
-        return;
-    }
-
-    uint16* dst = reinterpret_cast<uint16*>(
-        static_cast<BYTE*>(pSrf->Buffer) + y * pSrf->GetPitch()) + x;
-    for (int32 i = 0; i < width; ++i)
-        dst[i] = color;
+    // 一律走 Surface::FillRectEx：它内部按面自身的 Pitch/bpp 落笔。
+    //   这里曾经用 `Buffer + y*Pitch` 直接算 uint16 行指针，前提是
+    //   Pitch == Width*2；一旦某条路径给出 Pitch 为 0（未 Allocate）或
+    //   面尺寸与 Buffer 不一致，就会写穿堆 —— 实测会在第 130 帧左右
+    //   触发 glibc `sysmalloc: assertion failed`。走接口交给面自己裁剪。
+    Rectangle line(x, y, width, 1);
+    pSrf->FillRectEx(nullptr, &line, static_cast<DWORD>(color));
 }
 
 // tile 图集句柄表。装载器把 theater 的 IsoTile SHP 按类型索引写进来；
@@ -88,6 +84,9 @@ void FillRow565(Surface* pSrf, int32 x, int32 y, int32 width, uint16 color)
 // 本表是它在渲染层的最小投影。
 // 表大小按 [TileSet%04d] 的实际编号空间取（原版可达数千套）。
 SHPStruct* g_TileShapes[TileArt::TileShapeTableSize] = {};
+
+// 见 TileArt.h：true 时屏蔽所有图集句柄，强制走程序化地形。
+bool g_ProceduralTerrain = false;
 
 }  // namespace
 
@@ -135,9 +134,21 @@ void DrawIsoTileOutline(Surface* pSrf, int32 left, int32 top, uint16 color)
 
 SHPStruct* Tile_Shape_For(int32 tileType)
 {
+    if (g_ProceduralTerrain)
+        return nullptr;
     if (tileType < 0 || tileType >= TileArt::TileShapeTableSize)
         return nullptr;
     return g_TileShapes[tileType];
+}
+
+void Set_Procedural_Terrain(bool enabled)
+{
+    g_ProceduralTerrain = enabled;
+}
+
+bool Is_Procedural_Terrain()
+{
+    return g_ProceduralTerrain;
 }
 
 void Set_Tile_Shape(int32 tileType, SHPStruct* pShape)

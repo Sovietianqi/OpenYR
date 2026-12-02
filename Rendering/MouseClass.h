@@ -153,6 +153,13 @@ public:
     ObjectClass* Get_Object_Under_Cursor();
     bool Place_Object(ObjectTypeClass* pType, const CoordStruct& location);
 
+    // ------------------------------------------------------------------------
+    // C4：三态光标（Move / NoMove / Attack）随悬停对象切换。
+    //   asm: 原版在 MapClass::MouseMove 里按 Action 求值后调 SetCursor；
+    //   本树 Mount 在 MouseClass::Update（每帧由 DisplayClass::Draw 驱动）。
+    // ------------------------------------------------------------------------
+    void Update_Cursor_From_Hover();
+
     // Properties
     Point2D CursorPosition;
     MouseCursorType CursorType;

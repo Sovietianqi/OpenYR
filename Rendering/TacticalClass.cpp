@@ -41,6 +41,8 @@
 #include "Scenario/ScenarioClass.h"
 #include "Abstract/ObjectClass.h"
 #include "Abstract/TechnoClass.h"
+#include "Abstract/BuildingTypeClass.h"
+#include "Rendering/UnitArt.h"
 #include "Houses/HouseClass.h"
 #include "Rules/RulesClass.h"
 #include "Game/Game.h"
@@ -838,6 +840,22 @@ int32 TacticalClass::GetCellFlags(const CellStruct& coords, CellStruct* pWat)
 void TacticalClass::Draw()
 {
     if (Redrawing) return;
+
+    // 同一逻辑帧只画一次。
+    //   本工程的驱动侧有两处会走到这里：MainLoop 的 Phase 4
+    //   （TheTactical->Render）与 DisplayClass::Draw（原版是前者唯一入口，
+    //   后者只负责 UI）。两处都跑时，Draw_Overlay 会把每格**再登记一遍**
+    //   VisibleCells，VisibleCellCount 翻倍，直到撞上 800 上限后与
+    //   Draw_Shroud 的遍历范围错位 —— 实测表现为几十帧后堆被写坏
+    //   （glibc sysmalloc 断言）。用帧号门把它压成一次。
+    {
+        static int32 s_lastDrawnFrame = -1;
+        const int32 frameNow = Game::GetCurrentFrame();
+        if (s_lastDrawnFrame == frameNow)
+            return;
+        s_lastDrawnFrame = frameNow;
+    }
+
     Redrawing = true;
 
     // asm: TacticalClass_Draw (asm:385) 先重建本帧可见集与对象层，
@@ -853,6 +871,10 @@ void TacticalClass::Draw()
     if (field_AD)               // asm: Redrawing/网格调试开关
         Draw_Grid();
     Draw_Selection_Rect();
+
+    // asm: TacticalClass_Draw 的末段会画建筑物的集结点连线（原版紧跟选择框
+    //   之后）。之前这个函数写好了却没人调用 —— 打开集结点开关也看不到线。
+    Draw_RallyPoint_Paths_6DA9D0(0);
 
     Redrawing = false;
 }
@@ -878,6 +900,11 @@ void TacticalClass::Draw_Overlay()
         return;
     if (MapClass::Instance == nullptr)
         return;
+
+    // 本函数会在 Draw 之外被单独调用（Render 的 Terrain / AllAlt 模式），
+    //   而它内部也调 RegisterCellAsVisible。不清零的话 VisibleCellCount
+    //   会跨调用累加，最终越过定长表上限，令"可见格"变成一批越界指针。
+    VisibleCellCount = 0;
 
     // 本帧可见集重建（asm: VisibleCells 计数清零后逐格重登记）。
     VisibleCellCount = 0;
@@ -947,6 +974,23 @@ void TacticalClass::Draw_Overlay()
             //   没有图集句柄就不画 —— 原版同样不会用程序化图形顶替美术资源。
             SHPStruct* pTileShape = TileArt::Tile_Shape_For(pCell->TileType);
             ConvertClass* pTileConvert = StandardPalette;
+            // 真正落笔过像素才算出图：句柄存在但帧为空（只有 1 套占位
+            //   tile、没有 .tem 数据）时，下面会因 GetFrameSize 失败全部
+            //   continue，格子就彻底空白。用这个标志决定是否走降级。
+            bool drewTilePixels = false;
+            {
+                static int s_shapeDbg = 0;
+                if (s_shapeDbg < 3)
+                {
+                    ++s_shapeDbg;
+                    std::fprintf(stderr,
+                                 "[TILE] shape=%p convert=%p tileType=%d subIdx=%d cells=%d\n",
+                                 static_cast<void*>(pTileShape),
+                                 static_cast<void*>(pTileConvert),
+                                 (int)pCell->TileType, (int)pCell->TileSubIndex,
+                                 (pTileShape != nullptr) ? (int)pTileShape->Frames : -1);
+                }
+            }
             if (pTileShape != nullptr && pTileConvert != nullptr)
             {
                 // Centered 减的是 **cell 画布** 的一半（不是单帧尺寸）；
@@ -980,7 +1024,61 @@ void TacticalClass::Draw_Overlay()
                                   BlitterFlags::Centered | BlitterFlags::Transparent,
                                   0, 0, 0, 1000, 0,
                                   nullptr, 0, 0, 0);
+                    drewTilePixels = true;
                 }
+            }
+
+            if (!drewTilePixels)
+            {
+                // ------------------------------------------------------------
+                // 降级地形（无 theater 素材时）
+                //
+                // 零售版的地面全部来自 temperat/snow/urban 的 .tem 图集，
+                // 本工程没有零售资产，Tile_Shape_For 恒为 nullptr，于是
+                // 整张地图只剩 Surface 的初始底色 —— 画面一片洋红，
+                // "游戏跑起来了但什么都看不见"。
+                //
+                // 侧边栏/雷达在同样的前提下已经走程序化绘制，这里按同一
+                // 原则补地面：等距菱形填充 + 1px 网格线。颜色只按
+                // LandType 区分（可行走/水/路/矿/岩石/沙滩），不试图
+                // 伪装成美术素材；一旦装载器写入了真实图集句柄，这条分支
+                // 自动不再进入。
+                // ------------------------------------------------------------
+                static int s_fbCount = 0;
+                if (s_fbCount < 3)
+                {
+                    ++s_fbCount;
+                    std::fprintf(stderr,
+                                 "[TILE] fallback cx=%d cy=%d box=(%d,%d,%d,%d) "
+                                 "srf=%dx%d pitch=%d buf=%p\n",
+                                 cx, cy, box.X, box.Y, box.Width, box.Height,
+                                 pSrf->GetWidth(), pSrf->GetHeight(),
+                                 static_cast<int>(pSrf->GetPitch()),
+                                 static_cast<void*>(pSrf->Buffer));
+                }
+                uint16 base = 0x4A64;      // 草地（Temperate Clear）
+                switch (pCell->Land)
+                {
+                case LandType::Road:      base = 0x8410; break;  // 灰
+                case LandType::Water:     base = 0x2C9F; break;  // 蓝
+                case LandType::Rock:      base = 0x7BEF; break;  // 浅灰
+                case LandType::Wall:      base = 0x528A; break;  // 混凝土
+                case LandType::Tiberium:  base = 0xFE60; break;  // 金色矿
+                case LandType::Beach:     base = 0xDEDB; break;  // 沙
+                case LandType::Rough:     base = 0x6B4D; break;  // 土黄
+                case LandType::Ice:       base = 0xCE9F; break;  // 冰
+                case LandType::Railroad:  base = 0x5AEB; break;
+                case LandType::Tunnel:    base = 0x3186; break;
+                case LandType::Weeds:     base = 0x3A08; break;
+                default:                  base = 0x4A64; break;
+                }
+
+                // 棋盘式微明暗，避免整片死色（不影响可读性，也不冒充贴图）。
+                const uint16 fill = (((cx + cy) & 1) != 0) ? base
+                                                           : static_cast<uint16>(base & 0xF7DE);
+                TileArt::DrawIsoDiamond(pSrf, box.X, box.Y, fill);
+                // 网格线固定用近黑的深灰，让相邻同色格仍可分辨。
+                TileArt::DrawIsoTileOutline(pSrf, box.X, box.Y, 0x2104);
             }
 
             // ---- 地表覆盖物：矿 / 墙 / 树桩 / 箱子 -------------------------
@@ -1033,6 +1131,14 @@ void TacticalClass::Draw_Overlay()
                      static_cast<int>(TacticalPos.X), static_cast<int>(TacticalPos.Y),
                      MapClass::Instance ? (int)MapClass::Instance->MapWidth : -1,
                      MapClass::Instance ? (int)MapClass::Instance->MapHeight : -1);
+        std::fprintf(stderr,
+                     "[TILE] srf=%p composite=%p back=%p same=%d\n",
+                     static_cast<void*>(pSrf),
+                     static_cast<void*>(DSurface_Composite),
+                     (TheGScreen != nullptr)
+                         ? static_cast<void*>(TheGScreen->Get_Back_Buffer()) : nullptr,
+                     (TheGScreen != nullptr &&
+                      pSrf == TheGScreen->Get_Back_Buffer()) ? 1 : 0);
     }
 }
 
@@ -1074,6 +1180,130 @@ void TacticalClass::Draw_Ground_Decals()
         pSmudge->Draw_It(screen.X, screen.Y);
     }
 }
+
+// =============================================================================
+// 降级对象绘制（无零售素材时）
+//
+// 零售版的单位/建筑/步兵/飞机全部来自 .vxl / .shp，绘制走体素光栅器或
+// CC_Draw_Shape。本工程没有零售资产：ImageSHP 恒空、VXL 加载不到，
+// 于是各具体 Draw() 安静地什么都不画 —— 渲染统计显示 drawn=15，
+// 画面上却一个对象都看不见，这是"游戏跑起来了但没法玩"的直接原因。
+//
+// 这段代码不试图冒充美术素材：它只用地形层已有的等距几何原语画出
+// "能被看见、能分辨阵营与类型、位置正确"的色块。一旦类型真的挂上了
+// SHP（GetImageData 非空），调用方会走原本的绘制路径，这里不再介入。
+// =============================================================================
+namespace
+{
+
+bool Has_Drawable_Art(const ObjectClass* pObj)
+{
+    if (pObj == nullptr)
+        return false;
+    const TechnoClass* pTechno = static_cast<const TechnoClass*>(pObj);
+    const TechnoTypeClass* pType = pTechno->TechnoType;
+    if (pType == nullptr)
+        return false;
+    // GetImageData 是 +0x10 缓存句柄的只读别名，不会触发文件加载。
+    return pType->GetImageData() != nullptr;
+}
+
+// 任意尺寸的等距菱形（逐行一条 FillRectEx）。TileArt::DrawIsoDiamond 固定
+// 60x30，建筑脚印有 1x1..4x4，需要可变尺寸。
+void FillDiamond(Surface* pSrf, int32 cx, int32 cy,
+                 int32 halfW, int32 halfH, uint16 color)
+{
+    if (pSrf == nullptr || pSrf->Buffer == nullptr)
+        return;
+    if (halfW <= 0 || halfH <= 0)
+        return;
+
+    for (int32 dy = -halfH; dy <= halfH; ++dy)
+    {
+        const int32 ady = (dy < 0) ? -dy : dy;
+        const int32 hw = halfW * (halfH - ady) / halfH;
+        if (hw <= 0)
+            continue;
+        Rectangle row(cx - hw, cy + dy, hw * 2, 1);
+        pSrf->FillRectEx(nullptr, &row, static_cast<DWORD>(color));
+    }
+}
+
+void Draw_Fallback_Techno(Surface* pSrf, const Point2D& screen, TechnoClass* pTechno)
+{
+    if (pSrf == nullptr || pTechno == nullptr)
+        return;
+
+    const uint16 shadow = 0x18E3;                                  // 近黑
+    const uint16 body   = UnitArt::GetHouseColor16(pTechno->Owner, 0x7BEF);
+    const uint16 dark   = UnitArt::Darken16(body, 2, 3);
+    const uint16 light  = UnitArt::Lighten16(body, 1, 3);
+
+    switch (pTechno->WhatAmI())
+    {
+    case AbstractType::Building:
+    {
+        BuildingTypeClass* pType =
+            static_cast<BuildingTypeClass*>(pTechno->TechnoType);
+        int32 cw = (pType != nullptr) ? pType->X_Foundation_Value() : 2;
+        int32 ch = (pType != nullptr) ? pType->Y_Foundation_Value(false) : 2;
+        if (cw <= 0) cw = 1;
+        if (ch <= 0) ch = 1;
+
+        const int32 halfW  = cw * 30;
+        const int32 halfH  = ch * 15;
+        const int32 height = 14 + cw * 4;      // 视觉高度（层数无关，仅辨识用）
+
+        // 落地轮廓（脚印），让"这栋楼占几格"一眼可见。
+        FillDiamond(pSrf, screen.X, screen.Y, halfW, halfH, dark);
+        // 侧壁 + 顶面，构成一个等距方块。
+        Rectangle wall(screen.X - halfW, screen.Y - height,
+                       halfW * 2, height);
+        pSrf->FillRectEx(nullptr, &wall, static_cast<DWORD>(dark));
+        FillDiamond(pSrf, screen.X, screen.Y - height, halfW, halfH, body);
+
+        // 顶面中心一盏"灯"，用作选中/供电状态的视觉锚点（不影响逻辑）。
+        Rectangle lamp(screen.X - 2, screen.Y - height - 2, 4, 4);
+        pSrf->FillRectEx(nullptr, &lamp, static_cast<DWORD>(light));
+        break;
+    }
+
+    case AbstractType::Unit:
+    {
+        // 车体 + 炮塔，两层菱形足够分辨朝向与大小。
+        FillDiamond(pSrf, screen.X, screen.Y, 16, 8, shadow);
+        FillDiamond(pSrf, screen.X, screen.Y - 6, 14, 7, body);
+        FillDiamond(pSrf, screen.X, screen.Y - 10, 6, 3, light);
+        break;
+    }
+
+    case AbstractType::Infantry:
+    {
+        Rectangle shadowRect(screen.X - 3, screen.Y - 1, 7, 3);
+        pSrf->FillRectEx(nullptr, &shadowRect, static_cast<DWORD>(shadow));
+
+        Rectangle torso(screen.X - 2, screen.Y - 10, 5, 9);
+        pSrf->FillRectEx(nullptr, &torso, static_cast<DWORD>(body));
+
+        Rectangle head(screen.X - 1, screen.Y - 13, 3, 3);
+        pSrf->FillRectEx(nullptr, &head, 0xF7BE);   // 肤色
+        break;
+    }
+
+    case AbstractType::Aircraft:
+    {
+        FillDiamond(pSrf, screen.X, screen.Y, 10, 5, shadow);
+        FillDiamond(pSrf, screen.X, screen.Y - 14, 12, 5, body);
+        FillDiamond(pSrf, screen.X, screen.Y - 16, 4, 2, light);
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+} // namespace
 
 void TacticalClass::Draw_Objects()
 {
@@ -1127,18 +1357,38 @@ void TacticalClass::Draw_Objects()
 
         // Dispatch to the concrete draw routine.  BuildingClass::Draw takes
         // const refs, the Techno hierarchy takes non-const refs.
+        // 没有 SHP/VXL 素材时具体 Draw() 不落一个像素，这里补降级形状；
+        //   有素材则原样交给具体类，降级完全不介入。
+        const bool hasArt = Has_Drawable_Art(pObj);
+
         switch (pObj->WhatAmI()) {
             case AbstractType::Unit:
-                static_cast<UnitClass*>(pObj)->Draw(screen, viewRect);
+                if (!hasArt)
+                    Draw_Fallback_Techno(Target_Surface(), screen,
+                                         static_cast<TechnoClass*>(pObj));
+                else
+                    static_cast<UnitClass*>(pObj)->Draw(screen, viewRect);
                 break;
             case AbstractType::Infantry:
-                static_cast<InfantryClass*>(pObj)->Draw(screen, viewRect);
+                if (!hasArt)
+                    Draw_Fallback_Techno(Target_Surface(), screen,
+                                         static_cast<TechnoClass*>(pObj));
+                else
+                    static_cast<InfantryClass*>(pObj)->Draw(screen, viewRect);
                 break;
             case AbstractType::Aircraft:
-                static_cast<AircraftClass*>(pObj)->Draw(screen, viewRect);
+                if (!hasArt)
+                    Draw_Fallback_Techno(Target_Surface(), screen,
+                                         static_cast<TechnoClass*>(pObj));
+                else
+                    static_cast<AircraftClass*>(pObj)->Draw(screen, viewRect);
                 break;
             case AbstractType::Building:
-                static_cast<BuildingClass*>(pObj)->Draw(screen, viewRect);
+                if (!hasArt)
+                    Draw_Fallback_Techno(Target_Surface(), screen,
+                                         static_cast<TechnoClass*>(pObj));
+                else
+                    static_cast<BuildingClass*>(pObj)->Draw(screen, viewRect);
                 break;
             case AbstractType::Terrain:
                 // 树木 / 岩石是独立地形对象，不是 overlay。它们不在
@@ -1315,6 +1565,7 @@ void TacticalClass::Draw_Transient_Objects()
 // =============================================================================
 void TacticalClass::Draw_Shroud()
 {
+    if (std::getenv("OPENYR_NO_SHROUD") != nullptr) return;   // 调试开关
     Surface* pSrf = Target_Surface();
     if (pSrf == nullptr || pSrf->Buffer == nullptr)
         return;
@@ -1360,6 +1611,7 @@ void TacticalClass::Draw_Shroud()
 // =============================================================================
 void TacticalClass::Draw_Fog()
 {
+    if (std::getenv("OPENYR_NO_FOG") != nullptr) return;      // 调试开关
     Surface* pSrf = Target_Surface();
     if (pSrf == nullptr || pSrf->Buffer == nullptr)
         return;
@@ -1511,20 +1763,54 @@ void TacticalClass::Draw_Placement_Grid()
     CellStruct* pFoundation  = DisplayClass::Instance->CurrentFoundation_Data;
     CellStruct  centerCell   = DisplayClass::Instance->CurrentFoundation_CenterCell;
 
-    // Determine viewport offset for converting world-screen coordinates
-    // to viewport-relative coordinates used by the dirty-area tracker.
-    int32 viewW = DisplayClass::Instance->ScreenWidth;
-    int32 viewH = DisplayClass::Instance->ScreenHeight;
-    int32 offsetX = TacticalPos.X - viewW / 2;
-    int32 offsetY = TacticalPos.Y - viewH / 2;
+    Surface* pSrf = Target_Surface();
+    if (pSrf == nullptr || pSrf->Buffer == nullptr) return;
 
-    bool allValid = true;
+    const Point2D origin = GetTacticalOrigin();
+    DisplayClass* pDisp  = DisplayClass::Instance;
+
+    int32 cellsDrawn = 0;
+    int32 cellsValid = 0;
+
+    // 逐格：判定合法性 → 视口内则画一块绿/红菱形（valid=可建）。
+    //   asm 里放置预览是逐格贴亮/红地基块；本树无对应 SHP，用等距菱形等价表达，
+    //   颜色与原版一致（绿 = 可建、红 = 被挡）。
+    auto paintCell = [&](const CellStruct& cellPos)
+    {
+        bool inBounds = (cellPos.X >= 0 && cellPos.Y >= 0 &&
+                         cellPos.X < MapClass::Instance->MapWidth &&
+                         cellPos.Y < MapClass::Instance->MapHeight);
+
+        bool cellValid = false;
+        if (inBounds)
+            cellValid = MapClass::Instance->Is_Placement_Allowed(cellPos);
+        if (cellValid) ++cellsValid;
+
+        const CoordStruct cellCoord = CellClass::Cell2Coord(cellPos);
+
+        // 视口裁剪走 DisplayClass::IsInView（世界→屏幕同一换算）。
+        if (!pDisp->IsInView(cellCoord))
+            return;
+
+        Point2D screen = CoordsToScreen(cellCoord);
+        screen.X -= origin.X;
+        screen.Y -= origin.Y;
+
+        const uint16 color = cellValid ? 0x07E0 /*绿*/ : 0xF800 /*红*/;
+        // 略小于整格，留出地形边界，视觉上成一圈"押印"。
+        FillDiamond(pSrf, screen.X, screen.Y, HalfTileWidth - 2,
+                    HalfTileHeight - 2, color);
+        ++cellsDrawn;
+
+        // 与脏区系统同步，便于按脏区重绘的路径也刷新这块。
+        RegisterDirtyArea(Rectangle(screen.X - HalfTileWidth,
+                                    screen.Y - HalfTileHeight,
+                                    IsometricTileWidth, IsometricTileHeight),
+                          false);
+    };
 
     if (pFoundation)
     {
-        // Iterate through the foundation offset list. Each entry is a
-        // (dx, dy) offset relative to the center cell. The list is
-        // terminated by the sentinel (0x7FFF, 0x7FFF).
         const CellStruct* pIter = pFoundation;
         while (pIter->X != 0x7FFF || pIter->Y != 0x7FFF)
         {
@@ -1532,69 +1818,19 @@ void TacticalClass::Draw_Placement_Grid()
             cellPos.X = static_cast<int16>(centerCell.X + pIter->X);
             cellPos.Y = static_cast<int16>(centerCell.Y + pIter->Y);
             ++pIter;
-
-            // Check map bounds.
-            bool inBounds = (cellPos.X >= 0 && cellPos.Y >= 0 &&
-                             cellPos.X < MapClass::Instance->MapWidth &&
-                             cellPos.Y < MapClass::Instance->MapHeight);
-
-            bool cellValid = false;
-            if (inBounds)
-            {
-                cellValid = MapClass::Instance->Is_Placement_Allowed(cellPos);
-            }
-            if (!cellValid) allValid = false;
-
-            // Convert the cell to screen position and register a dirty
-            // area so the renderer repaints this grid tile.
-            CoordStruct cellCoord = CellClass::Cell2Coord(cellPos);
-            if (Is_In_Viewport(cellCoord))
-            {
-                Point2D screenPos = CoordsToScreen(cellCoord);
-                int32 viewX = screenPos.X - offsetX;
-                int32 viewY = screenPos.Y - offsetY;
-
-                Rectangle cellRect(
-                    viewX - HalfTileWidth,
-                    viewY - HalfTileHeight,
-                    IsometricTileWidth,
-                    IsometricTileHeight
-                );
-                RegisterDirtyArea(cellRect, false);
-            }
+            paintCell(cellPos);
         }
     }
     else
     {
-        // No foundation data: use a single-cell footprint at the center.
-        bool inBounds = (centerCell.X >= 0 && centerCell.Y >= 0 &&
-                         centerCell.X < MapClass::Instance->MapWidth &&
-                         centerCell.Y < MapClass::Instance->MapHeight);
-
-        allValid = inBounds && MapClass::Instance->Is_Placement_Allowed(centerCell);
-
-        CoordStruct cellCoord = CellClass::Cell2Coord(centerCell);
-        if (Is_In_Viewport(cellCoord))
-        {
-            Point2D screenPos = CoordsToScreen(cellCoord);
-            int32 viewX = screenPos.X - offsetX;
-            int32 viewY = screenPos.Y - offsetY;
-
-            Rectangle cellRect(
-                viewX - HalfTileWidth,
-                viewY - HalfTileHeight,
-                IsometricTileWidth,
-                IsometricTileHeight
-            );
-            RegisterDirtyArea(cellRect, false);
-        }
+        paintCell(centerCell);
     }
 
-    // The overall validity (allValid) determines the grid outline colour:
-    // green when every footprint cell is buildable, red when one or more
-    // cells are blocked. The display class selects the corresponding grid
-    // tile SHP frame based on this state when blitting the footprint.
-    (void)allValid;
+    if (g_bDebugMode)
+    {
+        std::fprintf(stderr, "[PLACE] grid center=(%d,%d) drawn=%d valid=%d\n",
+                     (int)centerCell.X, (int)centerCell.Y, cellsDrawn, cellsValid);
+    }
 }
 
 // =============================================================================
@@ -2184,6 +2420,49 @@ ObjectClass* TacticalClass::HitTest(const Point2D& screenPt, int32 radius) const
         }
     }
 
+    // ------------------------------------------------------------------
+    // 兜底：全量对象命中
+    //
+    // Selectables 只在 Visible_Objects 里登记**步兵**（那条分支只处理
+    // Occupier 为 Infantry 的格），车辆 / 建筑 / 飞机因此永远点不中 ——
+    // 表现是"只能框选，点不中坦克"。这里按渲染同一套投影
+    // （CoordsToScreen - GetTacticalOrigin）把 TechnoClass::Array 里
+    // 所有活着、不在 Limbo 的对象算一遍，取最近的。
+    //
+    // 选择半径：普通对象用传入值；建筑按脚印外接圆放宽半格，否则
+    // 占地 3x3 的建筑只有正中心几像素可点。
+    // ------------------------------------------------------------------
+    if (TechnoClass::Array != nullptr)
+    {
+        const Point2D origin = GetTacticalOrigin();
+
+        for (int32 i = 0; i < TechnoClass::Array->Count; ++i)
+        {
+            TechnoClass* pTechno = TechnoClass::Array->GetItem(i);
+            if (pTechno == nullptr || pTechno->IsDead() || pTechno->IsInLimbo)
+                continue;
+
+            const CoordStruct crd = pTechno->GetCoords();
+            Point2D screen = CoordsToScreen(crd);
+            screen.X -= origin.X;
+            screen.Y -= origin.Y - AdjustForZ(crd.Z);
+
+            const int32 dx = screen.X - screenPt.X;
+            const int32 dy = screen.Y - screenPt.Y;
+            const int32 dist = dx * dx + dy * dy;
+
+            int32 limit = radius;
+            if (pTechno->WhatAmI() == AbstractType::Building)
+                limit += IsometricTileWidth / 2;
+
+            if (dist <= limit * limit && dist <= bestDist)
+            {
+                bestDist = dist;
+                best = static_cast<ObjectClass*>(pTechno);
+            }
+        }
+    }
+
     return best;
 }
 
@@ -2651,14 +2930,17 @@ void TacticalClass::DefineSelectionAsTeamXX(int32 team)
     }
 }
 
+// 注：本树的 ObjectClass::Array 运行时为空（实测 objects=0），可选中对象
+//   都在 TechnoClass::Array 里。沿用 ObjectClass::Array 会永远找不到成员，
+//   编组等于没生效 —— 三个编组查询统一改走 TechnoClass::Array。
 void TacticalClass::EraseTeamXX(int32 team)
 {
     // asm: TacticalClass_CountMembersOfTeamXX
     // 对象身上的组号清空。
-    if (!ObjectClass::Array)
+    if (!TechnoClass::Array)
         return;
-    for (int32 i = 0; i < ObjectClass::Array->Count; ++i) {
-        ObjectClass* pObj = ObjectClass::Array->Items[i];
+    for (int32 i = 0; i < TechnoClass::Array->Count; ++i) {
+        TechnoClass* pObj = TechnoClass::Array->Items[i];
         if (pObj && pObj->Group == static_cast<int8>(team))
             pObj->Group = -1;
     }
@@ -2666,11 +2948,11 @@ void TacticalClass::EraseTeamXX(int32 team)
 
 int32 TacticalClass::CountMembersOfTeamXX(int32 team)
 {
-    if (!ObjectClass::Array)
+    if (!TechnoClass::Array)
         return 0;
     int32 count = 0;
-    for (int32 i = 0; i < ObjectClass::Array->Count; ++i) {
-        ObjectClass* pObj = ObjectClass::Array->Items[i];
+    for (int32 i = 0; i < TechnoClass::Array->Count; ++i) {
+        TechnoClass* pObj = TechnoClass::Array->Items[i];
         if (pObj && pObj->Group == static_cast<int8>(team))
             ++count;
     }
@@ -2681,10 +2963,10 @@ bool TacticalClass::UnselectedTeamMembersExist(int32 team)
 {
     // asm: TacticalClass_CollectSelectedIDs
     // 成员，有才切换选择。
-    if (!ObjectClass::Array)
+    if (!TechnoClass::Array)
         return false;
-    for (int32 i = 0; i < ObjectClass::Array->Count; ++i) {
-        ObjectClass* pObj = ObjectClass::Array->Items[i];
+    for (int32 i = 0; i < TechnoClass::Array->Count; ++i) {
+        TechnoClass* pObj = TechnoClass::Array->Items[i];
         if (pObj && pObj->Group == static_cast<int8>(team) && !pObj->IsSelected)
             return true;
     }
@@ -3042,6 +3324,55 @@ void TacticalClass::Drag_Select()
     Band = LTRBStruct(x1, y1, x2 - x1 + 1, y2 - y1 + 1);
     // 把规范化后的带区交给绘制入口描边（asm: Draw_Selection_Rect）。
     Draw_Selection_Rect();
+
+    // ------------------------------------------------------------------
+    // 真正把带区内的己方对象收进选择集
+    //
+    // 原版 Mouse_Left_Up 在提交框选时会跑一遍视口对象做矩形包含判定
+    // （asm: TacticalClass_Select_At 的批处理分支）。此前这里只画了选框，
+    // 一个单位都不会被选中 —— 拖了半天等于没拖。
+    //
+    // 命中判据用与渲染同一套投影（CoordsToScreen - origin），并给对象
+    // 一个半格容差，让"擦到边"的坦克也能被框进来。
+    // ------------------------------------------------------------------
+    for (int32 i = 0; i < SelectedObjects.Count; ++i)
+    {
+        if (SelectedObjects[i] != nullptr)
+            SelectedObjects[i]->Deselect();
+    }
+    SelectedObjects.Clear();
+    SelectedTeamIds.Clear();
+
+    if (TechnoClass::Array == nullptr)
+        return;
+
+    const Point2D origin = GetTacticalOrigin();
+    const int32 padX = IsometricTileWidth / 2;
+    const int32 padY = IsometricTileWidth / 4;
+
+    for (int32 i = 0; i < TechnoClass::Array->Count; ++i)
+    {
+        TechnoClass* pTechno = TechnoClass::Array->GetItem(i);
+        if (pTechno == nullptr || pTechno->IsDead() || pTechno->IsInLimbo)
+            continue;
+        // 只有玩家自己的东西能被框选（原版同样不含敌方/中立）。
+        if (pTechno->Owner != HouseClass::Player)
+            continue;
+
+        const CoordStruct crd = pTechno->GetCoords();
+        Point2D screen = CoordsToScreen(crd);
+        screen.X -= origin.X;
+        screen.Y -= origin.Y - AdjustForZ(crd.Z);
+
+        if (screen.X + padX < x1 || screen.X - padX > x2)
+            continue;
+        if (screen.Y + padY < y1 || screen.Y - padY > y2)
+            continue;
+
+        pTechno->Select();
+        SelectedObjects.Add(pTechno);
+        SelectedTeamIds.Add(-1);
+    }
 }
 
 void TacticalClass::Drag_Select_Dimensions()

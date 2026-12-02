@@ -572,7 +572,7 @@ bool WalkLocomotionClass::Process()
     while (SpeedAccum >= kLeptonPerCell) {
         SpeedAccum -= kLeptonPerCell;
 
-        if (!MoveOneStep()) {
+        if (!MoveToNextCell()) {
             IsMoving = false;
             IsReallyMovingNow = false;
             Owner->SetSequence(Sequence::Ready);
@@ -793,6 +793,13 @@ bool WalkLocomotionClass::MoveOneStep()
     return true;
 }
 
+// ============================================================================
+// MoveToNextCell —— 逐格步进的对接口（ILocomotion 语义名）。
+//   原实现无人调用，Process 直接调 MoveOneStep；两者语义一致，但 asm 的
+//   步进入口是按 ILocomotion 名暴露的那一个，Process 每帧（FootClass::AI
+//   → [loco.vt+0x40].Process）就是经它推进的。这里把 Process 的调用点
+//   改到本函数，保证"帧路径 → 步进"只有一个入口，不再有第二份不可达实现。
+// ============================================================================
 bool WalkLocomotionClass::MoveToNextCell()
 {
     return MoveOneStep();

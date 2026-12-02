@@ -8,11 +8,15 @@
 #include "Abstract/ObjectTypeClass.h"
 #include "Abstract/ObjectClass.h"
 #include "Abstract/TechnoClass.h"
+#include "Houses/HouseClass.h"
+#include "Map/MapClass.h"
+#include "FileFormats/SHP.h"
 #include "Core/Memory.h"
 #include "Math/Rectangle.h"
 
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 
 // ============================================================================
@@ -389,6 +393,34 @@ MouseCursor* MouseCursor::GetCursor(MouseCursorType cursor)
 // MouseClass implementation
 // ============================================================================
 
+namespace {
+
+// 坐标是否落在侧边栏矩形内（右对齐、宽 SidebarClass::PanelWidth）。
+// 与 DisplayClass::Draw / SidebarClass::Draw_UI 共用 Panel_Rect，保证
+// "画在哪"与"点在哪"同一套换算。
+bool In_Sidebar(const Point2D& p)
+{
+    int32 sw = 640;
+    int32 sh = 400;
+    if (TacticalClass::Instance != nullptr)
+    {
+        if (TacticalClass::Instance->ScreenWidth  > 0) sw = TacticalClass::Instance->ScreenWidth;
+        if (TacticalClass::Instance->ScreenHeight > 0) sh = TacticalClass::Instance->ScreenHeight;
+    }
+    else if (GScreenClass::Instance != nullptr &&
+             GScreenClass::Instance->Get_Back_Buffer() != nullptr)
+    {
+        sw = GScreenClass::Instance->Get_Back_Buffer()->GetWidth();
+        sh = GScreenClass::Instance->Get_Back_Buffer()->GetHeight();
+    }
+
+    const Rectangle panel = SidebarClass::Panel_Rect(sw, sh);
+    return (p.X >= panel.X && p.X < panel.X + panel.Width &&
+            p.Y >= panel.Y && p.Y < panel.Y + panel.Height);
+}
+
+} // namespace
+
 MouseClass::MouseClass()
     : CursorPosition(0, 0)
     , CursorType(MouseCursorType::Normal)
@@ -559,6 +591,20 @@ void MouseClass::Update()
 void MouseClass::Mouse_Left_Press(const Point2D& point)
 {
     CursorPosition = point;
+
+    // ---- 侧边栏优先 ----
+    // 原版侧边栏就是本对象（MouseClass 链上的一环），点击先过 sidebar 的
+    // 图标控件；命中则不再进入战术层的拖拽/选择状态机。
+    // （此前这里完全没有侧边栏分支：在侧边栏上按下会开始一次框选。）
+    if (SidebarClass::Instance != nullptr &&
+        SidebarClass::Instance->Handle_Mouse_Click(point, false))
+    {
+        IsDragging    = false;
+        ClickedObject = nullptr;
+        DragStart     = point;
+        return;
+    }
+
     IsDragging = true;
     DragStart = point;
     ClickedObject = FindTopmostObjectUnder(point);
@@ -574,6 +620,16 @@ void MouseClass::Mouse_Left_Press(const Point2D& point)
 void MouseClass::Mouse_Left_Release(const Point2D& point)
 {
     CursorPosition = point;
+
+    // 侧边栏的点击在按下时已经处理完（ProcessCameoClick 是 press 语义）；
+    // 释放只做收尾，绝不能把这次点击再交给战术层当选择/放置。
+    if (SidebarClass::Instance != nullptr && In_Sidebar(point))
+    {
+        IsDragging    = false;
+        ClickedObject = nullptr;
+        return;
+    }
+
     IsDragging = false;
 
     int32 dx = point.X - DragStart.X;

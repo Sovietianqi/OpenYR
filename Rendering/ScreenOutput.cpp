@@ -16,6 +16,7 @@
 
 #include "Rendering/ScreenOutput.h"
 #include "Rendering/Surface.h"
+#include "Game/GameInput.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -386,8 +387,55 @@ void PresentSDL(const Surface* pSource)
     SDL_Event ev;
     while (SDL_PollEvent(&ev))
     {
-        if (ev.type == SDL_QUIT)
+        switch (ev.type)
+        {
+        case SDL_QUIT:
             g_QuitRequested = true;
+            break;
+
+        // ---- 鼠标 ----------------------------------------------------
+        // 原版的事件源是 WndProc → WWMouseClass 队列；这里直接把 SDL 的
+        // 事件翻译成引擎语义。窗口与纹理都是 640x400（1:1 显示），因此
+        // event.x/y 就是视口像素坐标，无需缩放。
+        case SDL_MOUSEMOTION:
+            GameInput::MouseMove(ev.motion.x, ev.motion.y);
+            break;
+
+        case SDL_MOUSEBUTTONDOWN:
+            if (ev.button.button == SDL_BUTTON_LEFT)
+                GameInput::LeftButtonDown(ev.button.x, ev.button.y);
+            else if (ev.button.button == SDL_BUTTON_RIGHT)
+                GameInput::RightButtonDown(ev.button.x, ev.button.y);
+            break;
+
+        case SDL_MOUSEBUTTONUP:
+            if (ev.button.button == SDL_BUTTON_LEFT)
+                GameInput::LeftButtonUp(ev.button.x, ev.button.y);
+            else if (ev.button.button == SDL_BUTTON_RIGHT)
+                GameInput::RightButtonUp(ev.button.x, ev.button.y);
+            break;
+
+        // ---- 键盘 ----------------------------------------------------
+        // 只取 keycode（与键盘布局无关的语义键值）；按键重复对命令类
+        // 热键无意义，直接丢弃 repeat。
+        case SDL_KEYDOWN:
+            if (ev.key.repeat == 0)
+            {
+                // 修饰键一并透传：Ctrl+数字 是编组设定，纯数字是召回。
+                const uint16 mods = ev.key.keysym.mod;
+                GameInput::KeyDownEx(static_cast<int32>(ev.key.keysym.sym),
+                                     (mods & KMOD_CTRL) != 0,
+                                     (mods & KMOD_SHIFT) != 0);
+            }
+            break;
+
+        case SDL_KEYUP:
+            GameInput::KeyUp(static_cast<int32>(ev.key.keysym.sym));
+            break;
+
+        default:
+            break;
+        }
     }
     if (g_QuitRequested) return;
 

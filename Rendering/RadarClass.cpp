@@ -166,8 +166,15 @@ void Cell_Radar_Color(const CellClass* pCell, uint8* out1, uint8* out2)
     // asm: push 0 / push eTerrain / call CellClass::Cell_Abstract
     if (pCell->Cell_Abstract(static_cast<int32>(AbstractType::Terrain), false) != nullptr)
     {
-        out1[0] = out1[1] = out2[0] = out2[1] = 0xC8;
-        out1[2] = out2[2] = 0xA0;
+        // asm: 287188 CellClass_Cell_Color_2 的第一个分支 —— 有地形物（树/石）
+        //   的格子雷达上一律用统一地表灰 (C8,C8,A0)，两列同色。
+        uint8 rgb[3] = { 0, 0, 0 };
+        if (pCell->Cell_Color_2(rgb, 0))
+        {
+            out1[0] = out2[0] = rgb[0];
+            out1[1] = out2[1] = rgb[1];
+            out1[2] = out2[2] = rgb[2];
+        }
         return;
     }
 
@@ -1261,6 +1268,10 @@ void RadarClass::Draw()
     // asm: 外交按钮（DIPLOBTN）矩形夹紧：若 120Ch 有效则以按钮尺寸裁剪到
     //      [ButtonLeft, OptionsTop] 内；选项按钮（OPTBTN）同理。
     ClampSidebarButtonRect(*this, g_RadarLayout);
+
+    // asm: RadarClass_Draw 在画完状态机后统一推进雷达事件（攻击闪烁/
+    //   单位进出视野的提示），不调用的话雷达永远没有事件动画。
+    UpdateEvents();
 }
 
 // ============================================================================

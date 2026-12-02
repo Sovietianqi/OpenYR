@@ -940,9 +940,12 @@ void TActionClass::Action_TimerSet() {
 
 void TActionClass::Action_GlobalSet() {
     // case 27 (lct_TriggerAction_GlobalSet)：全局变量置 1。
+    //   asm 1504389/1504408：原版走 ScenarioClass_SetGlobalValue —— 该函数
+    //   除了写值还置 VariablesChanged 并调 TriggerClass_GlobalUpdated(idx)，
+    //   让引用该全局量的触发器 Reset 重新武装。直接写 .Value 会跳过这两步。
     if (ScenarioClass::Instance && P3_Value >= 0 &&
         P3_Value < ScenarioClass::MaxGlobalVariables) {
-        ScenarioClass::Instance->GlobalVariables[P3_Value].Value = 1;
+        ScenarioClass::Instance->SetGlobalValue(P3_Value, true);
     }
 }
 
@@ -950,7 +953,7 @@ void TActionClass::Action_GlobalClear() {
     // case 28 (lct_TriggerAction_GlobalClear)：全局变量清 0。
     if (ScenarioClass::Instance && P3_Value >= 0 &&
         P3_Value < ScenarioClass::MaxGlobalVariables) {
-        ScenarioClass::Instance->GlobalVariables[P3_Value].Value = 0;
+        ScenarioClass::Instance->SetGlobalValue(P3_Value, false);
     }
 }
 
@@ -1154,9 +1157,11 @@ void TActionClass::Action_CreateRadarEvent() {
 
 void TActionClass::Action_LocalSet() {
     // case 55 (lct_TriggerAction_LocalSet)：局部变量置 1。
+    //   asm 1506179/1506198：走 ScenarioClass_SetLocalValue，由它置
+    //   VariablesChanged 并调 TriggerClass_LocalUpdated(idx) 重新武装触发器。
     if (ScenarioClass::Instance && P3_Value >= 0 &&
         P3_Value < ScenarioClass::MaxLocalVariables) {
-        ScenarioClass::Instance->LocalVariables[P3_Value].Value = 1;
+        ScenarioClass::Instance->SetLocalValue(P3_Value, true);
     }
 }
 
@@ -1164,7 +1169,7 @@ void TActionClass::Action_LocalClear() {
     // case 56 (lct_TriggerAction_LocalClear)：局部变量清 0。
     if (ScenarioClass::Instance && P3_Value >= 0 &&
         P3_Value < ScenarioClass::MaxLocalVariables) {
-        ScenarioClass::Instance->LocalVariables[P3_Value].Value = 0;
+        ScenarioClass::Instance->SetLocalValue(P3_Value, false);
     }
 }
 
@@ -1264,6 +1269,15 @@ void TActionClass::Action_AnnounceLose() {
 
 void TActionClass::Action_ForceEnd() {
     // case 68 (lct_TriggerAction_ForceEnd)：强制结束任务。
+    //   asm 0x6E0480（TActionClass_Execute jumptable case 0x44）：
+    //     mov ecx, HouseClass_PlayerPtr / call HouseClass_EndScenario
+    //   EndScenario（0x4FCDB6）自己判"未分胜负"→ Win(0)，否则记 +0x298 时间戳。
+    HouseClass* pPlayer = HouseClass::Player;
+    if (pPlayer != nullptr) {
+        pPlayer->EndScenario();
+    }
+    // 原版 EndScenario 只做标记；真正停逻辑帧由场景层做，故保留本工程既有收尾，
+    // 避免"强制结束"变成空操作。
     if (ScenarioClass::Instance) ScenarioClass::Instance->EndOfGame = true;
     Game::GameInProgress = false;
 }

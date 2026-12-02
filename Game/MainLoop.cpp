@@ -92,6 +92,7 @@ FrameTimestep::PlanIteration(long long* pAccumUs,
 #include "Rendering/GScreenClass.h"
 #include "Rendering/TacticalClass.h"
 #include "Rendering/DisplayClass.h"
+#include "Game/GameInput.h"
 #include "Rendering/RadarClass.h"
 #include "Houses/FactoryClass.h"
 #include "Abstract/UnitClass.h"
@@ -964,6 +965,13 @@ void Render_Frame()
         TheTactical->Draw_Shroud();
         TheTactical->Draw_Fog();
     }
+
+    // ── Phase 5.5: 输入泵 ───────────────────────────────────────────────
+    // 原版在这一步把 WndProc 收下的鼠标按键交给 DisplayClass（见
+    // GScreenClass::GetInputAndUpdate）。SDL 事件已在 ScreenOutput::Present
+    // 里即时分发；这里只跑"需要按帧推进"的部分与无头自证剧本。
+    GameInput::PerFrame();
+    GameInput::AutoplayTick();
 
     // ── Phase 6: UI layer (radar / sidebar / cursor) ────────────────────
     if (TheDisplay != nullptr)

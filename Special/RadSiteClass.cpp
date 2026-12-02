@@ -106,8 +106,11 @@ RadSiteClass::~RadSiteClass()
     // 2) asm: call Detach —— 抽象层解除引用注册。本项目无对应链条，逐语义留空。
 
     // 3) asm: [24h] != 0 时 push 1 ; call [vt+20h] 销毁光源。
+    //    光源是从 vec_LightSources 池里借的（见 Radiate），归还走池，
+    //    不能 delete —— 池里的对象是数组元素，delete 会破坏堆。
     if (LightSource) {
-        delete static_cast<LightSourceClass*>(LightSource);
+        if (LightSourcePoolClass* pPool = LightSourcePoolClass::GetInstance())
+            pPool->ReleaseLight(static_cast<LightSourceClass*>(LightSource));
         LightSource = nullptr;
     }
 
@@ -360,16 +363,25 @@ void RadSiteClass::Radiate()
     if (!LightSource) {
         // asm: new LightSourceClass(Visibility=SpreadInLeptons, Intensity,
         //        tintR, tintG, tintB, coords) 然后 Start(0)。
-        LightSourceClass* pLight = new LightSourceClass();
-        pLight->Initialize(center, SpreadInLeptons, intensity,
-                           ColorStruct(static_cast<uint8>(tintR & 0xFF),
-                                       static_cast<uint8>(tintG & 0xFF),
-                                       static_cast<uint8>(tintB & 0xFF)));
-        LightSource = pLight;
+        //   asm 的 new 会把对象登记进 vec_LightSources —— 本工程对应的就是
+        //   LightSourcePoolClass（LogicClass_Update 每帧对整张表跑
+        //   vecLightSources_UpdateCells）。从池里借，归还见析构；
+        //   池满（AllocateLight 返回空）时本辐射场不带光，但仍继续结算。
+        LightSourceClass* pLight = nullptr;
+        if (LightSourcePoolClass* pPool = LightSourcePoolClass::GetInstance())
+            pLight = pPool->AllocateLight();
 
-        // asm: Start(mode=0) —— 置使能位并刷新格灯光。
-        pLight->SetActive(true);
-        pLight->UpdateCellLighting();
+        if (pLight != nullptr) {
+            pLight->Initialize(center, SpreadInLeptons, intensity,
+                               ColorStruct(static_cast<uint8>(tintR & 0xFF),
+                                           static_cast<uint8>(tintG & 0xFF),
+                                           static_cast<uint8>(tintB & 0xFF)));
+            LightSource = pLight;
+
+            // asm: Start(mode=0) —— 置使能位并刷新格灯光。
+            pLight->SetActive(true);
+            pLight->UpdateCellLighting();
+        }
     } else {
         // asm: LightSourceClass_ChangeLevels(this, intensity, tintR, tintG, tintB, 0)
         static_cast<LightSourceClass*>(LightSource)

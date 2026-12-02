@@ -1803,9 +1803,24 @@ void RulesClass::Read_SuperWeaponTypes(CCINIClass* pINI)
         if (!key) continue;
         char buffer[256];
         if (pINI->ReadString(section, key, "", buffer, sizeof(buffer)) > 0) {
+            // asm: RulesClass_Addition_SuperWeaponTypes 走的是
+            //   SuperWeaponTypeClass_FindOrAllocate —— 先按 ID 查 vec_SuperWeaponTypes，
+            //   未命中才 new 并**登记进表**。旧实现直接 `new` 不入表，后果是
+            //   `Find("GAPOWR")` 永远返回 null：所有 ISuperWeapon 的
+            //   `SuperWeapon=xxx` 反查失败，超级武器全部拿不到定义。
             SuperWeaponTypeClass* pType = SuperWeaponTypeClass::Find(buffer);
-            if (!pType) {
-                pType = new SuperWeaponTypeClass(buffer);
+            if (pType == nullptr)
+            {
+                pType = SuperWeaponTypeClass::FindOrAllocate(buffer);
+                if (pType != nullptr && pType->ID[0] == '\0')
+                {
+                    // SW/SuperWeaponTypeClass.cpp 的构造器把 ID 清零后**没有**拷贝
+                    // pID（`ID{0}`），与 asm AbstractTypeClass_CTOR 的 strncpy 不符。
+                    // LoadFromINI 拿 ID 当段名，ID 为空会去读一个不存在的空段，
+                    // 于是整段字段全部保持默认。这里补写名字（越界修复）。
+                    std::strncpy(pType->ID, buffer, sizeof(pType->ID) - 1);
+                    pType->ID[sizeof(pType->ID) - 1] = '\0';
+                }
             }
             if (pType) {
                 pType->LoadFromINI(pINI);

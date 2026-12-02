@@ -30,6 +30,7 @@
 #include <Animations/AnimClass.h>
 #include <Game/SaveGameClass.h>
 #include <Abstract/BuildingTypeClass.h>
+#include <Combat/BombClass.h>
 #include <Abstract/TechnoTypeClass.h>
 #include <Abstract/InfantryClass.h>
 #include <Abstract/InfantryTypeClass.h>
@@ -210,6 +211,8 @@ BuildingClass::BuildingClass(HouseClass* pOwner) noexcept
     , IsTechnicianStructure(false)
     , IsBaseDefenseStructure(false)
     , ReservedLayout{}
+    , SellTimer(0)
+    , GrandOpened(false)
 {
     Owner = pOwner;
     if (Array) {
@@ -370,6 +373,11 @@ int32 BuildingClass::GetRefund() const
 // ============================================================================
 void BuildingClass::Destroyed(ObjectClass* Killer)
 {
+    // 建筑被摧毁：撤掉本阵营的基座位（与 Mission_Selling 的出售路径对称）。
+    //   asm: BuildingClass_Destroyed → BuildingClass_UnmarkBaseSpace(asm:216294)
+    //   不做这一步，被炸掉的建筑会永远留在基地轮廓里。
+    UnmarkBaseSpace();
+
     IsConstructed = false;
     IsOnline = false;
     IsPowerPlant = false;
@@ -539,46 +547,79 @@ void BuildingClass::UpdateConstructionOptions()
     }
 }
 
+// ----------------------------------------------------------------------------
+// 出售相数。原版 Mission_Deconstruction 把 `[this+0xBC]` 当相位计数，
+// 逐相 0 → 1 → 2 推进（0=起拆除、1=等拆除动画、2=真拆），每相由
+// vtable+0x200（读 `[this+0x6DD]` "拆除动画播完"）放行一次任务步。三相
+// 走完 = 出售结束，退款与摘除都在最后一相。本树没有动画完成回调，
+// 直接按相计帧：3 相，每相 1 帧。
+// ----------------------------------------------------------------------------
+static constexpr int32 SELL_PHASE_COUNT = 3;
+
 // ============================================================================
-// Sell - the accounting half of the sell order.  The visual half is the
-// Mission::Selling state machine; this routine performs the refund and the
-// teardown so a selling structure stops contributing the instant the order
-// is issued.
+// Sell - 出售单的"进入"半。真正发钱与拆除在任务层的 Mission_Selling 里。
 //
-//  In the binary's order:
-//    1. Refuse if the structure is not constructed, or is not sellable.
-//    2. Strip and refund every installed upgrade module (SellUpgrades).
-//    3. Refund the structure itself (health-scaled base refund).
-//    4. Take the structure offline and drop it from the owner's tracking list.
-//    5. Enter the Selling state (art slot Aux1) so the mission layer plays the
-//       ramp-down animation and eventually removes the object.
+//  asm: BuildingClass_1A0（vtable +0x1A0 = Sell，asm:188071）
+//     push 1 / call [vt+0x1A0] 是全部调用形态（Mi_Repair 的自动出售段
+//     asm:197707、单位下车卖建筑 asm:443363 都一样）。
+//     函数体（mode == 1 分支）逐句：
+//         eax = GetMission()                        ; vt+0x184
+//         if (eax == 0x13 /* Selling */) return      ; 已在出售：拒绝重复
+//         if ([this+0x6DF]) return                   ; 已挂出售锁：拒绝重复
+//         QueueMission(Selling, false)               ; vt+0x1E8，push 0 / push 13h
+//         NextMission()                              ; vt+0x1EC
+//         if (player) VocClass_Play(...)             ; 出售音效
+//     ★ 整个函数**没有一次 HouseClass_GiveMoney** —— 出售不退钱在这里定死。
+//
+//  钱在哪里：Mission_Deconstruction（任务 19 的步进器，asm:193292）在拆除
+//  相里才 `GetRefund()`（vt+0x2BC）→ `HouseClass_GiveMoney`。
+//
+//  原版三相 0→1→2 由 vtable+0x200（BuildingClass_200，读 +0x6DD "拆除动画
+//  播完"）放行；本树没有该动画完成回调，用 SellTimer 记相数代替。
 // ============================================================================
 void BuildingClass::Sell(DWORD dwUnk)
 {
+    (void)dwUnk; // 原版只有一个 int mode 参数，恒为 1；本树不需要区分。
+
+    // 1 - 前置校验。注意**不能**用 CanBeSold()：它在 CurrentMission ==
+    //     Selling 时返回 false，而 Mission_Selling 的入口钩子正是在
+    //     任务已经是 Selling 的帧上回调 Sell(1) 启动流程。
     if (!IsConstructed)
         return;
-    if (!CanBeSold())
+    if (Type == nullptr)
         return;
+    if (SellTimer > 0)
+        return;                        // asm: [this+0x6DF] 已挂锁 -> 直接返回
+    if (Type->IsUnsellable || !Type->IsSellable)
+        return;
+    if (CurrentMission == Mission::Construction)
+        return;                        // 在建的建筑不能卖（原版 CanBeSold 同）
 
-    // 2 - upgrades first: they refund on their own schedule.
-    SellUpgrades_unused();
+    // 2 - 挂上出售锁 + 记录相数（asm 用 [this+0xBC] 的相位计数，
+    //     本树用独立的 SellTimer，避免和基类的 CurrentMissionStartTime 抢用途）。
+    SellTimer = SELL_PHASE_COUNT;
 
-    // 3 - refund the structure.
-    const int32 refund = GetRefund();
-    if (refund > 0 && Owner != nullptr)
-        Owner->GiveMoney(refund);
-
-    // 4 - stop power / production and unregister.
+    // 3 - 立即停产下线并从房主追踪表摘掉：出售期间不再供电/产兵/开火。
     GoOffline();
     if (Owner != nullptr)
         Owner->Tracking_Remove(this);
 
-    // 5 - hand over to the sell mission.
-    CurrentMission = Mission::Selling;
-    BState         = BStateType::Aux1;
-    Dirty          = true;
+    // 4 - 切到出售造型（BState::Aux1）并起拆除动画槽。原版的造型切换发生在
+    //     Mission_Deconstruction 的各相里；本树没有那套逐相 art 表，就在这里
+    //     一次性切好，任务层只负责计时与拆除。
+    BeginMode(BStateType::Aux1);
+    PlayAnim(nullptr, BuildingAnimSlot::Sell, false, false, 0);
+    Animation.IsAnimating = true;
+    Dirty = true;
 
-    (void)dwUnk; // unused parameter preserved for ABI compatibility.
+    // 5 - 让任务层接手：任务号直接落位（原版 QueueMission + NextMission 的
+    //     两步在本树等价于把 CurrentMission 换成 Selling —— 下一帧
+    //     MissionClass::Update 的 32 路分派就会命中 Mission_Selling）。
+    //     已排队/已挂起的其它任务一并作废，避免 adopt 段把出售顶掉。
+    what          = Mission::None;
+    QueuedMission = Mission::None;
+    field_B4      = -1;
+    CurrentMission = Mission::Selling;
 }
 
 // ============================================================================
@@ -715,6 +756,13 @@ void BuildingClass::GoOnline()
     // 3 - resume the light source.
     if (LightSource != nullptr)
         LightSource->Start(0);
+
+    // 3b - 传感器上线：原版这一槽是建筑虚表里的一项（BuildingClass_4F4 的
+    //   DATA XREF: .rdata:007E43B0），由供电状态切换驱动。本工程在 GoOnline
+    //   这一"子系统上电"处调用它，与同一段里的光源重启 / 围栏重挂 /
+    //   powered-unit 通知并列。
+    if (Type != nullptr && Type->SensorArray)
+        SensorArrayActivate(CellStruct(0, 0));
 
     if (Type != nullptr)
     {
@@ -1224,6 +1272,39 @@ int32 BuildingClass::GetOccupantWeaponIndex() const
 // Power, State & Animation
 // ============================================================================
 
+// asm: BuildingClass::Grand_Opening 尾段 —— 落成时的阵营级登记。
+//
+//   asm loc_446382（Grand_Opening+3F4）：
+//     mov eax,[ebp+520h]                    ; BuildingType
+//     mov ecx,[eax+InfantryGainSelfHeal] / test / jz skip
+//     mov eax,[ebp+OwningPlayer] / add [eax+164h], ecx
+//   loc_44639E：UnitsGainSelfHeal → add [owner+168h]
+//
+//   ★ 原版只在"落成"和"被占领"两处 add，**不减**（拆毁/出售不会撤回），
+//     这里照抄，不额外发明撤销逻辑。
+void BuildingClass::Grand_Opening()
+{
+    if (GrandOpened)
+        return;
+    GrandOpened = true;
+
+    if (Type == nullptr || Owner == nullptr)
+        return;
+
+    if (Type->InfantryGainSelfHeal != 0)
+        Owner->InfantrySelfHeal += Type->InfantryGainSelfHeal;
+    if (Type->UnitsGainSelfHeal != 0)
+        Owner->UnitsSelfHeal += Type->UnitsGainSelfHeal;
+
+    // asm: BuildingClass::Unlimbo（loc_4409D5 之后）——
+    //   mov cl,[type+IsThreatRatingNode] / test / jz skip
+    //   mov ecx,[this+OwningPlayer] / call HouseClass_AcquiredThreatNode
+    //   威胁评级节点落成即给本房记上"已有威胁节点"（+1CEh），AI 扩张评估读它。
+    //   HouseClass_AcquiredThreatNode 已移植但一直没有调用点。
+    if (Type->IsThreatRatingNode)
+        Owner->AcquiredThreatNode();
+}
+
 // ----------------------------------------------------------------------------
 // BeginMode - transition the building to the specified BStateType.  This
 // drives the animation system and may trigger side effects (e.g. going from
@@ -1243,6 +1324,10 @@ void BuildingClass::BeginMode(BStateType bType)
     case BStateType::Idle:
         IsConstructed = true;
         if (WasOnline) GoOnline();
+        // asm: 建筑从建造动画转入 Idle 即"正式落成"，在这一刻把本类型的
+        //   自愈加成折进阵营（Grand_Opening）。BeginMode 的状态去重保证
+        //   同一建筑不会重复触发。
+        Grand_Opening();
         break;
     case BStateType::Active:
         IsConstructed = true;
@@ -1998,6 +2083,138 @@ void BuildingClass::MissionConstruction()
 }
 
 // ============================================================================
+// Mission_Selling - 任务 19（Mission::Selling）的步进器。
+//
+//  asm: BuildingClass::Mission_Deconstruction（asm:193292，vtable 槽
+//  0x248 = Mission_Selling）。函数体按 `[this+0xBC]` 的相位计数分三支：
+//    相 0（loc_44A8DF）：起拆除 —— 清 +0x6DD 锁、杀掉全部 DamageFireAnims、
+//          激光围栏重新 ping（BuildingClass_PingLaserFencePost(0)），
+//          末尾 `[this+0xBC] = 1`；
+//    相 1（loc_44A2EE）：清目标（SetTarget(0)）、按 UndeploysInto 决定
+//          "还原成载具"（建造场卖成 MCV）还是"直接卖"，播 EVA_StructureSold；
+//    相 2（相 >= 2 落下的主干）：VocClass_UpdateAtLocation(出售音)、EVA，
+//          然后才是真正的拆除 ——
+//            `GetRefund()`（vt+0x2BC）→ `HouseClass_GiveMoney`
+//            升级模块逐个 GetRefund(override=1) + GiveMoney + LoseUpgrade
+//            `[vt+0x0DCh](1)`、`[vt+0x0F8h]`（UnInit）、停光源、QueueMission(Guard)。
+//  三条出口都 `retn` 前把 eax 置 1 = "本步已跑"。
+//
+//  本树对应实现：SellTimer 从 SELL_PHASE_COUNT 递减，归零那一相做
+//  "退款 + 摘除"，其余相只让拆除动画继续播。
+//  返回值沿用本树约定：0x1C2 = 本步未完成（MISSION_NOT_DONE），
+//  0x450 = 任务完成（MISSION_DONE）。
+// ============================================================================
+int32 BuildingClass::Mission_Selling()
+{
+    // 出售任务期间不允许被 adopt 段换成别的任务 —— 再钉一次当前任务，
+    // 保证每帧都回到本函数（MissionClass::Update 的 adopt 集合里没有 Selling）。
+    CurrentMission = Mission::Selling;
+
+    // ★ 入口钩子：UI 的 Action::Sell 走 TechnoClass::DispatchMission →
+    //   Queue_Mission(Selling)，任务被 adopt 后 Commence() 立刻跑第一步；
+    //   那时 Sell() 还没被调用（SellTimer == 0）。这里补一次启动。
+    //   触发器的 Action_SellBuilding / HouseClass::SellCell 直接调 Sell(1)，
+    //   SellTimer 已 > 0，本段不会重复启动。
+    if (SellTimer <= 0)
+    {
+        Sell(1);
+        if (SellTimer <= 0)
+        {
+            // 拒绝出售（未建成 / 类型不可卖 / 在建）：别把任务卡在 Selling 上。
+            CurrentMission = Mission::Stop;
+            return 0x1C2;
+        }
+    }
+
+    if (--SellTimer > 0)
+        return 0x1C2;                       // 仍在拆除相，等下一帧
+
+    // ── 最后一相：退款 + 摘除 ──────────────────────────────────────────────
+    // asm: loc_44A19E / loc_44A210 —— `GetRefund()` 然后 `HouseClass_GiveMoney`。
+    //   ★ 顺序有讲究：GetRefund() 要求 IsConstructed 为真，Limbo() 内部的
+    //     Unmark() 同样要求 IsConstructed 为真，所以两项都必须排在
+    //     IsConstructed = false 之前。GetRefund() 里已含
+    //     Rules->RefundPercent（rules.ini `RefundPercent=50%`），
+    //     这里**不再折半**。
+    const int32 refund = GetRefund();
+
+    // ── 拆除前置收尾 ──────────────────────────────────────────────────────
+    //   BuildingClass_DestroyAllAnims：把每个动画槽摘掉（原版在拆除段逐槽
+    //   调 DestroyAllAnims(pAnim)，Default 槽会重播一次本体动画）。
+    for (int32 i = 0; i < BUILDING_ANIM_SLOT_COUNT; ++i)
+    {
+        if (Anims[i] != nullptr)
+            DestroyAllAnims(Anims[i]);
+    }
+
+    //   BuildingClass_UnmarkBaseSpace（asm:216294）：把本阵营的基座位从地基
+    //   外扩矩形里撤掉，并重算 Owner 的基地轮廓。少了这一步，被卖掉的建筑
+    //   会永远留在"可建造区域"里。
+    UnmarkBaseSpace();
+
+    // 从地图格占用表注销（Unmark）、下线、置 limbo —— 绘制链
+    // （TacticalClass::DrawVisibleObject 的 IsInLimbo 剔除）从此不再画它。
+    Limbo();
+
+    // 摘除之后任何重入（再次 Sell / GetRefund / 触发器再点一次）都会被
+    // IsConstructed 这道门挡住：不会二次退款。
+    IsConstructed = false;
+    BState        = BStateType::None;
+
+    // asm: loc_44AAB5 段 —— 升级模块按"最近安装优先"逐个退款并摘下，
+    //   顺带收掉出售动画槽（SellUpgrades_unused 内部 DestroyNthAnim + PlayAnim）。
+    SellUpgrades_unused();
+
+    if (refund > 0 && Owner != nullptr)
+        Owner->GiveMoney(refund);
+
+    // 阵营侧记账：类型计数与建筑数 -1（原版 deconstruction 出口的 RegisterLoss）。
+    if (Owner != nullptr && Type != nullptr)
+        Owner->RegisterLoss(static_cast<TechnoTypeClass*>(static_cast<void*>(Type)));
+
+    // 全局 Techno 表摘除（AI / 雷达 / 存档的技术对象扫描都以它为准）。
+    Remove_From_Array(this);
+
+    // 建筑总表摘除（与析构里那段相同的摘法；不摘的话 BuildingClass::Array
+    // 仍会把它算作"场上的建筑"，触发器和 AI 的遍历会看到幽灵条目）。
+    if (Array != nullptr)
+    {
+        for (int32 i = 0; i < Array->Count; ++i)
+        {
+            if ((*Array)[i] == this)
+            {
+                Array->Remove(i);
+                break;
+            }
+        }
+    }
+
+    Animation.IsAnimating = false;
+    Dirty = true;
+
+    // 离开出售任务：不能停在 Selling 上（否则下一帧又会进本函数、把刚摘掉的
+    // 建筑当"待售"再走一遍校验）。原版拆除段末尾是 QueueMission(Guard, false)
+    // （asm:loc_44AB3B）；本树用 Stop —— 售出的建筑已经没有可执行的任务。
+    CurrentMission = Mission::Stop;
+    return 0x450;                           // MissionClass::MISSION_DONE
+}
+
+// ============================================================================
+// IsSelling - 本座建筑是否正在出售（覆写 TechnoClass 的恒假槽）。
+//
+//  判定用两条任一成立：
+//    * SellTimer > 0             —— Sell() 已启动、拆除相还没走完；
+//    * CurrentMission == Selling —— 任务已被 adopt 但 Sell() 尚未跑（UI 路径
+//                                   的第一帧），以及出售刚完成的那一帧。
+//  原版对应 `[this+0x6DD]` 一类"拆除中"标志，全引擎据此让路
+//  （修理、加速、AI 征召、覆盖建造等都要看它）。
+// ============================================================================
+bool BuildingClass::IsSelling() const
+{
+    return (SellTimer > 0) || (CurrentMission == Mission::Selling);
+}
+
+// ============================================================================
 // MissionSelling - the ramp-down mission.  The first step performs the sale
 // (Sell refunds, strips upgrades and latches BState::Aux1); later steps just
 // let the ramp-down art play out.  Sell() is internally guarded, so a repeat
@@ -2005,16 +2222,8 @@ void BuildingClass::MissionConstruction()
 // ============================================================================
 void BuildingClass::MissionSelling()
 {
-    if (BState == BStateType::Aux1)
-        return;   // ramp-down already under way
-
-    Sell(0);
-
-    // If Sell refused (e.g. not sellable), do not spin on this mission.
-    if (BState != BStateType::Aux1)
-        CurrentMission = Mission::Stop;
-
-    UpdateAnimations();
+    // 旧虚槽（保留以维持本类 vtable 槽位）：转发到真正的任务分派版本。
+    (void)Mission_Selling();
 }
 
 // ============================================================================
@@ -2221,18 +2430,25 @@ void BuildingClass::TakeDamage(int32 damage, TechnoClass* pSource,
     // Iron Curtain / Force Shield grant invulnerability.
     if (IronCurtainTimer > 0 || ForceShieldTimer > 0) return;
 
-    Health -= damage;
-    if (Health < 0) Health = 0;
+    // ★ 唯一结算：转调 TechnoClass::TakeDamage_Impl。旧实现直接
+    //   `Health -= damage`，连护甲和 Verses 都不算 —— 同一发炮弹对建筑
+    //   是满伤、对载具却按护甲缩水。现在三型共用同一条链。
+    int32 finalDamage = 0;
+    const bool wasAlive = (Health > 0);
+    const bool died = TakeDamage_Impl(damage, pSource, pWarhead, &finalDamage,
+                                      false, 0);
 
-    // Update the damaged animation state.
-    double ratio = (MaxHealth > 0) ?
+    UpdateDamageState();
+
+    // 原入口副作用：受损贴图/冒烟阈值（在扣血之后按新血量刷新）。
+    const double ratio = (MaxHealth > 0) ?
         static_cast<double>(Health) / static_cast<double>(MaxHealth) : 0.0;
     Animation.IsDamaged = (ratio < DAMAGED_THRESHOLD);
 
-    // If health reached zero, destroy the building.
-    if (Health == 0) {
+    // 原入口副作用：死亡时走 OnDestroyed（撤离驻军、断电子系统、更新工厂线）。
+    //   基类已负责 RegisterDestruction / Destroyed，这里不重复扣血。
+    if (died && wasAlive)
         OnDestroyed();
-    }
 }
 
 // ----------------------------------------------------------------------------
@@ -2309,9 +2525,32 @@ void BuildingClass::OnCaptured(HouseClass* pNewOwner)
     // Re-register with the new owner.
     Owner->Tracking_Add(this);
 
+    // asm BuildingClass_Captured（loc_4491F1 / loc_44920D）：占领者立刻获得
+    //   这座建筑的 InfantryGainSelfHeal / UnitsGainSelfHeal 加成。原版这里是
+    //   无条件 add（旧主不回收），所以不走 GrandOpened 去重。
+    if (Type != nullptr) {
+        if (Type->InfantryGainSelfHeal != 0)
+            Owner->InfantrySelfHeal += Type->InfantryGainSelfHeal;
+        if (Type->UnitsGainSelfHeal != 0)
+            Owner->UnitsSelfHeal += Type->UnitsGainSelfHeal;
+    }
+
+    // asm: BuildingClass_Captured+2E -> call BombClass_Disarm
+    //   占领者（工程师）顺带拆掉挂在本座建筑上的炸弹。此前 BombClass::Disarm
+    //   全工程零调用，于是"带炸弹的建筑被占领"后炸弹仍在倒计时、到点照爆。
+    if (Bomb != nullptr) {
+        Bomb->Disarm();
+    }
+
     // Re-evaluate power and production.
     GoOffline();
     GoOnline();
+
+    // 易主后若新主人不是玩家，把本建筑从选择集里摘掉
+    //   （asm: TechnoClass_DeselectIfNotPlayerOwned）。OnCaptured 是占领
+    //   （HouseClass 心灵控制 / 工程师）真正走的那条路；Captured() 只是它
+    //   的一层前置校验。
+    DeselectIfNotPlayerOwned();
 }
 
 // ----------------------------------------------------------------------------
@@ -2856,6 +3095,14 @@ bool BuildingClass::Unlimbo()
     //   置 Alive、登记主表、交显示层。
     FinalizeUnlimbo();
 
+    // asm: BuildingClass_Unlimbo 尾部 → BuildingClass_MarkBaseSpace(1)（asm:215935）
+    //   落位即把本阵营的位盖进地基外扩矩形（BuildBaseSpacer），HouseClass 的
+    //   基地轮廓/可建造区域（AI_Building_Defense_Misc 等）都以它为输入。
+    //   ★ 此前 MarkBaseSpace 全工程零调用：基地轮廓恒为 0，玩家/AI 的
+    //   "基地范围"永远是空矩形。
+    if (Owner != nullptr)
+        MarkBaseSpace(true);
+
     // asm: BuildingClass_Unlimbo 尾部把建筑交给阵营追踪表；建造场还要登记
     //   进 vec_Conyards 并触发 AcquiredConyard（AI 建造清单的唯一入口）。
     if (Owner != nullptr)
@@ -3361,6 +3608,15 @@ void BuildingClass::Place(bool captured)
     }
     GoOnline();
     UpdateAnimations();
+
+    // asm: BuildingClass_Place 尾部 → BuildingClass_IsBibOccupied（asm:192491）
+    //   落成的工厂要把基座（bib）上挡路的单位推开，否则产出的单位出不来。
+    //   HasBib 为假的类型本函数直接返回。
+    IsBibOccupied();
+
+    // Place() 绕过 BeginMode 直接设 BState，落成登记在这里补一次
+    //   （GrandOpened 去重，与 BeginMode 的调用互不重复）。
+    Grand_Opening();
 }
 
 // ----------------------------------------------------------------------------
@@ -3659,12 +3915,70 @@ bool BuildingClass::TogglePrimaryFactory()
 }
 
 // ----------------------------------------------------------------------------
+// Stamp_Sensor_Circle - 把本方传感器覆盖写进/擦出圆盘内的每个格子。
+//
+// asm: BuildingClass_4F4 (asm:215050..215180) —— 半径取 type+5F0h（本工程
+//   BuildingTypeClass::SensorRadiusInCells），外层 j、内层 i 都从 -r 走到 r-1
+//   （asm: cmp eax,ebp / jge，开区间），格内判定 i*i + j*j >= r*r 跳过
+//   （asm: cmp edx,ecx / jge），命中格折算成格坐标后调
+//   CellClass_Sensors_AddHouse(idx)（bAdd）或 CellClass_Sensors_RemHouse(idx)。
+//   原版随后还会把该格上的单位/步兵/建筑标成"已被探测"（[obj+vt+420h]），
+//   本工程该虚槽尚未重建，这一段未做。
+// ----------------------------------------------------------------------------
+static void Stamp_Sensor_Circle(int32 radius, const CellStruct& centre,
+                                int32 idxHouse, bool bAdd)
+{
+    if (radius <= 0 || MapClass::Instance == nullptr || idxHouse < 0)
+        return;
+
+    const int32 r2 = radius * radius;
+
+    for (int32 j = -radius; j < radius; ++j)
+    {
+        for (int32 i = -radius; i < radius; ++i)
+        {
+            if (i * i + j * j >= r2)
+                continue;
+
+            const CellStruct probe(
+                static_cast<int16>(centre.X + i),
+                static_cast<int16>(centre.Y + j));
+
+            CellClass* pCell = MapClass::Instance->GetCellAt(probe);
+            if (pCell == nullptr)
+                continue;
+
+            if (bAdd)
+                pCell->Sensors_AddHouse(idxHouse);
+            else if (pCell->Sensors_HasHouse(idxHouse))
+                // 计数是无符号的 uint16：为 0 时再减会回绕成 65535，
+                // 整张图会对该房永久可见。原版靠激活/反激活成对调用来保证
+                // 不减穿，本工程的两个入口没有这种保证，故在此设防。
+                pCell->Sensors_RemHouse(idxHouse);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // SensorArrayActivate - activate the sensor array at the specified cell.
+//
+// cell 传 BuildingClass_Default_CellCoords（本工程以 (0,0) 表示）时，原版改用
+// 建筑自己的格子（asm: 与 static BuildingClass_Default_CellCoords 比较后走
+// [vt+48h] 取自身坐标再折格）。
 // ----------------------------------------------------------------------------
 void BuildingClass::SensorArrayActivate(CellStruct cell)
 {
-    (void)cell;
     IsSensorActive = true;
+
+    if (Type == nullptr || Owner == nullptr)
+        return;
+
+    const CellStruct base = (cell.X == 0 && cell.Y == 0)
+                                ? CellClass::Coord2Cell(GetCoords())
+                                : cell;
+
+    Stamp_Sensor_Circle(Type->SensorRadiusInCells, base,
+                        Owner->GetIDNumber(), true);
 }
 
 // ----------------------------------------------------------------------------
@@ -3672,8 +3986,17 @@ void BuildingClass::SensorArrayActivate(CellStruct cell)
 // ----------------------------------------------------------------------------
 void BuildingClass::SensorArrayDeactivate(CellStruct cell)
 {
-    (void)cell;
     IsSensorActive = false;
+
+    if (Type == nullptr || Owner == nullptr)
+        return;
+
+    const CellStruct base = (cell.X == 0 && cell.Y == 0)
+                                ? CellClass::Coord2Cell(GetCoords())
+                                : cell;
+
+    Stamp_Sensor_Circle(Type->SensorRadiusInCells, base,
+                        Owner->GetIDNumber(), false);
 }
 
 // ----------------------------------------------------------------------------
@@ -3725,6 +4048,8 @@ bool BuildingClass::ForceCreate(CoordStruct& coord, DWORD dwUnk)
     IsConstructed = true;
     BState = BStateType::Idle;
     GoOnline();
+    // 触发器/地图脚本强制落成的建筑同样是"已落成"，补一次落成登记。
+    Grand_Opening();
     return true;
 }
 
@@ -3801,8 +4126,11 @@ int32 BuildingClass::DistanceToDockingCoord(ObjectClass* pObj) const
 void BuildingClass::SetRallypoint(CellStruct* pTarget, bool bPlayEVA)
 {
     (void)bPlayEVA;
+
+    // 数据写入统一走静默版 Set_Rally_To_Point（asm: BuildingClass_Set_Rally_To_Point）；
+    //   本函数只多带一层 EVA 语音，数据语义与它完全一致。
     if (pTarget) {
-        RallyPoint = *pTarget;
+        Set_Rally_To_Point(*pTarget);
     } else {
         // Clear the rally point.
         RallyPoint.X = 0;
@@ -4519,6 +4847,11 @@ void BuildingClass::InitMore()
         Dirty = true;             // +80h
     }
 
+    // 3b - 传感器下线：与上线时同一个虚槽（BuildingClass_4F4），把本方
+    //   探测计数从圆盘内的格子上逐个扣掉。
+    if (Type->SensorArray)
+        SensorArrayDeactivate(CellStruct(0, 0));
+
     // 4 - gap generator teardown.
     if (Type->GapGenerator && GapActive)
     {
@@ -4651,6 +4984,13 @@ void BuildingClass::MarkBaseSpace(bool mark)
     const int16 originX = static_cast<int16>(base.X - spacer);
     const int16 originY = static_cast<int16>(base.Y - spacer);
 
+    // 观测探针（OPENYR_BLD_DBG）：基座位盖章时打印矩形，供接线验证。
+    static const bool s_baseDbg = (std::getenv("OPENYR_BLD_DBG") != nullptr);
+    if (s_baseDbg)
+        std::fprintf(stderr, "[BASE] mark self=%p house=%d rect=(%d,%d %dx%d)\n",
+                     static_cast<void*>(this), Owner->GetArrayIndex(),
+                     originX, originY, w, h);
+
     for (int32 dy = 0; dy < h; ++dy) {
         for (int32 dx = 0; dx < w; ++dx) {
             CellStruct probe;
@@ -4725,6 +5065,13 @@ void BuildingClass::UnmarkBaseSpace()
     const CellStruct base = CellClass::Coord2Cell(origin);
     const int16 originX = static_cast<int16>(base.X - spacer);
     const int16 originY = static_cast<int16>(base.Y - spacer);
+
+    // 观测探针（OPENYR_BLD_DBG）：撤掉基座位时打印矩形。
+    static const bool s_baseClearDbg = (std::getenv("OPENYR_BLD_DBG") != nullptr);
+    if (s_baseClearDbg)
+        std::fprintf(stderr, "[BASE] unmark self=%p house=%d rect=(%d,%d %dx%d)\n",
+                     static_cast<void*>(this), Owner->GetArrayIndex(),
+                     originX, originY, w, h);
 
     for (int32 dy = 0; dy < h; ++dy) {
         for (int32 dx = 0; dx < w; ++dx) {
@@ -4807,6 +5154,13 @@ bool BuildingClass::IsBibOccupied()
         return false;
     if (!Type->HasBib)
         return false;
+
+    // 观测探针（OPENYR_BLD_DBG）：落成时清空 bib。
+    static const bool s_bibDbg = (std::getenv("OPENYR_BLD_DBG") != nullptr);
+    if (s_bibDbg)
+        std::fprintf(stderr, "[BIB] scatter self=%p type=%s\n",
+                     static_cast<void*>(this),
+                     (Type->ID[0] != '\0') ? Type->ID : "-");
 
     // The bib is centred on the structure's front edge.  The binary derives
     // the bib origin from the type's bib offset (+0xED4 -> +0x28) and clears

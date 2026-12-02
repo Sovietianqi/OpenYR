@@ -251,6 +251,12 @@ void MapClass::Init(int32 maxX, int32 maxY)
     Init_Clear();
     Free_Cells();
 
+    // 换一张地图就意味着旧的格子预约全部作废：预约表按 MapClass* 索引，
+    // 里面存的是旧尺寸下的格坐标，留着会让 Find_Path 把新地图的格子
+    // 误当成"别人已预约"（ReservationPenalty / 直接判不可走），
+    // 重开一局后单位就会莫名绕路或找不到路。
+    Clear_Cell_Reservations();
+
     if (!Allocate_Cells(maxX, maxY)) {
         return;
     }
@@ -1115,22 +1121,22 @@ CellStruct MapClass::Nearby_Location(const CellStruct& position, int32 SpeedType
                 const int32 cx = baseX + dx;
                 const int32 cy = baseY + dy;
 
-                CellClass* pCell = nullptr;
-                // asm: the binary indexes CellArray with a fixed 512-column
-                // stride because the retail map array is always allocated at
-                // the 512x512 maximum.  This tree allocates the array at the
-                // real map size, so the stride and the bounds test must both
-                // use the live dimensions -- indexing with (cy << 9) walked
-                // far past the end of a 64x64 map.
-                if (CellArray != nullptr && cx >= 0 && cx < MapWidth &&
-                    cy >= 0 && cy < MapHeight) {
-                    pCell = &CellArray[cy * MapWidth + cx];
-                } else {
-                    pCell = &s_TempCell;
-                }
+                // asm: loc_56DD91（783095..783126）—— 原版对每格调的不是单格
+                //   通行判定，而是 MapClass_IsClearCell?：
+                //     IsClearCell?(this, &cell, h=a8, w=a9, SpeedType, a5, -1,
+                //                  MovementZone, InAir, checkOccupant=a10)
+                //   即"以该格为左上角、a8×a9 的整块区域"必须全部通得过；
+                //   a8/a9 是调用方要求的净空尺寸（起始点生成传 8×8）。
+                //   本工程的 3 参数便捷重载传 0/0（原版没有这个重载），
+                //   语义是"只要本格可用"，故把 <=0 归一成 1。
+                const int32 clearH = (a8 > 0) ? a8 : 1;
+                const int32 clearW = (a9 > 0) ? a9 : 1;
 
-                if (!pCell->Is_Clear_To_Move(SpeedType, a11, a12, a5, zone, a5,
-                                             a13)) {
+                if (!Is_Clear_Cell(CellStruct(static_cast<int16>(cx),
+                                              static_cast<int16>(cy)),
+                                   clearH, clearW, SpeedType, a5, -1,
+                                   static_cast<int32>(zone), InAir,
+                                   a10 != 0)) {
                     continue;
                 }
 
@@ -1250,6 +1256,234 @@ ObjectClass* MapClass::GetCellOccupier(const CellStruct& cell)
     CellClass* pCell = GetCellAt(cell);
     return (pCell != nullptr) ? pCell->Get_Occupier() : nullptr;
 }
+
+// ============================================================================
+// 寻路：MapClass 侧的地形适配器 + 预约旁路表
+//
+//   A* 本体在 Map/Pathfinding.cpp（与 tools/run_pathfinding_test.sh 用的是
+//   同一份实现）。这里只负责把 CellClass / [LandCharacteristics] 翻译成
+//   Grid 接口：
+//
+//     * 可通行 = CellClass::PassableFor(zone) && 地形 Speed > 0
+//       （PassableFor 已挡掉墙/岩石/非法水域）；
+//     * 每格代价 = Pathfind::SpeedToStepCost(地形 Speed 倍率)，Speed 越高
+//       代价越低（公路 < 草地）；
+//     * 被单位占住的中间格加 2048 额外代价（约两格草地），让路线绕开停着
+//       的单位，但不绝对封路（必要时仍可挤过去）。
+//
+//   预约表按 MapClass 实例分开存放：MapClass 有 0x456C 的二进制镜像约束，
+//   不能加成员。表是文件级静态对象，随实例首次使用建立。
+// ============================================================================
+
+namespace {
+
+// 占用惩罚：两格普通草地（1024 * 2），足以让 A* 选择绕行。
+constexpr int32 kOccupiedPenalty = 2048;
+
+// 被别的单位预约的中间格惩罚：一格草地。只是"尽量绕开"，不是封路。
+constexpr int32 kReservedPenalty = 1024;
+
+// 目标格被占时允许改判的邻格环数。
+constexpr int32 kGoalRing = 3;
+
+std::unordered_map<const MapClass*, Pathfind::ReservationTable>& ReservationStore()
+{
+    static std::unordered_map<const MapClass*, Pathfind::ReservationTable> store;
+    return store;
+}
+
+Pathfind::ReservationTable& Reservations(MapClass* pMap)
+{
+    return ReservationStore()[pMap];
+}
+
+// zone → 查表用的 SpeedType 列（-1 时按 zone 推）。
+int32 ZoneSpeedColumn(MovementZone zone)
+{
+    switch (zone) {
+        case MovementZone::Water:
+        case MovementZone::WaterBeach:
+            return static_cast<int32>(SpeedType::FloatBeach);
+        case MovementZone::Amphibious:
+        case MovementZone::AmphibiousCrusher:
+        case MovementZone::AmphibiousDestroyer:
+            return static_cast<int32>(SpeedType::Amphibious);
+        case MovementZone::Fly:
+            return static_cast<int32>(SpeedType::Winged);
+        case MovementZone::Infantry:
+            return static_cast<int32>(SpeedType::Foot);
+        default:
+            return static_cast<int32>(SpeedType::Track);
+    }
+}
+
+class MapPathGrid : public Pathfind::Grid
+{
+public:
+    MapPathGrid(MapClass& map, MovementZone zone, int32 speedType,
+                const CellStruct& selfCell)
+        : map_(map), zone_(zone), speedType_(speedType), selfCell_(selfCell) {}
+
+    int32 Width() const override { return map_.MapWidth; }
+    int32 Height() const override { return map_.MapHeight; }
+
+    bool Passable(int32 x, int32 y) const override
+    {
+        const CellClass* pCell = map_.GetCellAt(x, y);
+        if (pCell == nullptr || !pCell->PassableFor(zone_)) {
+            return false;
+        }
+        return TerrainSpeed(*pCell) > 0.0;
+    }
+
+    int32 StepCost(int32 x, int32 y) const override
+    {
+        const CellClass* pCell = map_.GetCellAt(x, y);
+        if (pCell == nullptr) {
+            return 0;
+        }
+        return Pathfind::SpeedToStepCost(TerrainSpeed(*pCell));
+    }
+
+    int32 ExtraCost(int32 x, int32 y) const override
+    {
+        // 自己所在的那一格不加占用惩罚（否则起点会被自己的登记抬高代价）。
+        if (x == static_cast<int32>(selfCell_.X) &&
+            y == static_cast<int32>(selfCell_.Y)) {
+            return 0;
+        }
+        const CellClass* pCell = map_.GetCellAt(x, y);
+        if (pCell == nullptr) {
+            return 0;
+        }
+        return pCell->IsOccupied() ? kOccupiedPenalty : 0;
+    }
+
+private:
+    double TerrainSpeed(const CellClass& cell) const
+    {
+        if (TheRules == nullptr) {
+            return 1.0;                 // 规则表未加载：按常速处理
+        }
+        return TheRules->Get_Movement_Multiplier(
+            static_cast<int32>(cell.Get_Land_Type()), speedType_);
+    }
+
+    MapClass&    map_;
+    MovementZone zone_;
+    int32        speedType_;
+    CellStruct   selfCell_;
+};
+
+} // namespace
+
+bool MapClass::Find_Path(const CellStruct& start, const CellStruct& end,
+                         MovementZone zone,
+                         DynamicVectorClass<CellStruct>& outPath) const
+{
+    outPath.Clear();
+
+    Pathfind::Result result;
+    if (!Find_Path(start, end, zone, result)) {
+        return false;
+    }
+    for (size_t i = 0; i < result.Cells.size(); ++i) {
+        if (!outPath.Add(result.Cells[i])) {
+            outPath.Clear();
+            return false;
+        }
+    }
+    return outPath.Count > 0;
+}
+
+bool MapClass::Find_Path(const CellStruct& start, const CellStruct& end,
+                         MovementZone zone, Pathfind::Result& outResult,
+                         int32 unitId, int32 speedType) const
+{
+    outResult.Clear();
+
+    if (CellArray == nullptr || MapWidth <= 0 || MapHeight <= 0) {
+        return false;
+    }
+    if (speedType < 0) {
+        speedType = ZoneSpeedColumn(zone);
+    }
+
+    MapClass& self = const_cast<MapClass&>(*this);
+    MapPathGrid grid(self, zone, speedType, start);
+
+    Pathfind::Options options;
+    options.AllowDiagonal   = true;
+    options.NoCornerCut     = true;
+    options.ReservationPenalty = kReservedPenalty;
+    options.MaxGoalRing     = (unitId >= 0) ? kGoalRing : 0;
+
+    // unitId < 0 时不参与预约（只做纯地形寻路）。
+    const Pathfind::ReservationTable* pReservations =
+        (unitId >= 0) ? &Reservations(&self) : nullptr;
+
+    outResult = Pathfind::FindPath(grid, start, end, options,
+                                   pReservations, unitId);
+    return outResult.Found;
+}
+
+// ============================================================================
+// Path_Needs_Repath —— 转调 Pathfind::PathFollower::NeedsRepath。
+//
+//   Grid 适配器 MapPathGrid 是本文件内的实现，移动器拿不到，所以由 MapClass
+//   在这里把 zone / speedType / 预约表装配好再问。判据：前方下一格越界、
+//   地形不可走、或已被别的单位预约。
+// ============================================================================
+bool MapClass::Path_Needs_Repath(const Pathfind::PathFollower& path,
+                                 int32 unitId, int32 speedType,
+                                 MovementZone zone) const
+{
+    if (!path.Valid() || this->CellArray == nullptr)
+        return false;
+
+    if (speedType < 0)
+        speedType = ZoneSpeedColumn(zone);
+
+    MapClass& self = const_cast<MapClass&>(*this);
+    const CellStruct startCell = path.Cells().empty() ? path.Next()
+                                                      : path.Cells().front();
+    MapPathGrid grid(self, zone, speedType, startCell);
+
+    const Pathfind::ReservationTable* pTable =
+        (unitId >= 0) ? &Reservations(&self) : nullptr;
+
+    return path.NeedsRepath(grid, pTable, unitId);
+}
+
+bool MapClass::Try_Reserve_Cell(const CellStruct& cell, int32 unitId)
+{
+    return Reservations(this).TryReserve(cell, unitId);
+}
+
+void MapClass::Release_Cell_Reservation(const CellStruct& cell, int32 unitId)
+{
+    Reservations(this).Release(cell, unitId);
+}
+
+void MapClass::Release_All_Cell_Reservations(int32 unitId)
+{
+    Reservations(this).ReleaseAll(unitId);
+}
+
+int32 MapClass::Get_Cell_Reservation_Holder(const CellStruct& cell) const
+{
+    auto it = ReservationStore().find(this);
+    if (it == ReservationStore().end()) {
+        return -1;
+    }
+    return it->second.Holder(cell);
+}
+
+void MapClass::Clear_Cell_Reservations()
+{
+    ReservationStore().erase(this);
+}
+
 
 bool MapClass::IsBridgeCell(const CellStruct& cell) const
 {
@@ -1683,6 +1917,15 @@ void MapClass::Sight_From(const CoordStruct& coords, int32 radius, HouseClass* p
 
             pCell->Set_Shrouded(false);
             pCell->SetFlag(CellFlags::Fogged, false);
+
+            // asm: 771084 loc_56789A —— 每揭开的格子再打上"已测绘/无迷雾"
+            //   标记（+0x12C |= 0x18，另在 GapsCoveringCell > 0 时给 +0x140
+            //   补 0x20）。
+            //   原版这一支只在 a6 == 0 且 a9 == 0 时走到；a9 != 0 时同一位置
+            //   改调 RadarClass::Map_Cell（只刷雷达、不落格标记）。本工程的
+            //   Sight_From 没有 a6/a9 形参，也没有雷达刷新调用方，对应的就是
+            //   a9 == 0 的常规视野路径，故每格都走 Smth2。
+            pCell->Smth2();
         }
     }
 }
@@ -3038,12 +3281,17 @@ bool MapClass::Is_Clear_Cell(const CellStruct& start, int32 h, int32 w,
             const int16 py = static_cast<int16>(startY + static_cast<int16>(bp & 0xFFFF));
 
             // asm: movsx eax,ax / movsx ecx,cx / shl eax,9 / add eax,ecx
-            const int32 idx = (static_cast<int32>(py) << 9) + static_cast<int32>(px);
-
+            //   原版把格坐标折成 (Y<<9)+X —— 它的格表恒按 512x512 上限分配。
+            //   本工程按真实地图尺寸分配（见 Nearby_Location 里的同名说明），
+            //   所以步长必须用活的 MapWidth：在 64x64 的图上按 512 折会读到
+            //   完全无关的格子，整块净空判定随之失真。
             CellClass* pCell = nullptr;
-            if (idx >= 0 && idx < 0x40000 && this->IsValidCell(idx)) {
+            if (this->CellArray != nullptr &&
+                this->IsValidCell(static_cast<int32>(px),
+                                  static_cast<int32>(py))) {
                 // asm: mov edx,dword_87F924 / mov eax,[edx+eax*4] / test / jz
-                pCell = &this->CellArray[idx];
+                pCell = &this->CellArray[static_cast<int32>(py) * this->MapWidth
+                                       + static_cast<int32>(px)];
             }
 
             if (pCell == nullptr) {

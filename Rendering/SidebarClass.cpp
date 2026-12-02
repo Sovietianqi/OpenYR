@@ -6,13 +6,18 @@
 #include "Rendering/ConvertClass.h"
 #include "Core/Memory.h"
 #include "Houses/HouseClass.h"
+#include "Scenario/ScenarioClass.h"
 #include "Game/Externs.h"
 #include "Game/GameInit.h"
 #include "Houses/FactoryClass.h"
 #include "Abstract/BuildingClass.h"
 #include "Abstract/BuildingTypeClass.h"
+#include "Abstract/InfantryTypeClass.h"
+#include "Abstract/UnitTypeClass.h"
+#include "Abstract/AircraftTypeClass.h"
 #include "Abstract/TechnoClass.h"
 #include "Rendering/MouseClass.h"
+#include "Rendering/RadarEventClass.h"
 #include "SW/SuperClass.h"
 #include "SW/SuperWeaponTypeClass.h"
 #include "Audio/VocClass.h"
@@ -26,6 +31,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 
 // ============================================================================
@@ -451,6 +457,10 @@ void SidebarClass::Init_Clear()
 void SidebarClass::Init_For_House()
 {
     Init();
+    // asm: SidebarClass_Init_For_House 在装完 SIDE1..3/ADDON 之后按本房可造
+    //   清单填充四个标签页。此前本树只调 Init() —— cameo 表恒为空，于是
+    //   Draw_UI 画不出一个图标、ProcessCameoClick 也没有可点的下标。
+    Build_Cameo_List();
 }
 
 void SidebarClass::SidebarNeedsRepaint(int32 mode)
@@ -925,6 +935,107 @@ namespace
 }
 
 // ----------------------------------------------------------------------------
+// Sidebar_Smoke_Tick —— OPENYR_SIDEBAR_SMOKE=1 时的无头点击回归驱动。
+//
+// 存在的理由：本树没有输入回放设施，而"点侧边栏 → 进队列 → 扣钱 → 图标
+// 变建造中"这条链必须能被自动验证。这里用**真实的** Handle_Mouse_Click
+// （即 MouseClass 会走的同一个入口）在固定坐标上模拟一次左键，随后逐帧把
+// 队列深度 / 资金 / 进度打到 stderr；tools/run_sidebar_click_test.sh 断言。
+// 该分支只在环境变量存在时执行，不改变正常运行路径。
+// ----------------------------------------------------------------------------
+static void Sidebar_Smoke_Tick(SidebarClass* pSidebar, const Rectangle& panel)
+{
+    if (std::getenv("OPENYR_UI_DBG") != nullptr)
+    {
+        static int s_calls = 0;
+        if (s_calls < 3)
+        {
+            ++s_calls;
+            std::fprintf(stderr, "[SMOKE] call=%d sidebar=%p smoke=%s frame=%d\n",
+                         s_calls, static_cast<void*>(pSidebar),
+                         std::getenv("OPENYR_SIDEBAR_SMOKE") ? "set" : "null",
+                         static_cast<int>(CurrentFrame));
+        }
+    }
+    if (pSidebar == nullptr || std::getenv("OPENYR_SIDEBAR_SMOKE") == nullptr)
+        return;
+
+    // 拍号用 Draw_UI 的调用次数，不用 CurrentFrame：同一帧内 UI 会因为
+    //   分离面/双缓冲被画多次，而 CurrentFrame 在这一帧里是常量（实测
+    //   第一帧内连调 3 次、frame 全是 0），按帧号算 t 永远到不了 3。
+    static int32 s_tick = 0;
+    const int32 t = s_tick++;
+
+    // 第一格（tab 当前页的第 0 个图标）中心：局部 (22+30, 227+24)。
+    const Point2D slotPoint(panel.X + SidebarClass::CameoGridX +
+                                SidebarClass::CameoSlotW / 2,
+                            panel.Y + SidebarClass::CameoGridY +
+                                SidebarClass::CameoSlotH / 2);
+
+    if (t == 3)
+    {
+        const int32 hit = pSidebar->Hit_Test(slotPoint);
+        pSidebar->Strip_Update_Entries();
+        const int32 typeIdx = (pSidebar->TabCameoList.Count > 0)
+                                  ? pSidebar->TabCameoList.Entries[0].ItemIndex : -1;
+        std::fprintf(stderr,
+                     "[SIDEBAR] click t=%d hit=%d count=%d type=%d\n",
+                     t, hit, (int)pSidebar->TabCameoList.Count, (int)typeIdx);
+        pSidebar->Handle_Mouse_Click(slotPoint, false);
+    }
+
+    // 第 60 帧右键：建造中应当暂停（asm: ev_SUSPEND 分支）。
+    if (t == 60)
+    {
+        std::fprintf(stderr, "[SIDEBAR] rightclick t=%d\n", t);
+        pSidebar->Handle_Mouse_Click(slotPoint, true);
+    }
+
+    if (t < 3 || t > 80)
+        return;
+    // 一帧内会被画多次，状态行每 3 拍打一次即可（数值相同）。
+    if ((t % 3) != 0)
+        return;
+
+    pSidebar->Strip_Update_Entries();
+
+    HouseClass* pHouse = HouseClass::Player;
+    const int32 credits = (pHouse != nullptr) ? pHouse->Credits : -1;
+    const int32 available = (pHouse != nullptr) ? pHouse->GetAvailableMoney() : -1;
+
+    int32 queue = 0, progress = 0, est = 0, status = 0, hold = 0, producing = 0;
+    if (pSidebar->TabCameoList.Count > 0)
+    {
+        const CameoEntry& e = pSidebar->TabCameoList.Entries[0];
+        status = e.Status;
+        progress = e.Progress;
+        if (e.Factory != nullptr)
+        {
+            queue     = e.Factory->GetQueueCount();
+            est       = e.Factory->Get_EstimateFrames();
+            hold      = e.Factory->IsOnHold() ? 1 : 0;
+            producing = e.Factory->Is_Producing() ? 1 : 0;
+            if (e.Factory->Get_Product() != nullptr)
+                ++queue;                       // 在线产品也算一单
+        }
+    }
+
+    // 没有工厂时 Factory 指针为空，queue 恒 0；真正能证明"已下单"的是
+    //   House 的生产计数器（BeginProductionOf 会置位）。
+    int32 counter0 = 0;
+    if (pHouse != nullptr && pSidebar->TabCameoList.Count > 0)
+    {
+        const CameoEntry& e0 = pSidebar->TabCameoList.Entries[0];
+        counter0 = pHouse->Get_Counter(e0.AbstractID, false, e0.BuildCat) ? 1 : 0;
+    }
+    std::fprintf(stderr,
+                 "[SIDEBAR] t=%d credits=%d available=%d queue=%d counter=%d status=%d"
+                 " producing=%d hold=%d progress=%d est=%d\n",
+                 t, credits, available, queue, counter0, status, producing, hold,
+                 progress, est);
+}
+
+// ----------------------------------------------------------------------------
 // Draw_UI - 侧边栏内容（底板 / 修理出售按钮 / 标签页 / 建造格）
 //
 // 坐标全部是侧边栏局部坐标（DSurface_Sidebar 的 (0,0) 起），由 panel.X/Y 平移到
@@ -940,9 +1051,16 @@ int32 SidebarClass::Draw_UI(Surface* pSrf, const Rectangle& panel)
     if (panel.Width <= 0 || panel.Height <= 0)
         return 0;
 
+    // 每帧先做一次条带维护（asm: StripClass::Update）：把各页非法滚动位置
+    //   夹回 [0, maxRow]，并把条带脏标记并进侧边栏，然后才画。
+    Strip_Update();
+
     const SidebarArtCache& art = Sidebar_Art();
     Rectangle clip = panel;          // CC_Draw_Shape / FillRectEx 要非 const 裁剪框
     int32 drawn = 0;                 // 提交的绘制次数（[UI] 调试统计用）
+
+    // 无头点击回归（OPENYR_SIDEBAR_SMOKE=1）：走真实的 Handle_Mouse_Click。
+    Sidebar_Smoke_Tick(this, panel);
 
     const int32 originX = panel.X;
     const int32 originY = panel.Y;
@@ -1020,6 +1138,10 @@ int32 SidebarClass::Draw_UI(Surface* pSrf, const Rectangle& panel)
     HouseClass* pHouse = HouseClass::Player;
     const int32 tabIndex = ActiveTabIndex;
 
+    // 每帧从真实工厂同步 状态/进度（C2/C6 的数据源；原版 StripClass::Update）。
+    if (useEntries)
+        Strip_Update_Entries();
+
     int32 firstRow = 0;
     int32 cameoCount = 0;
     if (useEntries)
@@ -1045,20 +1167,64 @@ int32 SidebarClass::Draw_UI(Surface* pSrf, const Rectangle& panel)
         for (int32 col = 0; col < CameoColumns; ++col)
         {
             const int32 slot = (firstRow + row) * CameoColumns + col;
-            if (slot < 0 || slot >= cameoCount)
-                continue;
-
-            SidebarCameoState cameo;
-            if (useEntries)
-                Sidebar_FillCameoFromEntry(cameo, TabCameoList.Entries[slot], pHouse);
-            else
-                Sidebar_FillCameoFromBuild(cameo, Tabs[tabIndex].Cameos[slot], pHouse);
 
             const int32 x = originX + kCameoLeft + col * CameoPitchX;
             const int32 y = originY + CameoGridY + row * CameoPitchY + 1;
 
             if (y >= bottom)
                 break;
+
+            const bool inRange = (slot >= 0 && slot < cameoCount);
+
+            SidebarCameoState cameo;
+            if (inRange)
+            {
+                if (useEntries)
+                    Sidebar_FillCameoFromEntry(cameo, TabCameoList.Entries[slot], pHouse);
+                else
+                    Sidebar_FillCameoFromBuild(cameo, Tabs[tabIndex].Cameos[slot], pHouse);
+            }
+
+            // ---- 中性格底板 ------------------------------------------------
+            // 素材缺失（零售素材不在本树里）时仍然把"格位"画出来：与
+            // DisplayClass 原来的空建造格降级绘制同一套颜色与几何，保证
+            // 侧边栏不是一整块纯黑，也让状态条/进度条有底可依。
+            // 有真实 cameo 贴图时整段跳过，不会盖住美术。
+            if (cameo.Shape == nullptr)
+            {
+                Rectangle slotRect(x, y, CameoSlotW, CameoSlotH);
+                Rectangle area = slotRect.Intersection(clip)
+                                     .Intersection(Rectangle(0, 0, pSrf->GetWidth(),
+                                                             pSrf->GetHeight()));
+                if (area.Width > 0 && area.Height > 0)
+                {
+                    pSrf->FillRectEx(nullptr, &area, 0x2104);
+                    ++drawn;
+
+                    Rectangle inner(x + 2, y + 2, CameoSlotW - 4, CameoSlotH - 4);
+                    area = inner.Intersection(clip)
+                                .Intersection(Rectangle(0, 0, pSrf->GetWidth(),
+                                                        pSrf->GetHeight()));
+                    if (area.Width > 0 && area.Height > 0)
+                    {
+                        pSrf->FillRectEx(nullptr, &area, 0x18E3);
+                        ++drawn;
+                    }
+
+                    Point2D tl(x, y);
+                    Point2D tr(x + CameoSlotW - 1, y);
+                    Point2D bl(x, y + CameoSlotH - 1);
+                    Point2D br(x + CameoSlotW - 1, y + CameoSlotH - 1);
+                    Rectangle lineClip = clip;
+                    pSrf->DrawLineEx(&lineClip, &tl, &tr, 0x1082);
+                    pSrf->DrawLineEx(&lineClip, &tl, &bl, 0x1082);
+                    pSrf->DrawLineEx(&lineClip, &bl, &br, 0x5AEB);
+                    pSrf->DrawLineEx(&lineClip, &tr, &br, 0x5AEB);
+                }
+            }
+
+            if (!inRange)
+                continue;
 
             if (cameo.Shape != nullptr)
             {
@@ -1092,6 +1258,67 @@ int32 SidebarClass::Draw_UI(Surface* pSrf, const Rectangle& panel)
                     frame = clockFrames - 1;
                 Sidebar_Blit(pSrf, clip, art.Clock, frame, x, y, 0x404);
                 ++drawn;
+            }
+
+            // ---- C2/C6：素材缺失时的几何降级 --------------------------------
+            // 只在图标贴图缺席时绘制（有美术就走上面的 GCLOCK2/DARKEN 原版
+            // 通路，不额外涂东西）：
+            //   * 底部 3px 状态条 —— 不可造灰 / 可造亮绿 / 建造中琥珀闪烁；
+            //   * 其上 4px 进度条 —— 宽度 = Progress/54，颜色随进度绿→黄。
+            // 数据源是 FactoryClass（Strip_Update_Entries 每帧同步）。
+            if (cameo.Shape == nullptr)
+            {
+                const int32 stripY = y + CameoSlotH - 4;
+                DWORD stripColor = 0x07E0;                 // 可造：亮绿
+                if (cameo.Disabled)
+                    stripColor = 0x7BEF;                   // 不可造：灰
+                else if (cameo.Producing)
+                    stripColor = ((CurrentFrame >> 2) & 1) ? 0xFE60 : 0xB5A0;
+
+                Rectangle strip(x + 2, stripY, CameoSlotW - 4, 3);
+                Rectangle area = strip.Intersection(clip)
+                                      .Intersection(Rectangle(0, 0, pSrf->GetWidth(),
+                                                              pSrf->GetHeight()));
+                if (area.Width > 0 && area.Height > 0)
+                {
+                    pSrf->FillRectEx(nullptr, &area, stripColor);
+                    ++drawn;
+                }
+
+                if (cameo.Producing)
+                {
+                    int32 p = cameo.Progress;
+                    if (p < 0) p = 0;
+                    if (p > kProductionMaxBars) p = kProductionMaxBars;
+
+                    Rectangle barBg(x + 2, stripY - 6, CameoSlotW - 4, 4);
+                    area = barBg.Intersection(clip)
+                                .Intersection(Rectangle(0, 0, pSrf->GetWidth(),
+                                                        pSrf->GetHeight()));
+                    if (area.Width > 0 && area.Height > 0)
+                    {
+                        pSrf->FillRectEx(nullptr, &area, 0x0000);
+                        ++drawn;
+                    }
+
+                    const int32 fillW =
+                        (CameoSlotW - 4) * p / kProductionMaxBars;
+                    if (fillW > 0)
+                    {
+                        Rectangle barFill(x + 2, stripY - 6, fillW, 4);
+                        area = barFill.Intersection(clip)
+                                     .Intersection(Rectangle(0, 0, pSrf->GetWidth(),
+                                                             pSrf->GetHeight()));
+                        if (area.Width > 0 && area.Height > 0)
+                        {
+                            pSrf->FillRectEx(nullptr, &area,
+                                             (p >= (kProductionMaxBars * 3) / 4)
+                                                 ? 0xFFE0     // 快好了：黄
+                                                 : 0x07E0);   // 建造中：绿
+                            ++drawn;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1218,13 +1445,47 @@ namespace
     //   产线被挂起时把 [标签页序号 * 3988] 处置 1。
     uint8 unk_880D68[SidebarClass::MaxTabs * 3988];
 
+    // ------------------------------------------------------------------------
+    // 命中测试选中的 cameo 绝对下标（-1 = 未指定）。
+    //
+    // asm 6AAD23: cameoIdx = [this+30h] + TabCameoList.CurrentRow * 2。
+    //   原版由点击它的那个 cameo 控件在调用前把"本格下标"写进 [this+30h]
+    //   （+0x30 只是一个栈槽，绘制期不用它），所以这里用一份等价的临时槽：
+    //   Handle_Mouse_Click 命中后写入，ProcessCameoClick 读一次即清。
+    //   走默认路径（未指定）时保持原版公式，行为不变。
+    // ------------------------------------------------------------------------
+    int32 g_PendingCameoSlot = -1;
+
     // asm: Fetch_Techno_Type(abstractID, idx) —— 按（类型类别, 下标）取类型。
     //   OpenYR 的 TechnoTypeClass::Array 把各子类合成统一索引表，故直接按
     //   全局下标取；abstractID 仅用于原版的分类数组选择。
+    // asm: Fetch_Techno_Type —— abstractID 决定查哪张类型表，idx 是该表内的
+    //   下标。本树的 TechnoTypeClass::Array（基类指针表）在运行时是空的，
+    //   必须分发到四个派生数组；直接 FindByIndex 会一律返回 nullptr，
+    //   表现是"点图标没有反应"。
     TechnoTypeClass* Fetch_Techno_Type(int32 abstractID, int32 idx)
     {
-        (void)abstractID;
-        return TechnoTypeClass::FindByIndex(idx);
+        if (idx < 0) return nullptr;
+        switch (abstractID) {
+        case static_cast<int32>(AbstractType::BuildingType):
+            return (BuildingTypeClass::Array != nullptr
+                    && idx < BuildingTypeClass::Array->Count)
+                       ? BuildingTypeClass::Array->Items[idx] : nullptr;
+        case static_cast<int32>(AbstractType::InfantryType):
+            return (InfantryTypeClass::Array != nullptr
+                    && idx < InfantryTypeClass::Array->Count)
+                       ? InfantryTypeClass::Array->Items[idx] : nullptr;
+        case static_cast<int32>(AbstractType::UnitType):
+            return (UnitTypeClass::Array != nullptr
+                    && idx < UnitTypeClass::Array->Count)
+                       ? UnitTypeClass::Array->Items[idx] : nullptr;
+        case static_cast<int32>(AbstractType::AircraftType):
+            return (AircraftTypeClass::Array != nullptr
+                    && idx < AircraftTypeClass::Array->Count)
+                       ? AircraftTypeClass::Array->Items[idx] : nullptr;
+        default:
+            return TechnoTypeClass::FindByIndex(idx);
+        }
     }
 
     // asm: Is_Techno —— 判断一个对象是不是 Techno 系（四个子类之一）。
@@ -1241,6 +1502,38 @@ namespace
         default:
             return false;
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // 进入建筑放置时构造脚印偏移表（CellStruct，{0x7FFF,0x7FFF} 结尾）。
+    //
+    //   BuildingTypeClass::InitFoundations 把覆盖格记成 y*w+x 的线性下标
+    //   （见 Abstract/BuildingTypeClass.cpp），这里按同一次序还原成相对原点
+    //   的 (x,y) 偏移。原点取脚印左上角 —— 与 DisplayClass::Place_Object 的
+    //   `target = cell + offset`、MarkFoundation、Draw_Placement_Grid 同一约定。
+    //   表放在本 TU 的静态缓冲：同一时刻只有一个待放置项，可安全复用。
+    // ------------------------------------------------------------------------
+    CellStruct* BuildFoundationOffsetsForType(BuildingTypeClass* pType)
+    {
+        static CellStruct s_offsets[66];
+        int32 n = 0;
+        int32 w = 1, h = 1;
+        if (pType != nullptr) {
+            const int32 fw = pType->X_Foundation_Value();
+            const int32 fh = pType->Y_Foundation_Value(false);
+            if (fw > 0) w = fw;
+            if (fh > 0) h = fh;
+        }
+        if (static_cast<long long>(w) * h > 64) {     // 兜底：绝不越界
+            w = 1;
+            h = 1;
+        }
+        for (int32 y = 0; y < h; ++y)
+            for (int32 x = 0; x < w; ++x)
+                s_offsets[n++] = CellStruct(static_cast<int16>(x),
+                                            static_cast<int16>(y));
+        s_offsets[n++] = CellStruct(0x7FFF, 0x7FFF);
+        return s_offsets;
     }
 }
 
@@ -1293,7 +1586,14 @@ int32 SidebarClass::ProcessCameoClick(int32 a2, int32 a3, char a4)
     }
 
     // asm 8422: cameoIdx = [this+30h] + CurrentRow * 2
-    cameoIdx = this->CameoBaseIndex + tab.CurrentRow * 2;
+    //   命中测试路径把被点中的绝对下标放进 g_PendingCameoSlot（见其注释），
+    //   这里优先采用；默认仍走原公式，保持与 asm 一致。
+    if (g_PendingCameoSlot >= 0) {
+        cameoIdx = g_PendingCameoSlot;
+        g_PendingCameoSlot = -1;
+    } else {
+        cameoIdx = this->CameoBaseIndex + tab.CurrentRow * 2;
+    }
 
     // asm 8450: 越界（cameoIdx >= [tab+54h]）-> a2 = 0，走收尾。
     if (cameoIdx < 0 || cameoIdx >= tab.Count) {
@@ -1311,7 +1611,7 @@ int32 SidebarClass::ProcessCameoClick(int32 a2, int32 a3, char a4)
     leftClick = (a4 & 1) != 0;
 
     // asm 8452: 超武图标（abstractID == 1Fh）走独立分支。
-    if (abstractId == 0x1F) {
+    if (abstractId == static_cast<int32>(AbstractType::SuperWeaponType)) {
         goto cc_sw;
     }
 
@@ -1511,6 +1811,11 @@ cc_main:   // asm 6AB28F: 左键主路径
         pMap->CurrentSWTypeIndex = -1;
         pMap->CurrentBuilding     = pBldg;   // unk_88098C
         pMap->CurrentBuildingType = pBldg->Type;  // ptr_BuildingTypeClass_ToPlace
+        // 进入放置时装载脚印偏移表：Place_Object / Draw_Placement_Grid /
+        //   MarkFoundation 都按 CurrentFoundation_Data 逐格处理。此前这里不设，
+        //   于是整条放置链退化成"单格"，地基格标记/预览无从谈起。
+        pMap->CurrentFoundation_Data =
+            BuildFoundationOffsetsForType(static_cast<BuildingTypeClass*>(pBldg->Type));
         pMap->unknown_11AC = static_cast<DWORD>(pHouse->PlayerNumber);
         pMap->MarkToRedraw();
         goto cc_tail;
@@ -1709,4 +2014,480 @@ cc_tail:   // asm 6AB94F / 6AB95A: Control_7C(Map, a2, a3, 0)；返回 1
     tab.NeedsRedraw = 1;
     pMap->MarkToRedraw();
     return 1;
+}
+
+// ============================================================================
+// 鼠标接线（C1 / C2 / C6）
+//
+// 这一段补的是"功能写完了没人调"的那一环：
+//   * SidebarClass / MouseClass 在本树从未被实例化（Game/ 的 4.5 段只建了
+//     RadarClass），于是 SidebarClass::Instance 恒为 nullptr，DisplayClass
+//     走的是"空建造格"降级绘制，ProcessCameoClick 永远没有调用者。
+//   * 本段提供 Ensure_Instance（惰性建单例）/ Build_Cameo_List（填表）/
+//     Hit_Test（命中）/ Handle_Mouse_Click（点击路由）/ Strip_Update_Entries
+//     （逐帧同步工厂状态）。
+//   入口是 DisplayClass::Draw → Ensure_Instance，MouseClass::Mouse_*
+//   → Handle_Mouse_Click。Game/ 侧真正把窗口消息喂给 MouseClass 仍是待接线
+//   项（见审计报告）。
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Panel_Rect —— 侧边栏在目标面上的绝对矩形。
+//
+// asm num_168 = 168：右侧固定 168px 归侧边栏。DisplayClass::Draw 与
+// SidebarClass::Draw 用的都是同一个公式，这里抽出来给命中测试复用，
+// 保证"画在哪"与"点在哪"永远同一套坐标。
+// ----------------------------------------------------------------------------
+Rectangle SidebarClass::Panel_Rect(int32 surfaceWidth, int32 surfaceHeight)
+{
+    int32 w = PanelWidth;
+    if (w > surfaceWidth) w = surfaceWidth;
+    if (w < 0) w = 0;
+    if (surfaceHeight < 0) surfaceHeight = 0;
+    return Rectangle(surfaceWidth - w, 0, w, surfaceHeight);
+}
+
+// ----------------------------------------------------------------------------
+// Cameo_Center —— 第 slot 个 cameo 格中心的绝对屏幕坐标。
+//
+// 布局与 Draw_UI / Hit_Test 完全一致：
+//   col = slot % CameoColumns, row = slot / CameoColumns
+//   x = panel.X + CameoLeft + col * CameoPitchX + CameoSlotW/2
+//   y = panel.Y + CameoGridY + (row - CurrentRow) * CameoPitchY + CameoSlotH/2
+// 越界时返回点 (0,0)（调用方据此判空）。
+// ----------------------------------------------------------------------------
+Point2D SidebarClass::Cameo_Center(int32 slot) const
+{
+    if (slot < 0)
+        return Point2D(0, 0);
+
+    int32 sw = 640, sh = 400;
+    if (TacticalClass::Instance != nullptr)
+    {
+        if (TacticalClass::Instance->ScreenWidth  > 0) sw = TacticalClass::Instance->ScreenWidth;
+        if (TacticalClass::Instance->ScreenHeight > 0) sh = TacticalClass::Instance->ScreenHeight;
+    }
+    const Rectangle panel = Panel_Rect(sw, sh);
+
+    const int32 col = slot % CameoColumns;
+    const int32 row = slot / CameoColumns;
+    const int32 firstRow = (TabCameoList.CurrentRow > 0) ? TabCameoList.CurrentRow : 0;
+
+    Point2D out;
+    out.X = panel.X + CameoGridX + col * CameoPitchX + CameoSlotW / 2;
+    out.Y = panel.Y + CameoGridY + (row - firstRow) * CameoPitchY + CameoSlotH / 2;
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// Ensure_Instance —— 惰性建立 UI 单例并填充 cameo 表。
+//
+// 原版里 Sidebar 不是一个独立对象：对象链是
+//   MouseClass -> ScrollClass -> TabClass -> SidebarClass，
+// 全局 TheMouse / TheSidebar 指向同一个实例（MouseClass 在最外层）。所以
+// 这里 new 的是 MouseClass —— 它一旦构造，SidebarClass::Instance /
+// TabClass::Instance / MouseClass::Instance 三个全局同时就位。
+// ----------------------------------------------------------------------------
+SidebarClass* SidebarClass::Ensure_Instance()
+{
+    if (MouseClass::Instance == nullptr)
+    {
+        MouseClass* pMouse = GameCreate<MouseClass>();
+        if (pMouse == nullptr)
+            return nullptr;
+
+        // 构造链已经把 Instance 填好；这里做 Init（清标签页/滚动位）与
+        // Init_For_House（按玩家阵营填 cameo）。
+        pMouse->Init();
+        pMouse->Init_For_House();
+        return SidebarClass::Instance;
+    }
+
+    // 单例已经在别处（Game 初始化）建好时也得填表 —— 否则四个标签页全是
+    //   空的，画面上只剩一片灰格子。原版 SidebarClass_Init_For_House 在
+    //   房屋确定后调用一次；本树的 Player 可能晚于 MouseClass 建立，故在此
+    //   按"玩家换了/还没填过"补一次。用文件级 static 记住填过的玩家，避免
+    //   每帧重建（玩家没有可造项时 Count 恒 0，会变成死循环重建）。
+    static HouseClass* s_filledFor = nullptr;
+    if (SidebarClass::Instance != nullptr &&
+        HouseClass::Player != nullptr &&
+        s_filledFor != HouseClass::Player)
+    {
+        SidebarClass::Instance->Init_For_House();
+        s_filledFor = HouseClass::Player;
+    }
+
+    return SidebarClass::Instance;
+}
+
+// ----------------------------------------------------------------------------
+// Build_Cameo_List —— 用本房可造清单填四个标签页。
+//
+// asm 依据：SidebarClass_Init_For_House 遍历各类型数组，对
+//   HouseClass::Can_Build(type) 为真的项调用 StripClass::Add（即本树的
+//   AddCameo）。放在这里的好处是 Can_Produce_Type 的判断完全复用 House 侧
+//   实现（Owner 位图 / TechLevel / IsBuildable），侧边栏只负责归页。
+//
+// 判定用 Can_Produce_Type（"这个类型我能不能造"），不用 ShouldDisableCameo
+//   —— 后者含"前置未满足"这种临时状态，原版仍然把图标画出来并置灰。
+// ----------------------------------------------------------------------------
+void SidebarClass::Build_Cameo_List()
+{
+    for (int32 i = 0; i < MaxTabs; ++i)
+        Tabs[i].CameoCount = 0;
+
+    HouseClass* pHouse = HouseClass::Player;
+    if (pHouse == nullptr || TechnoTypeClass::Array == nullptr)
+        return;                                  // 场景未就绪：保持空表
+
+    // ★ 逐个遍历四个派生类型数组，不要用 TechnoTypeClass::Array：
+    //   本树的基类指针数组在运行时是空的（实测 types=0），可建造类型分散
+    //   在各派生类的 Array 里。原版 SidebarClass_Init_For_House 也是按
+    //   BuildingType/InfantryType/UnitType/AircraftType 四趟 Add 的。
+    auto addArray = [&](auto* pArray, AbstractType abs)
+    {
+        if (pArray == nullptr)
+            return;
+        for (int32 i = 0; i < pArray->Count; ++i)
+        {
+            TechnoTypeClass* pType = pArray->Items[i];
+            if (pType == nullptr)
+                continue;
+            // 图标是否**显示**只看"这类东西属不属于本阵营、本身可不可建"，
+            //   不查 TechLevel/前置建筑 —— 原版侧边栏对暂时造不了的项照样
+            //   画图标，只用灰模表示禁用（ShouldDisableCameo）。
+            //   若这里用 Can_Produce_Type，玩家科技等级一旦是 0（本树
+            //   HouseClass::Init_Data 未被调用时就是 0），整个侧边栏会空白。
+            if (!pType->IsBuildable_)
+                continue;
+            if (const int32* pOwners = nullptr)
+                (void)pOwners;   // 保持下方 mask 判定可读
+            {
+                HouseTypeClass* pHouseType = pHouse->Type;
+                const int32 ownerBit = 1 << ((pHouseType != nullptr)
+                                                 ? (pHouseType->GetArrayIndex() & 0x1F) : 0);
+                if ((pType->GetOwners() & ownerBit) == 0)
+                    continue;
+            }
+
+            // 通过公开的 Add_To_List 逐个登记（原版 SidebarClass_Init_For_House
+            //   就是四趟 Add_To_List）。它内部按类型选页、满了再退让到有空位的
+            //   页，和此前的手写追加等价，且把 Add_To_List 接进了真实初始化链。
+            (void)abs;
+            Add_To_List(pType);
+        }
+    };
+
+    addArray(BuildingTypeClass::Array, AbstractType::BuildingType);
+    addArray(InfantryTypeClass::Array, AbstractType::InfantryType);
+    addArray(UnitTypeClass::Array,     AbstractType::UnitType);
+    addArray(AircraftTypeClass::Array, AbstractType::AircraftType);
+
+    SidebarNeedsRedraw = true;
+    Select_Tab(ActiveTabIndex);
+
+    if (std::getenv("OPENYR_UI_DBG") != nullptr)
+    {
+        int32 nCan = 0, nTypes = 0;
+        {
+            auto scan = [&](auto* pArray) {
+                if (pArray == nullptr) return;
+                nTypes += pArray->Count;
+                for (int32 i = 0; i < pArray->Count; ++i)
+                {
+                    TechnoTypeClass* pT = pArray->Items[i];
+                    if (pT != nullptr && pHouse->Can_Produce_Type(pT)) ++nCan;
+                }
+            };
+            scan(BuildingTypeClass::Array);
+            scan(InfantryTypeClass::Array);
+            scan(UnitTypeClass::Array);
+            scan(AircraftTypeClass::Array);
+        }
+        std::fprintf(stderr,
+                     "[CAMEO] rulesTech=%d scenTech=%d houseTech=%d\n",
+                     (TheRules != nullptr) ? (int)TheRules->TechLevel : -999,
+                     (ScenarioClass::Instance != nullptr) ? (int)ScenarioClass::Instance->TechLevel : -999,
+                     (int)pHouse->TechLevel);
+        std::fprintf(stderr,
+                     "[CAMEO] types=%d canProduce=%d tabs=%d/%d/%d/%d active=%d\n",
+                     nTypes, nCan, Tabs[0].CameoCount, Tabs[1].CameoCount,
+                     Tabs[2].CameoCount, Tabs[3].CameoCount, ActiveTabIndex);
+        // 头三个类型的原始判定因子（定位 canProduce=0 到底卡在哪一道门）
+        if (UnitTypeClass::Array != nullptr)
+        {
+            for (int32 i = 0; i < UnitTypeClass::Array->Count && i < 3; ++i)
+            {
+                TechnoTypeClass* pT = UnitTypeClass::Array->Items[i];
+                if (pT == nullptr) continue;
+                std::fprintf(stderr,
+                             "[CAMEO]   type[%d] buildable=%d owners=%08x houseBit=%08x tech=%d houseTech=%d\n",
+                             i, (int)pT->IsBuildable_, (unsigned)pT->GetOwners(),
+                             (unsigned)(1 << (pHouse->Type ? (pHouse->Type->GetArrayIndex() & 0x1F) : 0)),
+                             (int)pT->TechLevel, (int)pHouse->TechLevel);
+            }
+        }
+    }
+}
+// Select_Tab —— 切页并重建 TabCameoList（点击与绘制共用的那张表）。
+//
+// 原版 TabCameoList（[this+2C]）是"当前标签页的图标表"，切页时整表替换。
+// 这里从 Tabs[tab].Cameos 重建：把 BuildType 的 (ItemIndex, ItemType) 抄成
+// CameoEntry 的 (ItemIndex, AbstractID)，其余（Factory/Status/Progress）交给
+// Strip_Update_Entries 每帧从真实工厂同步，不在这里编造。
+// ----------------------------------------------------------------------------
+void SidebarClass::Select_Tab(int32 tab)
+{
+    if (tab < 0 || tab >= MaxTabs)
+        tab = 0;
+
+    ActiveTabIndex = tab;
+
+    TabCameoList.Count      = 0;
+    TabCameoList.CurrentRow = 0;
+    TabCameoList.TabIndex   = tab;
+    TabCameoList.NeedsRedraw = 1;
+
+    const StripClass& strip = Tabs[tab];
+    int32 count = strip.CameoCount;
+    if (count > kTabCameoCount) count = kTabCameoCount;
+
+    for (int32 i = 0; i < count; ++i)
+    {
+        CameoEntry& e = TabCameoList.Entries[i];
+        e = CameoEntry();
+        e.ItemIndex  = strip.Cameos[i].ItemIndex;
+        e.AbstractID = static_cast<int32>(strip.Cameos[i].ItemType);
+        e.BuildCat   = static_cast<int32>(BuildCat::DontCare);
+    }
+    TabCameoList.Count = count;
+
+    CameoBaseIndex = 0;
+    for (int32 i = 0; i < MaxTabs; ++i)
+        Tabs[i].NeedsRedraw = true;
+    SidebarNeedsRedraw = true;
+
+    // 原版切页后会走 SidebarClass::RepaintSidebar（把该页标脏并清背景）；
+    //   这里补上同一次调用，避免 Tabs[tab] 的其余状态（背景/滚动条）留在旧页。
+    RepaintSidebar(tab);
+}
+
+// ----------------------------------------------------------------------------
+// Hit_Test —— 只覆盖"图标格"与"四个标签页"，其余区域一律返回 0。
+//
+// 布局与 Draw_UI 同一套常量：
+//   cameo 格  (22 + 64*col, 227 + 50*row) 60x48，两列；
+//   标签页     (20 + 32*i, 197)   —— 高度取 TAB 贴图帧高，素材缺失时 22px。
+// 命中返回 1 并把绝对 cameo 下标写进 *outSlot；命中标签页返回 2 并写页号。
+// ----------------------------------------------------------------------------
+int32 SidebarClass::Hit_Test(const Point2D& point, int32* outSlot,
+                             const Rectangle* panelOverride) const
+{
+    Rectangle panel;
+    if (panelOverride != nullptr)
+    {
+        panel = *panelOverride;
+    }
+    else
+    {
+        int32 sw = 640;
+        int32 sh = 400;
+        if (TacticalClass::Instance != nullptr)
+        {
+            if (TacticalClass::Instance->ScreenWidth  > 0)
+                sw = TacticalClass::Instance->ScreenWidth;
+            if (TacticalClass::Instance->ScreenHeight > 0)
+                sh = TacticalClass::Instance->ScreenHeight;
+        }
+        else if (TheGScreen != nullptr && TheGScreen->Get_Back_Buffer() != nullptr)
+        {
+            sw = TheGScreen->Get_Back_Buffer()->GetWidth();
+            sh = TheGScreen->Get_Back_Buffer()->GetHeight();
+        }
+        panel = Panel_Rect(sw, sh);
+    }
+
+    if (panel.Width <= 0 || panel.Height <= 0)
+        return 0;
+    if (point.X < panel.X || point.X >= panel.X + panel.Width ||
+        point.Y < panel.Y || point.Y >= panel.Y + panel.Height)
+        return 0;
+
+    const int32 lx = point.X - panel.X;
+    const int32 ly = point.Y - panel.Y;
+
+    // ---- 标签页 ----
+    const SidebarArtCache& art = Sidebar_Art();
+    int32 tabH = 22;   // TAB%02d.SHP 帧高（素材缺失时的命中高度）
+    if (art.Tab[0] != nullptr)
+        tabH = Sidebar_FrameHeight(art.Tab[0], 0);
+    if (tabH <= 0) tabH = 22;
+
+    if (ly >= kTabRowTop && ly < kTabRowTop + tabH)
+    {
+        for (int32 i = 0; i < MaxTabs; ++i)
+        {
+            const int32 x0 = kTabLeft + i * kTabPitch;
+            if (lx >= x0 && lx < x0 + kTabPitch)
+            {
+                if (outSlot != nullptr) *outSlot = i;
+                return 2;
+            }
+        }
+    }
+
+    // ---- 建造格 ----
+    int32 rows = (panel.Height - CameoGridY) / CameoPitchY;
+    if (rows < 1) rows = 1;
+    if (rows > 16) rows = 16;
+
+    int32 firstRow = TabCameoList.CurrentRow;
+    if (firstRow < 0) firstRow = 0;
+
+    for (int32 row = 0; row < rows; ++row)
+    {
+        for (int32 col = 0; col < CameoColumns; ++col)
+        {
+            const int32 x = kCameoLeft + col * CameoPitchX;
+            const int32 y = CameoGridY + row * CameoPitchY;
+            if (lx >= x && lx < x + CameoSlotW &&
+                ly >= y && ly < y + CameoSlotH)
+            {
+                const int32 slot = (firstRow + row) * CameoColumns + col;
+                if (slot < 0 || slot >= TabCameoList.Count)
+                    return 0;                    // 空格：仍然吃掉这次点击
+                if (outSlot != nullptr) *outSlot = slot;
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+// ----------------------------------------------------------------------------
+// Handle_Mouse_Click —— 鼠标事件落到侧边栏时的总入口。
+//
+// 返回 true = 该坐标属于侧边栏（调用方不要再把它当成战术层点击）。
+//   左键 cameo -> ProcessCameoClick(a2 = 1, a4 = 1)
+//   右键 cameo -> ProcessCameoClick(a2 = 0x10, a4 = 0)   （暂停 / 取消）
+//   左键标签页 -> Select_Tab
+// ----------------------------------------------------------------------------
+bool SidebarClass::Handle_Mouse_Click(const Point2D& point, bool rightButton)
+{
+    if (!IsSidebarActive)
+        return false;
+
+    int32 slot = -1;
+    const int32 hit = Hit_Test(point, &slot);
+
+    if (hit == 2)
+    {
+        if (!rightButton && slot != ActiveTabIndex)
+        {
+            Select_Tab(slot);
+            if (RulesClass::Instance != nullptr)
+                VocClass::PlayIndexAtPos(RulesClass::Instance->GUIMainButtonSound,
+                                         nullptr, 0);
+            GScreen_FlagToRedraw(nullptr, 0);
+        }
+        return true;
+    }
+
+    if (hit == 1)
+    {
+        if (std::getenv("OPENYR_UI_DBG") != nullptr && slot >= 0
+            && slot < TabCameoList.Count)
+        {
+            const CameoEntry& e = TabCameoList.Entries[slot];
+            TechnoTypeClass* pT = Fetch_Techno_Type(e.AbstractID, e.ItemIndex);
+            HouseClass* pH = HouseClass::Player;
+            std::fprintf(stderr,
+                         "[CLICK] slot=%d id=%s disable=%d prereq=%d tech=%d/%d\n",
+                         slot, (pT != nullptr) ? pT->ID : "?",
+                         (pH != nullptr && pT != nullptr) ? (int)pH->ShouldDisableCameo(pT) : -1,
+                         (pH != nullptr && pT != nullptr) ? (int)pH->PrerequisiteIsAvailable(pT) : -1,
+                         (pT != nullptr) ? (int)pT->TechLevel : -1,
+                         (pH != nullptr) ? (int)pH->TechLevel : -1);
+        }
+        g_PendingCameoSlot = slot;
+        const int32 modifiers = rightButton ? 0x10 : 0x01;
+        ProcessCameoClick(modifiers, 0, rightButton ? 0 : 1);
+        g_PendingCameoSlot = -1;
+        return true;
+    }
+
+    // 命中侧边栏但不在图标/标签页上（雷达、底板空白、维修出售按钮）：
+    // 仍然吃掉点击，避免在侧边栏上按下拖动框选。
+    Rectangle panel;
+    int32 sw = 640, sh = 400;
+    if (TacticalClass::Instance != nullptr)
+    {
+        if (TacticalClass::Instance->ScreenWidth  > 0) sw = TacticalClass::Instance->ScreenWidth;
+        if (TacticalClass::Instance->ScreenHeight > 0) sh = TacticalClass::Instance->ScreenHeight;
+    }
+    panel = Panel_Rect(sw, sh);
+    return (point.X >= panel.X && point.X < panel.X + panel.Width &&
+            point.Y >= panel.Y && point.Y < panel.Y + panel.Height);
+}
+
+// ----------------------------------------------------------------------------
+// Strip_Update_Entries —— 每帧从真实工厂同步 cameo 状态（C2/C6 的数据源）。
+//
+// asm: StripClass::Update 对每个图标做三件事：
+//   1) 重新解析类型并按 (abstractID, Naval, BuildCat) 取本房产线 —— 工厂可能
+//      在建造过程中才上线（兵营刚造好），所以不能只在填充时取一次；
+//   2) 有产线：Status = 建造中(1) / 被挂起(2)，Progress = 工厂进度；
+//   3) 无产线且队列里有这个类型：Status 保持 0（排队中，画"待造"态）。
+//
+// 这里只读 FactoryClass（GetProgress / Is_Producing / IsOnHold / Has_Queued），
+// 不改任何 House/Factory 成员。
+// ----------------------------------------------------------------------------
+void SidebarClass::Strip_Update_Entries()
+{
+    HouseClass* pHouse = HouseClass::Player;
+    if (pHouse == nullptr || TabCameoList.Count <= 0)
+        return;
+
+    for (int32 i = 0; i < TabCameoList.Count; ++i)
+    {
+        CameoEntry& e = TabCameoList.Entries[i];
+
+        TechnoTypeClass* pType = Fetch_Techno_Type(e.AbstractID, e.ItemIndex);
+        if (pType == nullptr)
+        {
+            e.Factory = nullptr;
+            e.Status  = 0;
+            continue;
+        }
+
+        FactoryClass* pFactory = pHouse->Fetch_Factory(
+            e.AbstractID, pType->Naval, e.BuildCat);
+        e.Factory = pFactory;
+
+        if (pFactory != nullptr)
+        {
+            if (pFactory->Is_Producing())
+            {
+                e.Status   = pFactory->IsOnHold() ? 2 : 1;
+                e.Progress = pFactory->GetProgress();
+            }
+            else if (pFactory->IsCompleted())
+            {
+                e.Status   = 0;
+                e.Progress = kProductionMaxBars;
+            }
+            else
+            {
+                e.Status   = 0;
+                e.Progress = 0;
+            }
+        }
+        else
+        {
+            // 无产线：仍在别的工厂队列里排队时保持"待造"，否则也归 0。
+            e.Status   = 0;
+            e.Progress = 0;
+        }
+    }
 }

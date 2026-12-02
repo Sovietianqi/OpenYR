@@ -204,6 +204,9 @@ ObjectTypeClass::ObjectTypeClass() noexcept
     Sight          = 0;
     Speed          = 0;
     MaxStrength    = 0;
+    // asm:1054211 ObjectTypeClass_CTOR 把 [0x9C] 清零 —— 枚举里 0 就是
+    //   Armor::None。不显式赋值时该字段是未初始化的栈垃圾，装甲判定会乱。
+    ArmorType      = Armor::None;
     BuildLimit     = -1;
     Score          = 0;
     ROT            = 0;

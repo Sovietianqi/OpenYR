@@ -149,6 +149,9 @@ public:
     //  之后调用它。
     // ------------------------------------------------------------------------
     void Update_Posture();
+    // 受压制（非致命伤）时进入/维持趴下。TakeDamage 直调与 Update_Posture
+    //   的逐帧血量对比都汇到这里，扣血来源不限于某一条伤害入口。
+    void ApplySuppression(int32 damage);
     virtual void UpdateMission();
     virtual void AI_Update();
     virtual void Combat_AI();
@@ -578,4 +581,18 @@ public:
 
     // 最近一次本体绘制的屏幕包围盒（SHP 帧 dst），供血条/选中框定位。
     RectangleStruct LastRenderRect;
+
+    // ========================================================================
+    // 趴下保持计时（本类末尾追加，不改动既有成员偏移）
+    //
+    //   《尤里的复仇》原版用 panicDuration(+0x6D4) 驱动"受压制"状态，并在
+    //   InfantryClass_Update 调用的 sub_5200B0 里按阈值 50 在 seq_Down /
+    //   seq_Up 之间切换（asm:632345..632465）。本树把"趴下保持"单列成一个
+    //   计时器，避免与恐慌计时(PanicTimerVal)、空闲计时互相覆盖。
+    //   RulesClass 中不存在 ProneTimer 键，缺省取 30 帧（任务约定的估计值）。
+    // ========================================================================
+    int32 ProneTimer;
+    // 上一帧观察到的血量。Update_Posture 用它识别"这一帧刚吃过非致命伤"，
+    //   从而覆盖子弹/溅射等绕过 InfantryClass::TakeDamage 的伤害入口。
+    int32 LastHealthObserved;
 };

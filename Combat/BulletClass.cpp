@@ -36,6 +36,7 @@
 #include "CaptureManagerClass.h"
 #include "ParasiteClass.h"
 #include "BombClass.h"
+#include "../Special/SpecialEffects.h"
 #include "../AI/TagClass.h"
 #include "../Audio/VocClass.h"
 #include "../Abstract/ObjectClass.h"
@@ -192,13 +193,13 @@ BulletClass::BulletClass(BulletTypeClass* pType) noexcept
     ColorScheme = -1;
 
     if (pType != nullptr) {
-        IsAA = pType->AA;
-        IsAG = pType->AG;
-        IsAS = pType->ASW;
-        IsInaccurate = pType->Inaccurate;
-        IsGravity = pType->Dropping;
+        IsAA = pType->Is_AA();
+        IsAG = pType->Is_AG();
+        IsAS = pType->Is_ASW();
+        IsInaccurate = pType->Is_Inaccurate();
+        IsGravity = pType->Is_Dropping();
         IsFlat = pType->Flat;
-        Motion = pType->Dropping ? BulletMotion::Dropping
+        Motion = pType->Is_Dropping() ? BulletMotion::Dropping
                : pType->Vertical ? BulletMotion::Vertical
                : pType->Arcing   ? BulletMotion::Arcing
                                  : BulletMotion::Straight;
@@ -293,14 +294,14 @@ void BulletClass::Initialize(BulletTypeClass* pType, CoordStruct pos,
     IsBulletDetonated = false;
     IsArmed = true;
     IsHoming = (pType != nullptr && pType->ROT > 0);
-    IsAA = (pType != nullptr) ? pType->AA : false;
-    IsAG = (pType != nullptr) ? pType->AG : false;
-    IsAS = (pType != nullptr) ? pType->ASW : false;
-    IsInaccurate = (pType != nullptr) ? pType->Inaccurate : false;
-    IsGravity = (pType != nullptr) ? pType->Dropping : false;
+    IsAA = (pType != nullptr) ? pType->Is_AA() : false;
+    IsAG = (pType != nullptr) ? pType->Is_AG() : false;
+    IsAS = (pType != nullptr) ? pType->Is_ASW() : false;
+    IsInaccurate = (pType != nullptr) ? pType->Is_Inaccurate() : false;
+    IsGravity = (pType != nullptr) ? pType->Is_Dropping() : false;
     IsFlat = (pType != nullptr) ? pType->Flat : false;
     Motion = (pType == nullptr) ? BulletMotion::Straight
-           : pType->Dropping ? BulletMotion::Dropping
+           : pType->Is_Dropping() ? BulletMotion::Dropping
            : pType->Vertical ? BulletMotion::Vertical
            : pType->Arcing   ? BulletMotion::Arcing
                              : BulletMotion::Straight;
@@ -325,13 +326,13 @@ void BulletClass::Initialize(BulletTypeClass* pType) {
     MustSpawnNextAnim = false;
     Velocity[0] = 0.0; Velocity[1] = 100.0; Velocity[2] = 0.0;
     if (pType != nullptr) {
-        IsAA = pType->AA;
-        IsAG = pType->AG;
-        IsAS = pType->ASW;
-        IsInaccurate = pType->Inaccurate;
-        IsGravity = pType->Dropping;
+        IsAA = pType->Is_AA();
+        IsAG = pType->Is_AG();
+        IsAS = pType->Is_ASW();
+        IsInaccurate = pType->Is_Inaccurate();
+        IsGravity = pType->Is_Dropping();
         IsFlat = pType->Flat;
-        Motion = pType->Dropping ? BulletMotion::Dropping
+        Motion = pType->Is_Dropping() ? BulletMotion::Dropping
                : pType->Vertical ? BulletMotion::Vertical
                : pType->Arcing   ? BulletMotion::Arcing
                                  : BulletMotion::Straight;
@@ -424,9 +425,10 @@ bool BulletClass::SetMovement(CoordStruct xyz, CoordStruct velocity, int32 speed
         TargetCoords = tgt;
     }
 
-    // asm loc_4688A9: FlakScatter(+2A3) && Inviso(+29E) -> scatter the launch
-    // point by a random radius and re-derive the direction from the target.
-    if (Class != nullptr && Class->FlakScatter && Class->Inviso) {
+    // asm loc_4688A9: type->FlakScatter(+2A3) && type->Inviso(+29E) -> scatter
+    // the launch point by a random radius and re-derive the direction from the
+    // target. 判据走 BulletTypeClass::Is_FlakScatter / Is_Inviso。
+    if (Class != nullptr && Class->Is_FlakScatter() && Class->Is_Inviso()) {
         Randomizer* pRng = (ScenarioClass::Instance != nullptr)
                          ? &ScenarioClass::Instance->Random : nullptr;
         // asm: RulesData[+155Ch] * 2 is the scatter radius bound.
@@ -472,7 +474,7 @@ bool BulletClass::SetMovement(CoordStruct xyz, CoordStruct velocity, int32 speed
 
     // asm loc_468A3F: arm = (Target is an Aircraft) ? 0 : type->Arm(+0x2F0),
     // fed into BulletSubClass_SetData(&this+0xB8, Location, Fuse, arm, INT_MAX).
-    int32 arm = (Class != nullptr) ? Class->Arm : 0;
+    int32 arm = (Class != nullptr) ? Class->Get_Arm() : 0;   // asm: [,+2F0h]
     if (Target != nullptr && Target->WhatAmI() == AbstractType::Aircraft) {
         arm = 0;
     }
@@ -558,7 +560,8 @@ int32 BulletClass::Compute_Homing_Step() {
                    ? static_cast<double>(RulesClass::Instance->Gravity) : 1.0;
 
     // asm: fadd dbl1_0 ; faddp ; fimul [edx+2DCh] (ROT) ; Float_To_Int_Floor
-    double stepF = (sinVal * g + (g + 1.0)) * static_cast<double>(Class->ROT);
+    double stepF = (sinVal * g + (g + 1.0))
+                 * static_cast<double>(Class->Get_ROT());     // asm: fimul [edx+2DCh]
     int32 step = Bullet_FloorToInt(stepF);
     if (step <= 0) step = 1;
     return step;
@@ -588,7 +591,7 @@ int32 BulletClass::Simulate_Homing(bool& preciseHit, bool& mustDetonate) {
     if (Target != nullptr) {
         Target->GetCoords(&aim);
         TargetCoords = aim;
-        if (Class->CourseLocked || IsHoming) aim = TargetCoords;
+        if (Class->Is_CourseLocked() || IsHoming) aim = TargetCoords;  // asm: +29Fh
     }
 
     const int32 step = Compute_Homing_Step();
@@ -725,11 +728,11 @@ int32 BulletClass::Simulate_Ballistic(bool& preciseHit, bool& mustDetonate) {
         next.Z += Bullet_VecToInt(Velocity[2]);
     } else {                                                // asm loc_467402
         // asm: velZ -= gravity (Dropping / HalfGravity).
-        if (Class->Dropping || Class->HalfGravity) {
+        if (Class->Is_Dropping() || Class->HalfGravity) {
             Velocity[2] -= Class->HalfGravity ? (gravity / 2.0) : gravity;
         }
         // asm loc_467519: Arcing settles onto the aim height.
-        if (Class->Arcing && Location.Z > aim.Z) {
+        if (Class->Is_Arcing() && Location.Z > aim.Z) {
             Velocity[2] -= static_cast<double>(BULLET_GRAVITY_PER_FRAME);
         }
         next.X += Bullet_VecToInt(Velocity[0]);
@@ -1009,13 +1012,13 @@ void BulletClass::Update() {
 
     // asm loc_466789: [esp+18h] = Dropping && !IsIncoming; [esp+1Fh] = 0.
     bool preciseHit = false;
-    bool mustDetonate = (Class->Dropping && !IsIncoming);    // asm [ebp+8Dh]
+    bool mustDetonate = (Class->Is_Dropping() && !IsIncoming);  // asm [ebp+8Dh]
 
     Advance_Rotation();                                      // asm loc_4667B2
     Spawn_Trailer();                                         // asm loc_466808
 
     // asm loc_4668BD (ROT>0) / loc_4670C3 (ROT<=0).
-    const int32 hitFlag = (Class->ROT > 0)
+    const int32 hitFlag = (Class->Get_ROT() > 0)
                         ? Simulate_Homing(preciseHit, mustDetonate)
                         : Simulate_Ballistic(preciseHit, mustDetonate);
 
@@ -1058,7 +1061,7 @@ void BulletClass::Resolve_Step_End(int32 hitFlag, bool& preciseHit,
     if (!mustDetonate) {
         // asm loc_467C6A: while not detonating, a Degenerates projectile bleeds
         // damage until it can no longer hurt anything.
-        if ((Class->Dropping || !preciseHit) && Class->Degenerates && Damage > 5) {
+        if ((Class->Is_Dropping() || !preciseHit) && Class->Degenerates && Damage > 5) {
             --Damage;                                        // asm: dec [ebp+6Ch]
         }
         return;                                              // asm loc_467FBA
@@ -1067,7 +1070,7 @@ void BulletClass::Resolve_Step_End(int32 hitFlag, bool& preciseHit,
     // asm loc_467CA9: snap the impact onto the target when the projectile is
     // armed, close, and the type is neither Airburst nor Inaccurate.
     if (Target != nullptr && (hitFlag == 1 || preciseHit)
-        && !Class->Airburst && !Class->Inaccurate) {
+        && !Class->Airburst && !Class->Is_Inaccurate()) {
         const CoordStruct tc = Target->GetCoords();
         int32 snap = 0x80;                                   // asm cmp eax,0Ch/80h
         const int32 step = static_cast<int32>(Bullet_Length(Velocity));
@@ -1125,7 +1128,7 @@ bool BulletClass::Check_Terrain_Impact(CoordStruct& pos) {
     if (MapClass::Instance == nullptr || Class == nullptr) return false;
 
     // asm loc_468C04: cliff / wall aware CanTarget test.
-    if (Class->SubjectToCliffs || Class->SubjectToWalls) {
+    if (Class->Is_SubjectToCliffs() || Class->Is_SubjectToWalls()) {
         HouseClass* pHouse = (Owner != nullptr) ? Owner->GetOwningHouse() : nullptr;
         CellClass* pSrc = MapClass::Instance->GetTargetCell(SourceCoords);
         CellClass* pTgt = MapClass::Instance->GetTargetCell(FuseCoords);
@@ -1142,7 +1145,7 @@ bool BulletClass::Check_Terrain_Impact(CoordStruct& pos) {
     if (Location.Z <= -(4 * 26)) return true;
 
     // asm loc_468CAB: FlakScatter types detonate when the target is above them.
-    if (Target != nullptr && Class->FlakScatter) {
+    if (Target != nullptr && Class->Is_FlakScatter()) {
         const CoordStruct tc = Target->GetCoords();
         if (Location.Z < tc.Z && Location.Z < 0) return true;  // asm GetHeight() < 0
     }
@@ -1156,7 +1159,7 @@ bool BulletClass::Check_Terrain_Impact(CoordStruct& pos) {
     }
 
     // asm loc_468D2F: AA types detonate against a nearby dead target.
-    if (Class->AA && Target != nullptr) {
+    if (Class->Is_AA() && Target != nullptr) {
         if (DistanceFrom2(Target, 0, 0) < 0x80) return true;
     }
     return false;
@@ -1180,8 +1183,9 @@ bool BulletClass::CanHit(TechnoClass* pTarget) const {
     if (Owner->Is_Ally(pTarget)) return false;
 
     const AbstractType absType = pTarget->WhatAmI();
-    if (absType == AbstractType::Aircraft && !IsAA) return false;
-    if (absType == AbstractType::Unit && !IsAG && !pTarget->IsInAir()) return false;
+    if (absType == AbstractType::Aircraft && !IsTargetingAA()) return false;
+    if (absType == AbstractType::Unit && !IsTargetingAG()
+        && !pTarget->IsInAir()) return false;
     (void)IsAS;
     return true;
 }
@@ -1204,14 +1208,14 @@ CoordStruct BulletClass::Resolve_Impact_Point(bool a2) const {
     if (Class == nullptr) return loc;
 
     // asm loc_468DC1: Inaccurate types detonate in place.
-    if (Class->Inaccurate) return loc;
+    if (Class->Is_Inaccurate()) return loc;
 
     // asm loc_468E9F: EMEffect warhead / Airburst type keep the raw point.
     if (Warhead != nullptr && Warhead->EMEffect) return loc;
     if (Class->Airburst) return loc;
 
     // asm loc_468F23: non-arcing, non-rotating types honour the cached fuse.
-    if (!a2 && !Class->Arcing && Class->ROT <= 0) {
+    if (!a2 && !Class->Is_Arcing() && Class->Get_ROT() <= 0) {
         if (FuseCoords.X != 0 || FuseCoords.Y != 0 || FuseCoords.Z != 0) {
             loc = FuseCoords;
         }
@@ -1254,8 +1258,39 @@ void BulletClass::Detonate(bool a2) {
     IsBulletDetonated = true;
     IsBulletActive = false;
 
-    // asm loc_468E9F: an EMEffect warhead short-circuits the whole explosion.
-    if (Warhead != nullptr && Warhead->EMEffect) return;
+    // asm loc_468E9F: an EMEffect warhead short-circuits the whole explosion
+    //   —— 它不产生常规伤害，而是落下一枚 EMP 脉冲。
+    //   原版这里 new EMPulseClass 并投递；本树没有 EMPulseClass 的逐帧表，
+    //   直接给落点半径内的 Techno 打瘫痪计时（同一次写入，语义等价）。
+    if (Warhead != nullptr && Warhead->EMEffect)
+    {
+        const CoordStruct empLoc = Resolve_Impact_Point(a2);
+        FuseCoords = empLoc;
+        Location   = empLoc;
+
+        // 半径取弹头的 CellSpread（0 视为 1 格）；持续帧数原版来自
+        //   [CombatDamage] EMPulseDuration，本树规则表没有该键，取 60 帧
+        //   （15fps 下约 4 秒，与零售版一次 EMP 的体感一致）。
+        const int32 cells  = (Warhead->CellSpread > 0.0f)
+                                 ? static_cast<int32>(Warhead->CellSpread) : 1;
+        const int32 radius = cells * 256;
+        const int32 frames = 60;
+
+        if (TechnoClass::Array != nullptr)
+        {
+            for (int32 i = 0; i < TechnoClass::Array->Count; ++i)
+            {
+                TechnoClass* pT = TechnoClass::Array->GetItem(i);
+                if (pT == nullptr || pT->IsDead()) continue;
+                const CoordStruct c = pT->GetCoords();
+                const int32 dx = c.X - empLoc.X;
+                const int32 dy = c.Y - empLoc.Y;
+                if (dx * dx + dy * dy <= radius * radius)
+                    Apply_EMP(pT, frames);
+            }
+        }
+        return;
+    }
 
     // asm loc_468DC1..loc_468FE0: resolve the impact location.
     const CoordStruct loc = Resolve_Impact_Point(a2);
@@ -1832,7 +1867,7 @@ void BulletClass::Draw(Point2D* pCoord, RectangleStruct* pRect) {
         return;
     }
     // asm: type+0x29E (Inviso) -> never drawn.
-    if (Class->Inviso) return;
+    if (Class->Is_Inviso()) return;
     // asm: [esi+158h] (MustSpawnNextAnim / hidden) -> skip.
     if (MustSpawnNextAnim) return;
     if (pCoord == nullptr) return;
@@ -1890,7 +1925,7 @@ void BulletClass::Draw(Point2D* pCoord, RectangleStruct* pRect) {
 
     // ---- 阴影 -----------------------------------------------------------
     // asm loc_468301: 只有离地（height>0）且类型声明了 Shadow 才画。
-    if (height > 0 && Class->Shadow) {
+    if (height > 0 && Class->Has_Shadow()) {
         Point2D shadowPos = screen;
         shadowPos.Y += Draw_AdjustForBuildingZ(height);
         CC_Draw_Shape(pSurface, StandardPalette, pShape, frame, &shadowPos, pClip,

@@ -3,6 +3,8 @@
 #include <Abstract/UnitTypeClass.h>
 #include <Abstract/AircraftTypeClass.h>
 #include <Combat/WeaponTypeClass.h>
+#include <Combat/WarheadTypeClass.h>
+#include <Combat/ParasiteClass.h>
 #include <Locomotion/LocomotionClass.h>
 
 #include <Core/Memory.h>
@@ -2356,14 +2358,10 @@ bool FootClass::CanBeRecruited(HouseClass* pHouse) const
     // asm: 4DA26F call [eax+184h] -> GetMission() ; call MissionClass_IsRecruitable(idx)
     //   MissionClass_IsRecruitable(asm:912267)：idx == -1 时无条件为真，否则
     //   查 MissionControlClass 表（步长 0x20）的 Recruitable 字节。
-    const Mission mission = GetMission();
-    if (static_cast<int32>(mission) != -1)
-    {
-        MissionControlClass* pCtrl = MissionControlClass::Find(mission);
-        // asm: 测试失败（al == 0）直接返回假。
-        if (pCtrl == nullptr || !pCtrl->Recruitable)
-            return false;
-    }
+    //   ★ 此前这里把查表逻辑内联复制了一份，IsRecruitable() 本身全工程零调用；
+    //   改为直接走那个共享入口（同一条 asm 子程序）。
+    if (static_cast<int32>(GetMission()) != -1 && !IsRecruitable())
+        return false;
 
     // asm: 4DA288 mov al,[esi+421h] / test al,al / setnz al —— 真值即"可被招募"。
     return Recruitable;
@@ -3665,6 +3663,27 @@ int32 FootClass::Mission_Attack()
         // 已在射程内：站定。开火由 Update_Combat 的 Can_Fire → Fire 完成。
         if (Locomotion != nullptr && Locomotion->Is_Moving())
             Stop_Moving();
+        if (std::getenv("OPENYR_ATKDBG") != nullptr && (Game::CurrentFrame % 120) == 0)
+            std::fprintf(stderr, "[ATK] f=%d self=%p IN RANGE dist=%.0f range=%d tgt=%p\n",
+                         (int)Game::CurrentFrame, static_cast<void*>(this),
+                         dist, (int)range, static_cast<void*>(pTarget));
+    }
+
+    if (std::getenv("OPENYR_ATKDBG") != nullptr && (Game::CurrentFrame % 120) == 0
+        && dist > static_cast<double>(range))
+    {
+        const CoordStruct nowPos = GetCoords();
+        const bool moving = (Locomotion != nullptr && Locomotion->Is_Moving());
+        const CoordStruct dst = (Locomotion != nullptr) ? Locomotion->Destination()
+                                                       : CoordStruct(0,0,0);
+        std::fprintf(stderr,
+                     "[ATK] f=%d self=%p close dist=%.0f range=%d moving=%d "
+                     "pos=(%d,%d) dst=(%d,%d) tgt=%p\n",
+                     (int)Game::CurrentFrame, static_cast<void*>(this),
+                     dist, (int)range, moving ? 1 : 0,
+                     (int)nowPos.X, (int)nowPos.Y,
+                     (int)dst.X, (int)dst.Y,
+                     static_cast<void*>(pTarget));
     }
 
     return MissionStepDelay(Mission::Attack);
@@ -4625,6 +4644,11 @@ int32 FootClass::ReceiveDamage(int32* pDamage, int32 typeSource,
                                int32 ignoreDefenses, int32 arg10,
                                HouseClass* pSourceHouse)
 {
+    // asm FootClass_ReceiveDamage+0..0x3C: 声波弹头命中"身上挂着寄生体"的宿主
+    //   时，先让寄生体脱离（Parasite_ExitUnit），再走常规承伤。
+    if (pWarhead != nullptr && pWarhead->IsSonicWeapon() && Parasite != nullptr)
+        Parasite->ExitUnit();
+
     // asm: 受伤会打断当前的规划路径推进。
     PlanningPathIndex = -1;
     PlanningWaypoints.Clear();

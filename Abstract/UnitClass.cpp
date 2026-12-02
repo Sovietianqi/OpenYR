@@ -312,31 +312,73 @@ void UnitClass::StopHarvesting()
     IsDumpingTiberium = false;
 }
 
+// ----------------------------------------------------------------------------
+// asm: char __thiscall UnitClass_Harvesting(UnitClass *this)   (asm:1689878)
+//
+//  采一步矿的实体（原版 UnitClass_Harvest 在任务步里 `call UnitClass_Harvesting`
+//  —— asm 行 1692146）。逐格结算：
+//    1) 舱满 → 停采、转卸矿；
+//    2) 脚下不是矿格就就近找一格（Find_Ore）；
+//    3) 取 min(格内剩余量, 舱内空位)，从格上扣掉，按格内的信用点价值入舱。
+//
+//  ★ 旧实现只做 `HarvestAmount += HarvestRate`，既不读格也不扣格：货舱凭空
+//    长大，地图上的矿永远不减少。本函数改为真实结算，Harvest() 退化成薄包装。
+// ----------------------------------------------------------------------------
 void UnitClass::HarvestTiberium()
 {
-    if (!IsHarvestingTiberium) return;
     if (!CanHarvest()) return;
+    if (MapClass::Instance == nullptr) return;
 
-    // Check capacity before harvesting more.
+    // 已经满了：不再采，转去卸。
     if (IsHarvestingTooMuch()) {
         IsHarvestingTiberium = false;
         IsDumpingTiberium = true;
         return;
     }
 
-    // Extract tiberium from the current cell.
-    CoordStruct currentPos = GetCoords();
-    CellStruct cellPos = Math::CoordToCell(currentPos);
+    // 定位矿格：脚下优先，否则就近找一格。
+    CellStruct cell = Math::CoordToCell(GetCoords());
+    CellClass* pCell = MapClass::Instance->GetCellAt(cell);
+    if (pCell == nullptr || !pCell->IsTiberium())
+    {
+        CellStruct oreCell;
+        if (!Find_Ore(oreCell))
+            return;
+        cell = oreCell;
+        pCell = MapClass::Instance->GetCellAt(cell);
+        if (pCell == nullptr)
+            return;
+    }
 
-    // The harvest rate determines how much tiberium is gathered per cycle.
-    int32 amount = HarvestRate;
-    if (amount <= 0) amount = HARVEST_RATE_DEFAULT;
+    const int32 available = pCell->Get_Tiberium_Value();
+    if (available <= 0)
+        return;
 
-    HarvestAmount += amount;
-    TotalTiberiumValue += amount;
+    const int32 capacity = (Type->Storage > 0) ? Type->Storage : HARVEST_CAPACITY_DEFAULT;
+    int32 take = capacity - HarvestAmount;
+    if (take <= 0)
+    {
+        IsHarvestingTiberium = false;
+        IsDumpingTiberium = true;
+        return;
+    }
+    if (take > available)
+        take = available;
 
-    // When full, stop harvesting and start heading to a refinery.
-    if (IsHarvestingTooMuch()) {
+    // 扣矿。矿格的 TiberiumValue 本身就是信用点价值（CellClass_TiberiumInCell
+    //   = Value * (stage+1)），所以 take 直接入舱、不再乘单价。
+    const int32 oreType = pCell->Get_Tiberium_Type();
+    pCell->Set_Tiberium(oreType, available - take);
+
+    // 入舱。
+    HarvestAmount += take;
+    TotalTiberiumValue += take;
+    IsHarvestingTiberium = true;
+
+    SetSequence(Sequence::Harvest);
+
+    if (HarvestAmount >= capacity)
+    {
         IsHarvestingTiberium = false;
         IsDumpingTiberium = true;
     }
@@ -1924,27 +1966,27 @@ void UnitClass::TakeDamage(int32 damage, TechnoClass* pSource, WarheadTypeClass*
     // Iron curtained / force shielded units take no damage.
     if (IronCurtainTimer > 0 || ForceShieldTimer > 0) return;
 
-    // Apply armor reduction.
-    int32 armor = GetArmor();
-    int32 actualDamage = damage;
-    if (armor > 0) {
-        actualDamage = damage * 100 / (100 + armor);
-    }
+    // ★ 唯一结算：转调 TechnoClass::TakeDamage_Impl（护甲除法 → 距离插值 →
+    //   Verses → 建筑保底 → 击杀封顶 → 死亡）。旧实现自己算
+    //   `damage*100/(100+armor)`，既不乘 Verses 也与另外两型不一致 ——
+    //   同一发炮弹打载具和打建筑掉的血不一样。
+    int32 finalDamage = 0;
+    const bool wasAlive = (Health > 0);
+    const bool died = TakeDamage_Impl(damage, pSource, pWarhead, &finalDamage,
+                                      false, 0);
 
-    Health -= actualDamage;
-    if (Health < 0) Health = 0;
+    // 受伤后的血条四态（绿/黄/红/死）只更新一次。
+    UpdateDamageState();
 
-    // If the unit is on fire, take additional damage.
-    if (FireDamageTimer > 0 && pWarhead) {
-        FireDamageTimer += actualDamage / 10;
-    }
+    // 原入口副作用：着火中的载具会加速烧毁（保留，改用实扣血量）。
+    if (finalDamage > 0 && FireDamageTimer > 0 && pWarhead != nullptr)
+        FireDamageTimer += finalDamage / 10;
 
-    // If health reaches zero, destroy the unit.
-    if (Health <= 0) {
+    // 原入口副作用：死亡时走 OnDestroyed（爆炸、掉箱、从 Array 摘除）。
+    //   基类 TakeDamage_Impl 已经调过 RegisterDestruction / Destroyed，
+    //   这里只补 Unit 层的死亡表现，不会重复扣血。
+    if (died && wasAlive)
         OnDestroyed();
-    }
-
-    (void)pSource; (void)pWarhead;
 }
 
 void UnitClass::OnDestroyed()
@@ -3921,6 +3963,14 @@ bool UnitClass::AutoCrushSomething()
     //  asm: TechnoClass_ReceiveDamage(pFoot, &health, 0, nullptr, 0, 0, 0, nullptr)
     int32 crushDamage = pFoot->Health;
     pFoot->ReceiveDamage(&crushDamage, 0, nullptr, 0, 0, 0, nullptr);
+
+    // 观测探针（OPENYR_MOVE_DBG）：自动碾压命中。
+    static const bool s_crushDbg = (std::getenv("OPENYR_MOVE_DBG") != nullptr);
+    if (s_crushDbg)
+        std::fprintf(stderr, "[CRUSH] frame=%d self=%p victim=%p dmg=%d\n",
+                     static_cast<int>(Game::GetCurrentFrame()),
+                     static_cast<void*>(this), static_cast<void*>(pFoot),
+                     crushDamage);
     return true;
 }
 
@@ -4071,6 +4121,42 @@ void UnitClass::Update()
     const int32 frame = Game::GetCurrentFrame();
     RulesClass* pRules = RulesClass::Instance;
 
+    // ---- 段 D0：展开命令（Mission::Deploy = 32）------------------------
+    //   Mission::Deploy 是脚本级伪任务（值 32），不在 ExecuteMission 的 32 路
+    //   表（0..31）里，落到 default 就是 Mission_Sleep —— 于是"部署"命令只把
+    //   CurrentMission 改成一个没有处理器的值，MCV 永远不展开。原版
+    //   DeployCommandClass 是直接调单位的展开入口：DeploysInto 型走
+    //   Try_To_Deploy，简单展开型走 ToggleDeployState。
+    if (GetMission() == Mission::Deploy)
+    {
+        // 移动中不消费：停下后再展开（与原版"停下才允许展开"一致）。
+        if (!IsMoving())
+        {
+            // 观测探针（OPENYR_MOVE_DBG）：展开命令被消费。
+            static const bool s_depDbg = (std::getenv("OPENYR_MOVE_DBG") != nullptr);
+            if (s_depDbg)
+                std::fprintf(stderr, "[DEPLY] frame=%d self=%p into=%s\n",
+                             static_cast<int>(frame), static_cast<void*>(this),
+                             (Type != nullptr && Type->DeploysInto != nullptr
+                              && Type->DeploysInto->ID[0] != '\0')
+                                 ? Type->DeploysInto->ID : "-");
+
+            if (Type != nullptr && Type->DeploysInto != nullptr)
+            {
+                if (TryToDeploy())
+                {
+                    SetMission(Mission::Stop);
+                    return;                 // 已变成建筑（本体已 limbo）
+                }
+            }
+            else
+            {
+                ToggleDeployState();
+                SetMission(Mission::Stop);
+            }
+        }
+    }
+
     // ---- 段 A：失能载具的残烟 ------------------------------------------
     if (IsDeactivated() && (frame % 30) == 0)
     {
@@ -4203,6 +4289,15 @@ void UnitClass::Update()
             APCCloseDoor();
     }
 
+    // ---- 段 I2：行进中自动碾压 ------------------------------------------
+    //   asm: UnitClass_Update → UnitClass_AutoCrushSomething（asm:1697415）。
+    //   能碾的单位（Type->Crusher）在移动途中贴到可碾的步兵时无需下令就压过去。
+    if (!IsInLimbo && Type != nullptr && Type->Crusher
+        && (frame & 3) == 0 && Is_Moving())
+    {
+        AutoCrushSomething();
+    }
+
     if (unknown_81C > 0)
         --unknown_81C;
 
@@ -4288,6 +4383,7 @@ void UnitClass::Update()
         if (pHere != nullptr && pHere->IsTiberium()
             && pHere->Get_Tiberium_Value() > 0)
         {
+            EnterTiberiumField();
             Harvest();
         }
         else if (!Is_Moving())
@@ -4611,6 +4707,9 @@ int32 UnitClass::Mission_Harvest()
     CellClass* pCell = MapClass::Instance->GetCellAt(here);
     if (pCell != nullptr && pCell->IsTiberium() && pCell->Get_Tiberium_Value() > 0)
     {
+        // 抵达矿格：进入采集态（原版 case 0 置 IsHarvesting=1 并落采集序列），
+        //   再采集一步。
+        EnterTiberiumField();
         if (Harvest())
         {
             // 装满后立刻转卸矿，避免在矿上多停一帧。
@@ -4853,78 +4952,14 @@ int32 UnitClass::Mission_Capture()
 // ----------------------------------------------------------------------------
 bool UnitClass::Harvest()
 {
-    if (Type == nullptr || (!Type->Harvester && !Type->Weeder))
+    if (!CanHarvest())
         return false;
 
-    if (MapClass::Instance == nullptr)
-        return false;
-
-    // 已经满了：不再采，转去卸。
-    if (IsHarvestingTooMuch())
-    {
-        IsHarvestingTiberium = false;
-        IsDumpingTiberium = true;
-        return false;
-    }
-
-    CellStruct cell = Math::CoordToCell(GetCoords());
-    CellClass* pCell = MapClass::Instance->GetCellAt(cell);
-
-    if (pCell == nullptr || !pCell->IsTiberium())
-    {
-        CellStruct oreCell;
-        if (!Find_Ore(oreCell))
-            return false;
-
-        cell = oreCell;
-        pCell = MapClass::Instance->GetCellAt(cell);
-        if (pCell == nullptr)
-            return false;
-    }
-
-    const int32 available = pCell->Get_Tiberium_Value();
-    if (available <= 0)
-        return false;
-
-    const int32 capacity = (Type->Storage > 0) ? Type->Storage : HARVEST_CAPACITY_DEFAULT;
-    int32 take = capacity - HarvestAmount;
-    if (take <= 0)
-    {
-        IsHarvestingTiberium = false;
-        IsDumpingTiberium = true;
-        return false;
-    }
-    if (take > available)
-        take = available;
-
-    // 扣矿。
-    //   ★ 单价必须在扣矿**之前**取：Get_Ore_Value 优先读该格的 TiberiumValue，
-    //   如果这一采正好把格子采空（left == 0），扣完再取就只剩兜底价 10，
-    //   不同矿种全被算成一个价（实测每单位恒定 10 信用点）。
-    const int32 oreType  = pCell->Get_Tiberium_Type();
-    const int32 unitValue = Get_Ore_Value(cell);
-    const int32 left = available - take;
-    pCell->Set_Tiberium(oreType, left);
-
-    // 入舱。
-    //   ★ 不要再乘矿种单价：CellClass_TiberiumInCell 的定义是
-    //   `Value * (stage + 1)`，也就是说格里的"矿量"本身已经是信用点价值，
-    //   矿车取的 take 就是这个价值。再乘一次 25 会让一车矿卖出 9000 块
-    //   （实测 AI 资金 3000 帧内涨到 130 万）。
-    (void)unitValue;
-    HarvestAmount += take;
-    TotalTiberiumValue += take;
-    IsHarvestingTiberium = true;
-
-    SetSequence(Sequence::Harvest);
-
-    if (HarvestAmount >= capacity)
-    {
-        IsHarvestingTiberium = false;
-        IsDumpingTiberium = true;
-    }
-
-    return true;
+    // 单步开采的实体在 HarvestTiberium（原版 UnitClass_Harvesting）。
+    //   这里只负责"这一步有没有真的采到东西"的布尔回报，供任务步判断。
+    const int32 before = HarvestAmount;
+    HarvestTiberium();
+    return HarvestAmount > before;
 }
 
 // ----------------------------------------------------------------------------

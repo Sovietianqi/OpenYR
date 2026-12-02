@@ -62,4 +62,13 @@ constexpr int32 TileShapeTableSize = 8192;
 SHPStruct* Tile_Shape_For(int32 tileType);
 void Set_Tile_Shape(int32 tileType, SHPStruct* pShape);
 
+// 程序化地形开关。
+//
+// 装载器在"没有真实 theater 素材"时会打开它：此时 Tile_Shape_For 一律返回
+// nullptr，绘制层改走等距菱形降级（按 LandType 上色）。判断依据在
+// Game/WinMain.cpp 的 Load_Theater_Tilesets —— 零售版一个剧场有几十个
+// tile set，只有 1 个就说明拿到的是测试占位（clear01.tem 之类）。
+void Set_Procedural_Terrain(bool enabled);
+bool Is_Procedural_Terrain();
+
 }  // namespace TileArt

@@ -2384,9 +2384,17 @@ void CellClass::Smth0()
 //
 //  Sets the shroud flag bits 0x18 on +0x12C and, while the gap counter is
 //  still positive, tags 0x20 onto the flag word at +0x140.
+//
+//  原版 +0x12C 只此一个字。本工程把它拆成了两份等价存储：
+//    AltFlags（AltCellFlags 强类型，位与 asm 一一对应）
+//    Field_12C（MapClass::IsVisible / TacticalClass::GetCellFlags 直接读的原始字）
+//  0x18 正是 AltCellFlags::Mapped | AltCellFlags::NoFog，所以两份都要落：
+//  只写 Field_12C 的话，所有走 HasAltFlag() 的消费者（TacticalClass::
+//  RegisterCellAsVisible、TechnoClass::Unlimbo 的 NoFog 判定）看不到这次标记。
 void CellClass::Smth2()
 {
     Field_12C |= 0x18u;
+    AltFlags = AltFlags | AltCellFlags::Mapped | AltCellFlags::NoFog;
 
     if (GapsCoveringCell > 0)
         Field_140 |= 0x20u;

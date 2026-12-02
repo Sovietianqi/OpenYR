@@ -124,7 +124,11 @@ public:
     // ========================================================================
     void SetAlpha(uint8 /*alpha*/) {}
     void PlaySoundEffect(int32 /*soundId*/) {}
-    void TakeDamage(int32 /*damage*/, ObjectClass* /*source*/, WarheadTypeClass* /*warhead*/) {}
+    // ★ 这里原先有一个**非虚**的 `void TakeDamage(int32, ObjectClass*, WarheadTypeClass*) {}`。
+    //   C++ 的名字隐藏规则让它遮住了 TechnoClass 的同名虚函数：凡是持有
+    //   `UnitClass*` / `FootClass*` 静态类型的调用点，都会命中这个空函数而不是
+    //   虚表里的真实现，于是伤害静默丢失。删除不改变对象布局（非虚函数不占
+    //   虚表、不占实例），只是把名字解析交还给基类。
 
     // ========================================================================
     // CRC (declared later, next to the other foot-layer overrides)

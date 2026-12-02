@@ -138,8 +138,14 @@ public:
     // 进入是队伍投产的两个入口。
     // ------------------------------------------------------------------------
     static TeamTypeClass* FindByString(const char* pID);
-    static TeamTypeClass* FindWaypoint(int32 waypoint);
-    static TeamTypeClass* FindTransportWaypoint(int32 waypoint);
+
+    // asm 0x6F18B0 / 0x6F18E0：把本类型登记的航点解析成格子写进 *fallback
+    // 并返回该指针；航点为 -1（未挂钩）时原样保留调用方给的 fallback。
+    //   TeamClass_SearchForRecruit 用前者做集结点（asm 1531261），
+    //   TeamTypeClass_CreateInstance 在 UseTransportOrigin 时用后者定投送点
+    //   （asm 1252156）。
+    CellStruct* FindWaypoint(CellStruct* fallback) const;
+    CellStruct* FindTransportWaypoint(CellStruct* fallback) const;
     void SetAllFlashing(bool flash);
     void CreateMembers();
     void ChronoIn();

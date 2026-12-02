@@ -70,29 +70,6 @@ bool IsProtectedByIronCurtain(TechnoClass* pTarget, WarheadTypeClass* pWarhead)
 }
 
 // ----------------------------------------------------------------------------
-// IsProneTechno
-//
-// Returns true when the target is prone (infantry that has dropped to the
-// ground). Prone infantry take reduced damage according to the warhead's
-// ProneDamage multiplier. Foot-class units track their sequence; the prone
-// state maps to Sequence::Prone.
-// ----------------------------------------------------------------------------
-bool IsProneTechno(TechnoClass* pTarget)
-{
-    if (!pTarget)
-        return false;
-
-    AbstractType kind = pTarget->WhatAmI();
-    if (kind != AbstractType::Infantry)
-        return false;
-
-    FootClass* foot = static_cast<FootClass*>(pTarget);
-    return foot->GetSequence() == Sequence::Prone ||
-           foot->GetSequence() == Sequence::Crawl ||
-           foot->GetSequence() == Sequence::FireProne;
-}
-
-// ----------------------------------------------------------------------------
 // HousesAreFriendly
 //
 // Returns true when the source and target houses are allied. Used to short
@@ -271,21 +248,13 @@ void DamageArea::ApplyToTechno(TechnoClass* pTarget, int32 damage, TechnoClass* 
         return;
     }
 
-    // Resolve the armor type and look up the warhead's versus multiplier.
-    int32 armorType = ArmorForTechno(pTarget);
-    float verse = pWarhead->GetVersus(armorType);
-    int32 finalDamage = (int32)(damage * verse);
+    // ★ 这里**不预乘 Verses，也不预乘 ProneDamage**。
+    //   TakeDamage → ReceiveDamage → TakeDamage_Impl → DamageFormula::Resolve
+    //   已经把 (护甲 ÷ → 距离插值 → Verses → ProneDamage → 保底 → 封顶)
+    //   完整算过一次。原先两处各乘一遍：Verses=50% 的弹片实际只打出 25%
+    //   （直击双缩放同一错误），匍匐步兵也会被连减两次。
+    int32 finalDamage = damage;
 
-    // Apply the prone-damage multiplier for infantry that are prone. Prone
-    // infantry take a fraction of the damage defined by the warhead.
-    if (IsProneTechno(pTarget)) {
-        float proneMult = pWarhead->GetProneDamage();
-        finalDamage = (int32)(finalDamage * proneMult);
-    }
-
-    // Always deal at least 1 point so the hit registers even against heavy
-    // armor, unless the versus multiplier is exactly zero (immune armor).
-    if (verse > 0.0f && finalDamage < 1) finalDamage = 1;
     if (finalDamage <= 0) return;
 
     pTarget->TakeDamage(finalDamage, pSource, pWarhead);

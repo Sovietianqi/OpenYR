@@ -350,8 +350,8 @@ public:
     // defers to the house type's name.
     static const char* Name_From_Idx(int32 idxCountry, int32 fallback);
 
-    // Threat-node flag (asm HouseClass_AcquiredThreatNode 0x50EFFC).
-    void Acquired_Threat_Node() { HasThreatNode = true; }
+    // Threat-node flag (asm HouseClass_AcquiredThreatNode 0x50EFFC) —— 实现在
+    //   .cpp（无参置位），由 BuildingClass 落成 IsThreatRatingNode 建筑时调用。
 
     // ── IHouse accessors (asm: plain field loads through the IHouse face) ────
  // HouseClass_IHouse_PowerOutput (xxx): the house's total power
@@ -593,11 +593,19 @@ public:
                                  int32 vectorLength) const;
 
     // ========================================================================
-    // 根据游戏行为，可知 DoInfantrySelfHeal 与 DoUnitsSelfHeal 按帧给本阵营
-    //  的步兵 / 载具补血，前提是阵营已挂上对应的自愈加成。
+    // asm: char __thiscall HouseClass_DoInfantrySelfHeal(HouseClass *this)
+    //      asm: char __thiscall HouseClass_DoUnitsSelfHeal(HouseClass *this)
+    //
+    //   两者都只有 6 条指令：`mov edx,[ecx+164h] / test / setnle al / retn`
+    //   （另一入口读 +168h）。语义是**查询本阵营有没有对应的自愈加成**，
+    //   不是"给全阵营补血" —— 真正的补血由 TechnoClass::Update 按单位逐帧
+    //   就地做（见 Abstract/TechnoClass.cpp 的 SelfHeal 段）。早先的实现把
+    //   它写成了遍历 OwnedInfantry/OwnedUnits 回血，若被逐单位调用会导致
+    //   "N 个单位 × 每帧一次全员回血"的雪崩，所以一直没人接；本轮按 asm
+    //   改回布尔门。
     // ========================================================================
-    void DoInfantrySelfHeal();
-    void DoUnitsSelfHeal();
+    bool DoInfantrySelfHeal() const;
+    bool DoUnitsSelfHeal() const;
 
     // ========================================================================
     // 根据游戏行为，可知 SendSpyPlane 派出一架侦察机前往目标格（需雷达在线
@@ -792,8 +800,8 @@ public:
     //   asm 返回 char：命中 1 且 *idxPath = 路线号、*idxWP = 节点号；
     //   未命中返回 0 且 *idxPath = -1、*idxWP = 0。
     bool GetPlanningWaypointProperties(const CellStruct& cell, int32* idxPath, uint8* idxWP);
-    void AcquiredThreatNode(const CellStruct& cell);
-    void Fire_PsyDom(const CellStruct& target);
+    void AcquiredThreatNode();
+    void Fire_PsyDom(int32 a3);
     // asm: HouseClass_TryFindEligibleAITriggers (0x6F0AF2, retn 4)
     //   int __fastcall(VectorPtrAITeamTypeClass *resultVector, HouseClass *Owner, int arg)
     //   pResult 为 null 时只返回"是否命中"；非空时把选中触发器的

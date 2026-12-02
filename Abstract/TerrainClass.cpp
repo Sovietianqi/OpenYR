@@ -309,7 +309,9 @@ int32 TerrainClass::ReceiveDamage(int32* pDamage, int32 typeSource,
         return 0;
 
     // asm: mov cl,[eax+WarheadTypeClass.Wood] / test cl,cl / jz -> retn
-    if (!pWarhead->Wood)
+    //   Wood 判据走 WarheadTypeClass::IsWoodDestroyerWeapon（同一字段的取数入口，
+    //   由 INI 的 Wood= 装载），这是"这一发能不能砍树/打地形"的总闸。
+    if (!pWarhead->IsWoodDestroyerWeapon())
         return 0;
 
     // asm: mov dl,[ecx+Immune] / test dl,dl / jnz -> retn

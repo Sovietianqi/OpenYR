@@ -124,6 +124,21 @@ public:
     virtual int32 Mission_Enter() override;
     virtual int32 Mission_Unload() override;
     virtual int32 Mission_Capture() override;
+    // ------------------------------------------------------------------------
+    // 剩下五个飞机任务槽：Patrol(25) / AreaGuard(11) / ParaDropApproach(26) /
+    //   ParaDropOverfly(27) / SpyPlaneApproach(30) / SpyPlaneOverfly(31)。
+    //   这六个槽位在 MissionClass 里已是虚函数（MissionClass.h:143/158-163），
+    //   这里只做覆写 —— 不新增虚槽，虚表布局不变。
+    //   Mi_* 实现早就写好了，此前没接进虚表，ExecuteMission 的分派表
+    //   （MissionClass.cpp:875）落到基类 `mov eax,1C2h` 空实现，飞机因此
+    //   永远不巡逻、不空投、不侦察。
+    // ------------------------------------------------------------------------
+    virtual int32 Mission_Patrol() override;
+    virtual int32 Mission_AreaGuard() override;
+    virtual int32 Mission_ParaDropApproach() override;
+    virtual int32 Mission_ParaDropOverfly() override;
+    virtual int32 Mission_SpyPlaneApproach() override;
+    virtual int32 Mission_SpyPlaneOverfly() override;
 
     // ------------------------------------------------------------------------
     // asm: __thiscall AircraftClass_UpdateTurret(AircraftClass *this,

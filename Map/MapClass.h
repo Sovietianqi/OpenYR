@@ -8,6 +8,7 @@
 #include <Math/Rectangle.h>
 #include <Map/CellClass.h>
 #include <Map/CrateClass.h>
+#include <Map/Pathfinding.h>
 
 class CRCEngine;
 class IStream;
@@ -407,6 +408,50 @@ public:
     // Bridge
     bool IsBridgeCell(const CellStruct& cell) const;
     bool IsBridgeDestroyed(const CellStruct& cell) const;
+
+    // ========================================================================
+    // 逐格 A*（实现在 Map/Pathfinding.h，MapClass 只提供地形适配器）
+    //
+    //   start/end 为格坐标；zone 决定可通行判据（PassableFor），speedType
+    //   决定查 [LandCharacteristics] 的哪一列（-1 时按 zone 推：水面 Float、
+    //   两栖 Amphibious、其余 Track）。代价 = 地形 Speed 的倒数，Speed 越高
+    //   每格代价越低；被单位占住的中间格另加占用惩罚。
+    //
+    //   完全封死（起点/终点被墙围住、或终点不可通行）返回 false 且 outPath
+    //   为空 —— 内部闭合集保证搜索必然终止，不会死循环。
+    // ========================================================================
+    bool Find_Path(const CellStruct& start, const CellStruct& end, MovementZone zone,
+                   DynamicVectorClass<CellStruct>& outPath) const;
+
+    bool Find_Path(const CellStruct& start, const CellStruct& end, MovementZone zone,
+                   Pathfind::Result& outResult, int32 unitId = -1,
+                   int32 speedType = -1) const;
+
+    // ========================================================================
+    // 格子预约 —— 多单位同帧发往同一格时的"先到先得"落点表。
+    //
+    //   原版靠 FootClass/NavCom 侧的占用判定互斥；本树没有独立预约结构，
+    //   这里做成 MapClass.cpp 内的文件级旁路表（MapClass 布局有 0x456C 的
+    //   镜像约束，不能加成员）。unitId 由调用方给（Drive 用移动器的稳定
+    //   编号）。同一格只允许一个 id 持有，重复预约幂等。
+    // ========================================================================
+    bool  Try_Reserve_Cell(const CellStruct& cell, int32 unitId);
+    void  Release_Cell_Reservation(const CellStruct& cell, int32 unitId);
+    void  Release_All_Cell_Reservations(int32 unitId);
+    int32 Get_Cell_Reservation_Holder(const CellStruct& cell) const;
+    void  Clear_Cell_Reservations();
+
+    // ========================================================================
+    // Path_Needs_Repath —— 移动器"前方下一格是否已失效"的判定入口。
+    //
+    //   Pathfind::PathFollower::NeedsRepath 要一个 Grid 适配器，而地形/zone
+    //   适配器 MapPathGrid 是 MapClass.cpp 里的文件级类，移动器看不到。这个
+    //   包装把适配器搭好后转调，使"地形变墙 / 目标格被别人预约"这条判据只
+    //   有一份实现（原先 DriveLocomotionClass::Update_Path_Following 内联了
+    //   一份等价逻辑）。
+    // ========================================================================
+    bool Path_Needs_Repath(const Pathfind::PathFollower& path, int32 unitId,
+                           int32 speedType, MovementZone zone) const;
 
     // Damage
     void ApplyDamageArea(const DamageArea& area);

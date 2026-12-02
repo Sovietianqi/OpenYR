@@ -1,4 +1,5 @@
 #include "DiskLaserClass.h"
+#include "SpecialEffects.h"
 #include "../Map/MapClass.h"
 #include "../Scenario/ScenarioClass.h"
 #include "../Houses/HouseClass.h"
@@ -387,6 +388,17 @@ void DiskLaserManagerClass::UpdateAllLasers() {
             Lasers[i]->Update();
         }
     }
+
+    // ── Special/ 的逐帧泵 ────────────────────────────────────────────────
+    // LogicClass_Update 第 8 段（Game/LogicClass.cpp:261）无条件调用
+    // DiskLaserManagerClass::GetInstance()->UpdateAllLasers()，
+    // 这是 LogicClass 每帧唯一必然到达的 Special/ 入口（GetInstance 首次即
+    // new，不会返回 null）。超武实例的懒创建/建筑对齐挂在这里。
+    // 注意：充能推进不在这里 —— 那条链是
+    //   LogicClass_Update 第 22 段 → HouseClass::Update → UpdateSWs →
+    //   SuperClass::Update → AI，每帧已经跑一次，重复推进会让充能翻倍。
+    // 若主控把逐帧泵搬到 LogicClass_Update 正式位置，删掉这一行即可。
+    SpecialEffects_PerFrameTick();
 }
 
 void DiskLaserManagerClass::RenderAllEffects(BlitterClass* blitter, DSurface* surface) {

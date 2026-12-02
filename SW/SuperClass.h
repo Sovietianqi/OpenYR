@@ -253,6 +253,14 @@ public:
     // Static utility methods
     static void UpdateAll();
     static void RemoveAll();
+
+    // 让每个阵营的超武实例与其"建成在线的超武建筑"对齐。
+    //
+    // 首次调用时为每个阵营懒建 `HouseClass::SuperWeapons`（每种超武一个实例，
+    // 默认处于"未启用/Donated=false"的休眠态），之后按建筑启用对应实例。
+    // 充能本身不在这里推进：既有链 HouseClass::Update → UpdateSWs →
+    // SuperClass::Update → AI 每帧已经在跑（见 audits/wp-D-超武特殊武器.md）。
+    static void Sync_House_SuperWeapons();
     static SuperClass* FindByOwner(HouseClass* pOwner, SuperWeaponType swType);
     static int32 GetReadyCount(HouseClass* pOwner);
 

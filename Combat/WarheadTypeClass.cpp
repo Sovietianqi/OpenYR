@@ -61,7 +61,9 @@ WarheadTypeClass::WarheadTypeClass(const char* pID) noexcept
     : AbstractTypeClass(pID), ArrayIndex(-1), IsWallDestroyer(false),
       IsWoodDestroyer(false), IsWallAbsoluteDestroyer(false),
       IsTiberiumDestroyer(false), IsOreDestroyer(false),
-      ProneDamage(0.0f), InfDeath(0), CellSpread(0.0f),
+      // asm:1751413/1751415 拼出的双精度常量是 1.0 —— 0 会让"趴下的
+      //   单位吃 0 伤害"，即卧倒＝无敌。
+      ProneDamage(1.0f), InfDeath(0), CellSpread(0.0f),
       PercentAtMax(1.0f), IsSparky(false), IsFire(false), IsSmoke(false),
       IsGas(false), IsLocomotor(false), IsSonic(false),
       IsRadiation(false), IsPsychic(false), IsMechanical(false),
@@ -490,10 +492,12 @@ bool WarheadTypeClass::LoadFromINI(CCINIClass* pINI) {
     snprintf(sectionName, sizeof(sectionName), "%s", this->ID);
     if (!pINI->SectionExists(sectionName)) return false;
 
-    IsWallDestroyer = pINI->ReadInteger(sectionName, "Wall", 0) > 0;
-    IsWoodDestroyer = pINI->ReadInteger(sectionName, "Wood", 0) > 0;
+    // asm 用的是 INIClass_GetBool（认 yes/no/true/false/1/0）。
+    //   ReadInteger 走 atoi，"Wall=yes" 会得 0 —— 围墙变成打不烂。
+    IsWallDestroyer = pINI->ReadBool(sectionName, "Wall", false);
+    IsWoodDestroyer = pINI->ReadBool(sectionName, "Wood", false);
     IsWallAbsoluteDestroyer = pINI->ReadBool(sectionName, "WallAbsoluteDestroyer", IsWallAbsoluteDestroyer);
-    IsTiberiumDestroyer = pINI->ReadInteger(sectionName, "Tiberium", 0) > 0;
+    IsTiberiumDestroyer = pINI->ReadBool(sectionName, "Tiberium", false);
     IsSparky = pINI->ReadBool(sectionName, "Sparky", IsSparky);
     IsFire = pINI->ReadBool(sectionName, "Fire", IsFire);
     IsSmoke = pINI->ReadBool(sectionName, "Smoke", IsSmoke);

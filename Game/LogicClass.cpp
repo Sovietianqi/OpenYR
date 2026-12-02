@@ -8,6 +8,7 @@
 #include <AI/TriggerClass.h>
 #include <AI/TeamClass.h>
 #include <AI/TeamTypeClass.h>
+#include <AI/ScriptClass.h>
 #include <AI/AITeamClass.h>
 #include <Combat/BombClass.h>
 #include <Houses/FactoryClass.h>
@@ -185,7 +186,8 @@ void LogicClass_Update()
                     TeamClass* pT = (*TeamClass::Array)[i];
                     if (pT == nullptr) continue;
                     std::fprintf(stderr,
-                        "  [TEAMDBG]   t%d name=%s members=%d miss=%d m=%d counts=%d,%d,%d,%d,%d,%d\n",
+                        "  [TEAMDBG]   t%d name=%s members=%d miss=%d m=%d counts=%d,%d,%d,%d,%d,%d"
+                        " script=%p line=%d action=%d act=%d itgt=%p prev=%p\n",
                         (int)i,
                         (pT->Type ? pT->Type->ID : "?"),
                         (int)pT->Members.Count,
@@ -193,7 +195,13 @@ void LogicClass_Update()
                         (int)pT->CurrentMission,
                         (int)pT->TeamCounts[0], (int)pT->TeamCounts[1],
                         (int)pT->TeamCounts[2], (int)pT->TeamCounts[3],
-                        (int)pT->TeamCounts[4], (int)pT->TeamCounts[5]);
+                        (int)pT->TeamCounts[4], (int)pT->TeamCounts[5],
+                        static_cast<void*>(pT->Script),
+                        (pT->Script != nullptr) ? (int)pT->Script->GetLine() : -1,
+                        (pT->Script != nullptr) ? (int)pT->Script->GetAction() : -1,
+                        (pT->Script != nullptr && pT->Script->IsActive()) ? 1 : 0,
+                        static_cast<void*>(pT->ITarget),
+                        static_cast<void*>(pT->PrevTarget));
                 }
                 {
                     for (int32 h = 0; h < HouseClass::ArrayCount; ++h) {

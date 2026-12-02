@@ -13,6 +13,7 @@
 #include "../Houses/HouseTypeClass.h"
 #include "../Game/Game.h"
 #include "../Game/GameInit.h"
+#include "../Scenario/ScenarioClass.h"
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -714,28 +715,37 @@ TeamTypeClass* TeamTypeClass::FindByString(const char* pID)
     return Find(pID);
 }
 
-TeamTypeClass* TeamTypeClass::FindWaypoint(int32 waypoint)
+// ------------------------------------------------------------------------
+// asm: wXY *__thiscall TeamTypeClass_FindWaypoint(AITeamTypeClass *this,
+//          MapCellClass *fallback_)                        (asm:0x6F18B0)
+//   Waypoint == -1  -> 不覆盖 fallback（原版写全局默认格 dword_B0E9C8；
+//                     本树由调用方预填 fallback，语义等价于"沿用现址"）。
+//   否则 Scenario_GetWaypointCoords(Waypoint) 写进 *fallback。
+// ------------------------------------------------------------------------
+CellStruct* TeamTypeClass::FindWaypoint(CellStruct* fallback) const
 {
-    if (!Array)
+    if (fallback == nullptr)
         return nullptr;
-    for (int32 i = 0; i < Array->Count; ++i) {
-        TeamTypeClass* pType = Array->Items[i];
-        if (pType && pType->Waypoint == waypoint)
-            return pType;
-    }
-    return nullptr;
+    if (Waypoint == -1 || ScenarioClass::Instance == nullptr)
+        return fallback;
+
+    *fallback = ScenarioClass::Instance->GetWaypointCoords(Waypoint);
+    return fallback;
 }
 
-TeamTypeClass* TeamTypeClass::FindTransportWaypoint(int32 waypoint)
+// ------------------------------------------------------------------------
+// asm: TeamTypeClass_FindTransportWaypoint (asm:0x6F18E0) —— 同构，取
+//   TransportWaypoint（+0xD8）。CreateInstance 的 UseTransportOrigin 分支用它。
+// ------------------------------------------------------------------------
+CellStruct* TeamTypeClass::FindTransportWaypoint(CellStruct* fallback) const
 {
-    if (!Array)
+    if (fallback == nullptr)
         return nullptr;
-    for (int32 i = 0; i < Array->Count; ++i) {
-        TeamTypeClass* pType = Array->Items[i];
-        if (pType && pType->TransportWaypoint == waypoint)
-            return pType;
-    }
-    return nullptr;
+    if (TransportWaypoint == -1 || ScenarioClass::Instance == nullptr)
+        return fallback;
+
+    *fallback = ScenarioClass::Instance->GetWaypointCoords(TransportWaypoint);
+    return fallback;
 }
 
 void TeamTypeClass::SetAllFlashing(bool flash)

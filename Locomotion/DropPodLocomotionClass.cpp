@@ -105,19 +105,19 @@ void DropPodLocomotionClass::Do_Turn(DirStruct coord)
 
 // ============================================================================
 // Process - Main drop pod movement loop. Handles descent and impact.
+//
+// asm: 空投舱的逐帧入口只有一个 —— DropPodLocomotionClass_ILocomotion_Update
+//   (0x4B5B20)，下坠、触地判定、灰尘、卸兵、撤场全在这一个 proc 里。
+//   FootClass::AI 每帧 call [loco.vt+0x40]（== Process），所以 Process 必须
+//   转调同一个状态步；否则两处各写一份就会有一份永远走不到。
+//   本工程把那段拆成 ProcessDescent（下坠）与 ProcessImpact（触地后计时收尾），
+//   选择逻辑集中在 ILocomotion_Update 里，Process 只做转发 + 返回"仍在空投中"。
 // ============================================================================
 
 bool DropPodLocomotionClass::Process()
 {
-    if (!IsDropping) {
-        return false;
-    }
-
-    if (HasImpacted) {
-        return ProcessImpact();
-    }
-
-    return ProcessDescent();
+    ILocomotion_Update();
+    return IsDropping;
 }
 
 // ============================================================================
@@ -148,8 +148,10 @@ bool DropPodLocomotionClass::ProcessDescent()
     int32 groundZ = MapClass::Instance->GetGroundHeight(ImpactPoint);
     if (CurrentHeight <= groundZ) {
         CurrentHeight = groundZ;
-        CurrentCoord.Z = groundZ;
-        HasImpacted = true;
+        // 触地吸附交给 Impact()（置 CurrentCoord = ImpactPoint、HasImpacted），
+        // 后面 OnImpact 再补伤害与卸兵 —— 原实现在这里内联了同样两行，
+        // 导致 Impact() 无人调用、成为孤立实现。
+        Impact();
         ImpactTimer.Start(ImpactDelay);
 
         OnImpact();
@@ -534,10 +536,22 @@ float DropPodLocomotionClass::GetDropProgress() const
 }
 void DropPodLocomotionClass::ILocomotion_Update()
 {
-    // 根据游戏行为，可知空投舱的每帧推进入口就是下坠状态机的一步：
-    // 下坠阶段报告完成即转入冲击处理。
-    if (HasImpacted)
+    // 根据游戏行为，可知空投舱的每帧推进入口就是下坠状态机的一步。
+    //
+    // 分工：下坠 → ProcessDescent（触地那帧调 Impact() 吸附并把 HasImpacted
+    // 置真、启动 ImpactTimer、跑 OnImpact 的伤害/卸兵）；触地之后 →
+    // ProcessImpact 逐帧收尾直到 ImpactTimer 到期。
+    // 原实现在这里写的是 `if (ProcessDescent()) Impact();`，会在触地当帧把
+    // ProcessDescent 已经摆好的落点再吸一次、并抢在计时器之前重复走触地流程；
+    // 而 Process() 里另有一份"HasImpacted → ProcessImpact"的选段。两处必须
+    // 保持一致，故统一到这一份选段，Process 只转调。
+    if (!IsDropping)
         return;
-    if (ProcessDescent())
-        Impact();
+
+    if (HasImpacted) {
+        ProcessImpact();
+        return;
+    }
+
+    ProcessDescent();
 }

@@ -39,6 +39,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 
 // -----------------------------------------------------------------------------
@@ -828,11 +829,17 @@ bool TriggerClass::FireActions(AbstractClass* pObject, CellStruct pos)
 void TriggerClass::GlobalUpdated(int32 idx)
 {
     if (Array == nullptr) return;
+    int32 rearmed = 0;
     for (int32 i = 0; i < Array->Count; ++i) {
         TriggerClass* pTrigger = Array->GetItem(i);
-        if (pTrigger != nullptr) {
-            pTrigger->CheckGlobals(idx);
+        if (pTrigger != nullptr && pTrigger->CheckGlobals(idx)) {
+            ++rearmed;
         }
+    }
+    static const bool s_Dbg = (std::getenv("OPENYR_TRIGDBG") != nullptr);
+    if (s_Dbg) {
+        std::fprintf(stderr, "[TRIGUPD] f=%d global=%d triggers=%d rearmed=%d\n",
+                     (int)Game::CurrentFrame, (int)idx, (int)Array->Count, (int)rearmed);
     }
 }
 
@@ -840,12 +847,19 @@ void TriggerClass::GlobalUpdated(int32 idx)
 void TriggerClass::LocalUpdated(int32 idx)
 {
     if (Array == nullptr) return;
+    int32 rearmed = 0;
     for (int32 i = 0; i < Array->Count; ++i) {
         TriggerClass* pTrigger = Array->GetItem(i);
-        if (pTrigger != nullptr) {
-            HouseClass* pHouse = HouseClass::Find_By_Index_No_MP(idx);
-            pTrigger->CheckLocals(pHouse);
+        if (pTrigger == nullptr) continue;
+        HouseClass* pHouse = HouseClass::Find_By_Index_No_MP(idx);
+        if (pTrigger->CheckLocals(pHouse)) {
+            ++rearmed;
         }
+    }
+    static const bool s_Dbg = (std::getenv("OPENYR_TRIGDBG") != nullptr);
+    if (s_Dbg) {
+        std::fprintf(stderr, "[TRIGUPD] f=%d local=%d triggers=%d rearmed=%d\n",
+                     (int)Game::CurrentFrame, (int)idx, (int)Array->Count, (int)rearmed);
     }
 }
 

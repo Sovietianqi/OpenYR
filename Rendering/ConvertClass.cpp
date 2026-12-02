@@ -11,6 +11,8 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
+#include <string>
+#include <unordered_map>
 
 // ============================================================================
 // Static member initialization
@@ -417,13 +419,10 @@ void ConvertClass::CreateFromFile(
     PaletteClass pal;
     bool loaded = false;
 
-    CCFileClass file(pFilename);
-    if (file.Exists() && file.Size() >= 768)
-    {
-        std::vector<uint8> raw(768);
-        if (file.Read(raw.data(), 768))
-            loaded = pal.Load_From_Data(raw.data(), 768, true);
-    }
+    // PaletteClass::Load_From_File 走 File_Open_Archive_Stream：
+    //   「MIX 注册表优先、磁盘兜底」，返回 stdio 流，读写路径与零售版一致。
+    //   早先这里是 Exists() 预判 + 未 Open 直接 Read()，MIX 路径必然拿不到。
+    loaded = pal.Load_From_File(pFilename);
 
     if (!loaded)
         return;                      // 无调色板文件：不建转换器，不造假色
@@ -936,19 +935,23 @@ ConvertClass* ConvertClass::LoadFromPaletteFile(const char* pName)
     if (pName == nullptr || pName[0] == '\0')
         return nullptr;
 
-    // asm: CCFileClass file(name) ; file.Is_Available(0)
-    //      buf = file.Read_File() ; test eax,eax / jz loc_5CB5C7
-    // 依赖 CCFileClass 读取链，此处按 asm 形状保留调用点。
+    // 同名校验走缓存：ConvertClass 每次构造都要铺 256 项 16bpp 表，
+    //   而绘制层会按类型/按帧反复取调色板，不做缓存会每帧重建一次。
+    //   失败同样缓存（nullptr），避免每帧重开一次 MIX。
+    static std::unordered_map<std::string, ConvertClass*> s_Cache;
 
-    // asm: loc_5CB5F8 —— 256 组 RGB，每分量 << 2（6bit -> 8bit）
-    //      mov [XXX_PAL_3.Colors.R[ecx+ecx*2]],bp / mov [...+2],bl
-    // XXX_PAL_3 是全局 0x300 字节缓冲；尚未落地 -> 留白。
+    const std::string key(pName);
+    auto it = s_Cache.find(key);
+    if (it != s_Cache.end())
+        return it->second;
 
-    // asm: push 188h / call new / test eax,eax / jz loc_5CB681
-    //      push 0 / push 1 / push DSurface_Primary
-    //      push offset XXX_PAL_3 / push offset XXX_PAL_3 / call ConvertClass
-    // ConvertClass 构造与 DSurface_Primary 对接待补 -> 留白。
-    return nullptr;
+    // 真正的读取与构造在 CreateFromFile（同文件，已按 CBFileClass → MIX
+    //   注册表 → 磁盘 的顺序取 768 字节 VGA 数据）。这里只补"按名缓存"。
+    BytePalette*  pPalette   = nullptr;
+    ConvertClass* pConvert   = nullptr;
+    CreateFromFile(pName, pPalette, pConvert);
+    s_Cache.emplace(key, pConvert);
+    return pConvert;
 }
 
 // ============================================================================

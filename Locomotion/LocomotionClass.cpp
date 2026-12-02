@@ -1350,6 +1350,14 @@ void LocomotionClass::ILocomotion_DrawPoint(Point2D& point)
 // ============================================================================
 LocomotionClass* LocomotionClass::CreateInstance(int32 clsid)
 {
+    // asm: LocomotionClass_CreateInstance 先按 CLSID 查表，表里没有 / 该类
+    //   在本工程尚未落地（Hover、Mech）时返回空。这条判定就是
+    //   LocomotionClass_AssureExists；此前它全树零引用，等于"支持哪些类"
+    //   的事实表没有任何人核对，两张表可以各自漂移。
+    if (!AssureExists(clsid)) {
+        return nullptr;
+    }
+
     switch (clsid) {
     case CLSIDs::Drive:    return new DriveLocomotionClass();
     case CLSIDs::Hover:    return nullptr;

@@ -42,8 +42,13 @@ file(GLOB_RECURSE GAMERECON_SOURCES CONFIGURE_DEPENDS
     "*.h"
 )
 
-# Never pull in files from the build directory itself.
+# Never pull in files from a build directory.
+#   注意：不能只用 ${CMAKE_BINARY_DIR} —— 源码树里可能同时存在 build/ 和
+#   build-asan/（见 tools/build_asan.sh），非当前构建目录里的 CMake 探针
+#   （build/CMakeFiles/3.28.3/CompilerIdCXX/CMakeCXXCompilerId.cpp）会被
+#   GLOB 扫进来，链接时报 multiple definition of `main'。
 list(FILTER GAMERECON_SOURCES EXCLUDE REGEX "${CMAKE_BINARY_DIR}/")
+list(FILTER GAMERECON_SOURCES EXCLUDE REGEX "${CMAKE_SOURCE_DIR}/build[^/]*/")
 
 # tools/ 下是独立的诊断/回归程序（各有自己的 main），不能编进 gamerecon。
 list(FILTER GAMERECON_SOURCES EXCLUDE REGEX "${CMAKE_SOURCE_DIR}/tools/")
@@ -64,6 +69,29 @@ elseif(PLATFORM_LINUX)
     target_link_libraries(gamerecon PRIVATE
         pthread dl
     )
+endif()
+
+# ---------------------------------------------------------------------------
+# SDL2 窗口后端（可选）
+#
+# ScreenOutput.cpp 里 SDL 分支整段受 OPENYR_HAVE_SDL2 保护：没有开发包时
+# 只剩 BMP 导出。原版是 DirectDraw 全屏窗口 + WndProc 收输入；SDL 后端是
+# 本工程的宿主替代，功能等价即可（同样的像素、同样的鼠标键盘语义）。
+# 探测失败不是错误——只是没有窗口，headless 回归仍可跑。
+# ---------------------------------------------------------------------------
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(SDL2 QUIET sdl2)
+endif()
+
+if(SDL2_FOUND)
+    message(STATUS "SDL2 found (${SDL2_VERSION}) — enabling window + input backend")
+    target_compile_definitions(gamerecon PRIVATE OPENYR_HAVE_SDL2=1)
+    target_include_directories(gamerecon PRIVATE ${SDL2_INCLUDE_DIRS})
+    target_link_libraries(gamerecon PRIVATE ${SDL2_LIBRARIES})
+    target_link_directories(gamerecon PRIVATE ${SDL2_LIBRARY_DIRS})
+else()
+    message(STATUS "SDL2 not found — window backend disabled (BMP dump only)")
 endif()
 
 # Output directory

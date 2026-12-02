@@ -22,6 +22,7 @@
 #include <AI/TagClass.h>
 #include <AI/TagTypeClass.h>
 #include <AI/TriggerTypeClass.h>
+#include <AI/TriggerClass.h>
 #include <Abstract/BuildingClass.h>
 #include <Abstract/TechnoClass.h>
 #include <Abstract/UnitClass.h>
@@ -310,8 +311,10 @@ void ScenarioClass::Init()
     IceTimer.Stop();
     AmbientTimer.Stop();
 
-    // Waypoints -> NullWaypoint.
-    ClearWaypoints();
+    // asm: ScenarioClass_InitMoreBuffers —— 航点表回 NullWaypoint、
+    //   运兵船清单清空。原先这里只有 ClearWaypoints 一行，
+    //   DropshipLoadout 从没在开局复位过。
+    InitMoreBuffers();
 
     IsGamePaused = false;
     EndOfGame = false;
@@ -356,6 +359,18 @@ void ScenarioClass::ClearClasses()
     AllowableUnits.Clear();
     AllowableUnitMaximums.Clear();
     DropshipUnitCounts.Clear();
+
+    // asm:685263 Scenario_ResetAllSuperWeapons 的唯一调用点就是
+    //   Scenario_ClearClasses+316h（asm:1325997，紧跟在 LightSourceClass_
+    //   DeleteAll 与 EMPulseClass_DeleteAll 之间）。原版在这里把 PsyDom /
+    //   LightningStorm / ChronoScreenEffect / 三张 vec_Anims_const 全部清空，
+    //   本树这几族全局尚未落位，落到 HouseClass 侧的同义复位
+    //   （逐房超武计时器 + Active/Available/Used 位图）——见 ScenarioClass::
+    //   ResetAllSuperWeapons 的函数注释。
+    ResetAllSuperWeapons();
+
+    WWDebugString("[SCEN] ClearClasses: %d house(s), superweapon timers reset\n",
+                  static_cast<int>(HouseClass::ArrayCount));
 }
 
 // ============================================================================
@@ -469,6 +484,17 @@ bool ScenarioClass::Read_Scenario_INI(const char* pFilename)
         return false;
     }
 
+    // asm: INIClass_ReadScenario 的第一句就是
+    //     WWDebugString("Clearing old scenario") ; call Scenario_ClearClasses
+    //   （asm:1328451 / asm:1328462）。本树把 INIClass_ReadScenario 拆成
+    //   "Read_Scenario_INI 起来读文件 → INI 分发"，清场就落在读文件之前。
+    //   Scenario_ClearClasses 体内 (asm:1325997) 紧跟 LightSource/EMPulse 的
+    //   DeleteAll 调 Scenario_ResetAllSuperWeapons —— 见 ClearClasses 注释。
+    if (Instance != nullptr) {
+        WWDebugString("Clearing old scenario\n");
+        Instance->ClearClasses();
+    }
+
     // asm: CCFileClass_CTOR(&ccFile, filename)  —— 文件名作为构造函数源串
     CCFileClass ccFile(pFilename);
 
@@ -498,6 +524,48 @@ bool ScenarioClass::Read_Scenario_INI(const char* pFilename)
     // asm: INIClass_ReadScenario(&ccINI)  —— 第二个参数 IsRandom = 0
     //      本项目对应接口为 ReadScenario(const char*)，内部自行开文件。
     const bool ok = ccINI.ReadScenario(pFilename);
+
+    // ------------------------------------------------------------------
+    // asm: INIClass_ReadScenario 的装载分发链（同一个 proc 内按序调用）：
+    //     ScenarioClass_LoadWaypoints(this, INI)        (asm:1329245)
+    //         → [Waypoints] 航点表
+    //     Scenario_ReadBasic(this, INI)                 (asm:1329342)
+    //         → [Header] 起点/尺寸（ReadLightingAndBasic 的第一步）
+    //     Scenario_ReadLightingAndBasic(this, INI)      (asm:1329685)
+    //         → [Header]/[Basic]/[SpecialFlags]/[VariableNames]/
+    //           [Ranking]/[Lighting] 全部落到 ScenarioClass 字段
+    //
+    //   本树此前这一步整个缺失：Read_Scenario_INI 只把 INI 读进对象就返回，
+    //   [Basic]/[SpecialFlags]/[Lighting]/[Waypoints] 一条都没落到场景上，
+    //   于是 CreateUnits 里的 SpecialFlags.MCVDeploy / InitialVeteran /
+    //   CTFMode 判定恒按构造缺省走，脚本动作取到的航点恒是 NullWaypoint。
+    //
+    //   注：ScenarioClass_ReadGlobalVariables 的唯一 asm 调用点在
+    //   MapSeedClass_Generate_InitRandomMap（asm:866783，随机图**写出**
+    //   [VariableNames]），不在装载链上，故此处不接它。
+    // ------------------------------------------------------------------
+    if (ok && Instance != nullptr) {
+        Instance->LoadWaypoints(&ccINI);       // asm:1329245 [Waypoints]
+        ReadLightingAndBasic(&ccINI);          // asm:1329342/1329685
+                                               // [Header] [Basic] [SpecialFlags]
+                                               // [VariableNames] [Ranking] [Lighting]
+
+        // 观测探针：值确实来自地图 INI，而不是构造函数缺省。
+        int32 wpDefined = 0;
+        for (int32 i = 0; i < MaxWaypoints; ++i) {
+            if (Instance->IsDefinedWaypoint(i))
+                ++wpDefined;
+        }
+        WWDebugString("[SCEN] scenario INI read: ambient=%d tint=(%d,%d,%d) "
+                      "flags=%08x startPts=%d waypoints=%d\n",
+                      static_cast<int>(Instance->AmbientOriginal),
+                      static_cast<int>(Instance->NormalLighting.Tint.Red),
+                      static_cast<int>(Instance->NormalLighting.Tint.Green),
+                      static_cast<int>(Instance->NormalLighting.Tint.Blue),
+                      static_cast<unsigned>(Instance->SpecialFlags.Raw),
+                      static_cast<int>(Instance->NumberStartingPoints),
+                      wpDefined);
+    }
 
     // ccFile / ccINI 在此按 C++ 规则析构，对应 asm 的两段手工析构。
     return ok;
@@ -981,6 +1049,10 @@ void ScenarioClass::CreateUnits()
     std::vector<uint8_t> selected(cellCount > 0 ? cellCount : 1, 0);
     int32 basesPlaced = 0;
 
+    // 观测计数：本局有多少开局单位因 [SpecialFlags] InitialVeteran 直接升精英。
+    //   （该判据只有在 Read_Scenario_INI 真的读了 [SpecialFlags] 后才可能非零。）
+    int32 veteranPromoted = 0;
+
     // ---------------------------------------------------------------
     // 4. 逐房
     // ---------------------------------------------------------------
@@ -997,6 +1069,19 @@ void ScenarioClass::CreateUnits()
         const char* pHouseName = (pHouse->Type != nullptr)
             ? pHouse->Type->get_Name() : "";
         WWDebugString("Generating units for house %d (%s)\n", hi, pHouseName);
+
+        // 观测探针：[Houses] 段的 Country/Color/Credits/TechLevel 是否真的
+        //   落到了这幢房上（由 HouseClass::LoadFromINIList → InitFromINI 写入）。
+        WWDebugString("[SCEN] house[%d] name=%s colorIdx=%d credits=%d tech=%d "
+                      "human=%d player=%d schemes=%d\n",
+                      hi, pHouse->InitialName,
+                      static_cast<int>(pHouse->ColorSchemeIndex),
+                      static_cast<int>(pHouse->Credits),
+                      static_cast<int>(pHouse->TechLevel),
+                      pHouse->Is_Human() ? 1 : 0,
+                      (HouseClass::Player == pHouse) ? 1 : 0,
+                      (ColorScheme::Array != nullptr)
+                          ? static_cast<int>(ColorScheme::Array->Count) : -1);
 
         DynamicVectorClass<UnitTypeClass*>     vectUnitType;
         DynamicVectorClass<InfantryTypeClass*> vectInfType;
@@ -1235,7 +1320,10 @@ void ScenarioClass::CreateUnits()
                     vecTech.Add(pObj);
 
                     if (SpecialFlags.InitialVeteran())    // asm: test ah, 2
+                    {
                         pObj->VeterancyLevel = 2;         // asm: Veterancy_SetElite
+                        ++veteranPromoted;
+                    }
 
                     if (pHouse->Is_Human())
                         pObj->ForceMission(Mission::Guard);      // asm: 5
@@ -1282,6 +1370,43 @@ void ScenarioClass::CreateUnits()
     // asm 14789-14798: 收尾调试行（随机 0..0FFFF）。
     const int32 roll = Random.Next(0, 0xFFFF);
     WWDebugString("Finished unit generation. Random number is %d\n", roll);
+
+    // asm: 1330076 —— 原版 INIClass_ReadScenario 收尾（单位、建筑都摆完之后）
+    //   在 [SpecialFlags]/FogOfWar 打开时会调一次 MapClass_CreateFog，把整图
+    //   黑幕快照按当前揭开的格重建，随后才清雷达事件、刷雷达。
+    //   本工程把场景装载拆成 Read_Scenario_INI（只读 INI）→ MapClass::Init →
+    //   CreateUnits 三段，CreateUnits 结束正好是"所有开局对象就位"的那一刻，
+    //   所以重建黑幕落在这里；开关用 ScenarioClass::IsFogOfWar（与
+    //   SessionClass::FogOfWar 同源）。
+    if (Instance != nullptr && MapClass::Instance != nullptr)
+    {
+        if (Instance->IsFogOfWar)
+        {
+            MapClass::Instance->CreateFog(nullptr);
+            WWDebugString("[FOG] CreateFog rebuilt shroud snapshot over %d cells\n",
+                          MapClass::Instance->CellCount);
+        }
+        else
+        {
+            WWDebugString("[FOG] fog-of-war disabled; shroud snapshot untouched\n");
+        }
+    }
+
+    WWDebugString("[SCEN] CreateUnits: InitialVeteran promoted %d object(s), "
+                  "specialFlags=%08x\n",
+                  static_cast<int>(veteranPromoted),
+                  static_cast<unsigned>(SpecialFlags.Raw));
+
+    // asm: 1330076 Create_Units 返回后的收尾 —— Fill_In_Data(this)
+    //   （0x684C30，见本文件尾部同名全局函数）。原版 Read_Scenario 的顺序是
+    //   Create_Units → Fill_In_Data：开局单位摆完之后才做建造选项刷新、
+    //   全图属性重建、标签按 flags 实例化分流、主基地视野与 GasCloudSys。
+    //   本树此前从来没有调用点，"所有开局对象就位"之后这一段整条缺失：
+    //     * TagClass 实例的 0x04/0x08 分流（Array4 / 房主 Tags 表）恒为空；
+    //     * HouseClass::AllowWinBlocks（胜利条件计数）恒为 0；
+    //     * ParticleSystem_Gas 恒为 nullptr；
+    //     * FillSilos 的初始矿石折钱从没执行过。
+    Fill_In_Data();
 }
 
 
@@ -1819,6 +1944,27 @@ void ScenarioClass::ReadRanking(CCINIClass* pINI)
 //  system; out-of-range indices are silently ignored.  SetXValue returns the
 //  previous slot value (asm returns the old byte).
 // ============================================================================
+// 把"全局/局部变量变化"广播给触发器系统（asm 1333210 / 1333696 的
+// TriggerClass_GlobalUpdated / LocalUpdated）。原版沿 vec_Triggers 的每条挂载
+// 链逐实例调用；本树 TriggerClass::Array 是扁平实例表，而 GlobalUpdated /
+// LocalUpdated 的函数体本身就是一次全表广播（不使用 this，只读静态 Array），
+// 故取表中任一实例调用即可，表为空时直接返回。
+namespace {
+void BroadcastTriggerUpdate(bool global, int32 idx)
+{
+    if (TriggerClass::Array == nullptr)
+        return;
+    for (int32 i = 0; i < TriggerClass::Array->Count; ++i) {
+        TriggerClass* pAny = TriggerClass::Array->GetItem(i);
+        if (pAny != nullptr) {
+            if (global) pAny->GlobalUpdated(idx);
+            else        pAny->LocalUpdated(idx);
+            return;     // 该调用已完成全表广播，无需重复
+        }
+    }
+}
+} // namespace
+
 void ScenarioClass::SetGlobalValue(int32 index, bool value)
 {
     if (index < 0 || index >= MaxGlobalVariables)
@@ -1828,6 +1974,10 @@ void ScenarioClass::SetGlobalValue(int32 index, bool value)
     if (GlobalVariables[index].Value != newValue) {
         GlobalVariables[index].Value = newValue;
         VariablesChanged = true;   // asm: byte [this+34AAh] = 1
+        // asm 1333210（ScenarioClass_SetGlobalValue）：写完值后广播
+        // TriggerClass_GlobalUpdated(index)，让引用该全局量的触发器 Reset
+        // 重新武装（否则只在首次进入/离开时能命中一次）。
+        BroadcastTriggerUpdate(true, index);
     }
 }
 
@@ -1840,6 +1990,8 @@ void ScenarioClass::SetLocalValue(int32 index, bool value)
     if (LocalVariables[index].Value != newValue) {
         LocalVariables[index].Value = newValue;
         VariablesChanged = true;   // asm: byte [this+34AAh] = 1
+        // asm 1333696（ScenarioClass_SetLocalValue）：广播 TriggerClass_LocalUpdated。
+        BroadcastTriggerUpdate(false, index);
     }
 }
 
@@ -1882,10 +2034,6 @@ bool ScenarioClass::NotAHomeCell(int32 idx) const
 // ============================================================================
 // asm: ScenarioClass_AssignSecretProduction
 // ============================================================================
-
-namespace {
-    int32 ScenarioClass_NextID = 0;
-}
 
 // asm: ScenarioClass_AssignSecretProduction
 // 验室类（IsSecretLab），随机取一个交给归属方记录；无可用类型返回空。
@@ -1969,15 +2117,39 @@ void ScenarioClass::GenerateDropshipLoadout(HouseClass* pHouse)
 }
 
 // asm: int __fastcall ScenarioClass_Get_Next_ID(ScenarioClass *this)   (asm:1337154)
+//
+//   汇编本体（asm:1337157-1337160）：
+//       mov eax,[ecx+214h] / inc eax / mov [ecx+214h],eax / retn
+//   即对**场景对象自身的 +0x214h 字段**做自增，本树该字段是
+//   ScenarioClass::UniqueID。此前这里用的是文件内的匿名静态量
+//   `ScenarioClass_NextID`，与 asm 的 this+214h 不是同一块存储。
+//
+//   唯一调用方是 AbstractClass::IRTTITypeInfo::Create_ID（asm:78319），
+//   路径是 `if (Scenario) UniqueID = Scenario->Get_Next_ID() else 0`。
+//   落在 Abstract/ 侧，见 audits 里的 CROSS-FILE 清单。
 int32 ScenarioClass::Get_Next_ID()
 {
-    return ++ScenarioClass_NextID;
+    return ++UniqueID;                            // asm: ++[this+214h]
 }
 
 // asm: void __cdecl ScenarioClass_InitMoreBuffers()   (asm:1325585)
 // 清单复位。
 void ScenarioClass::InitMoreBuffers()
 {
+    // 观测：本树 Main_Game → Init_Game → Init_Scenario 会在场景装完之后
+    //   再调一次 ScenarioClass::Init()（见 audits/wp-F 的 CROSS-FILE 清单），
+    //   于是 [Waypoints] 刚由 LoadWaypoints 读进来的航点会在这里被清掉。
+    //   有非空航点时才打印，正好把这次"重复引导"暴露在日志里。
+    int32 defined = 0;
+    for (int32 i = 0; i < MaxWaypoints; ++i) {
+        if (IsDefinedWaypoint(i))
+            ++defined;
+    }
+    if (defined > 0) {
+        WWDebugString("[SCEN] InitMoreBuffers: dropping %d loaded waypoint(s) "
+                      "(duplicate Init in Main_Game)\n", defined);
+    }
+
     ClearWaypoints();
     DropshipLoadout.Clear();
 }
@@ -1991,17 +2163,19 @@ void ScenarioClass::LoadWaypoints(CCINIClass* pINI)
     }
     // asm: cellNum = GetInteger("Waypoints", key, 0); if 0 -> NullWaypoint,
     //      else X = cellNum % 1000, Y = cellNum / 1000 (idiv by 0x3E8).
+    //
+    //  写入一律走 SetWaypointCoords（唯一带下标越界判定的写入口，脚本动作
+    //  与存档回填同源）；原先这里直接写 Waypoints[i]，绕开了那个入口。
     for (int32 i = 0; i < MaxWaypoints; ++i) {
         char key[16];
         snprintf(key, sizeof(key), "%d", i);
         const int32 cellNum = pINI->ReadInteger("Waypoints", key, 0);
         if (cellNum == 0) {
-            Waypoints[i].X = 0;
-            Waypoints[i].Y = 0;
+            SetWaypointCoords(i, CellStruct(0, 0));
             continue;
         }
-        Waypoints[i].X = static_cast<int16>(cellNum % 1000);
-        Waypoints[i].Y = static_cast<int16>(cellNum / 1000);
+        SetWaypointCoords(i, CellStruct(static_cast<int16>(cellNum % 1000),
+                                        static_cast<int16>(cellNum / 1000)));
     }
 }
 
@@ -2715,7 +2889,21 @@ void Fill_In_Data()
     //   bit 0x04 -> vec_Tags_0x4   (TagClass::Array4)
     //   bit 0x10 -> vec_Tags_0x10  (TagClass::Array)
     //   bit 0x08 -> 该标签触发器所属房主的 Tags 表
+    //
+    //   asm 的 TagTypeClass_CreateInstance 除了造 TagClass，还把
+    //   [tag+0x24h] 回填成来源类型（之后 684E3A 一段正是沿
+    //   TagType->Trigger->Owner 找房主）。本树的 CreateInstance 只按名字
+    //   去重并登记，不带这层回填，故这里统一补上——否则下面 0x08 分支里
+    //   `pTag->TagType` 恒为空、房主 Tags 表永远是空的。
     // ------------------------------------------------------------------
+    int32 tagsBucketed[3] = { 0, 0, 0 };   // 0x04 / 0x10 / 0x08 三条分支各命中几条
+    auto InstanceTag = [](TagTypeClass* pType) -> TagClass* {
+        TagClass* pTag = TagTypeClass::CreateInstance(pType);
+        if (pTag != nullptr && pTag->TagType == nullptr)
+            pTag->TagType = pType;             // asm: mov [tag+24h], tagType
+        return pTag;
+    };
+
     if (TagTypeClass::Array != nullptr) {
         for (int32 t = 0; t < TagTypeClass::Array->Count; ++t) {
             TagTypeClass* pTagType = TagTypeClass::Array->GetItem(t);
@@ -2727,19 +2915,22 @@ void Fill_In_Data()
 
             if ((flags & 0x04) != 0) {
                 // asm 684D6E: CreateInstance + 追加到 vec_Tags_0x4。
-                TagClass* pTag = TagTypeClass::CreateInstance(pTagType);
+                TagClass* pTag = InstanceTag(pTagType);
                 if (pTag != nullptr && TagClass::Array4 != nullptr)
                     TagClass::Array4->AddItem(pTag);
+                if (pTag != nullptr)
+                    ++tagsBucketed[0];
             }
             if ((flags & 0x10) != 0) {
                 // asm 684DD6: CreateInstance + 追加到 vec_Tags_0x10。
                 // 本工程的 TagTypeClass::CreateInstance 自身即登记进
                 // TagClass::Array（= vec_Tags_0x10），故此处只需实例化。
-                (void)TagTypeClass::CreateInstance(pTagType);
+                if (InstanceTag(pTagType) != nullptr)
+                    ++tagsBucketed[1];
             }
             if ((flags & 0x08) != 0) {
                 // asm 684E3A-684E93: TagType -> Trigger -> House -> 房主 Tags。
-                TagClass* pTag = TagTypeClass::CreateInstance(pTagType);
+                TagClass* pTag = InstanceTag(pTagType);
                 if (pTag == nullptr)
                     continue;
                 TriggerTypeClass* pTrig =
@@ -2750,8 +2941,10 @@ void Fill_In_Data()
                     continue;
                 HouseClass* pHouse =
                     HouseClass::Find_By_Index_No_MP(pHouseType->ArrayIndex);
-                if (pHouse != nullptr)
+                if (pHouse != nullptr) {
                     pHouse->Tags.AddItem(pTag);    // asm: loc_684E93
+                    ++tagsBucketed[2];
+                }
             }
         }
     }
@@ -2813,30 +3006,26 @@ void Fill_In_Data()
     //   sub_586BF0（叠加物缓存）——本工程的通行性/桥面信息由
     //   CellClass::Recalc_Attributes 惰性派生，故以一次全图重算覆盖这三段；
     //   sub_581F50：寻路器三张区表清空 + 搜索代号复位。
+    //
+    //   遍历方式：原版的 CellIterator 是"按 0x7FC 步长逆行走活对象"的
+    //   指针游标，本树 CellClass 的布局与那个步长不对应（同一处代码在
+    //   WinMain 的全图重算里也是直接按 CellArray[i] 走），故这里同样按
+    //   下标遍历 CellCount，语义与"逐格一次"一致。
     // ------------------------------------------------------------------
-    if (pMap != nullptr) {
-        pMap->CellIterator_Reset();
-        for (CellClass* pCell = pMap->CellIterator_NextCell();
-             pCell != nullptr; pCell = pMap->CellIterator_NextCell()) {
-            pCell->Recalc_Attributes();            // asm: All_To_Look
-        }
+    if (pMap != nullptr && pMap->CellArray != nullptr) {
+        for (int32 i = 0; i < pMap->CellCount; ++i)
+            pMap->CellArray[i].Recalc_Attributes();   // asm: All_To_Look
     }
 
     WaveClass::CalculateLUTs();                    // asm 684F92
 
-    if (pMap != nullptr) {
-        pMap->CellIterator_Reset();
-        for (CellClass* pCell = pMap->CellIterator_NextCell();
-             pCell != nullptr; pCell = pMap->CellIterator_NextCell()) {
-            pCell->Setup(-1);                      // asm: CellClass_Setup(-1)
-        }
+    if (pMap != nullptr && pMap->CellArray != nullptr) {
+        for (int32 i = 0; i < pMap->CellCount; ++i)
+            pMap->CellArray[i].Setup(-1);             // asm: CellClass_Setup(-1)
 
         // asm 684FC2-68501A: 三段地图缓存重建。
-        pMap->CellIterator_Reset();
-        for (CellClass* pCell = pMap->CellIterator_NextCell();
-             pCell != nullptr; pCell = pMap->CellIterator_NextCell()) {
-            pCell->Recalc_Attributes();
-        }
+        for (int32 i = 0; i < pMap->CellCount; ++i)
+            pMap->CellArray[i].Recalc_Attributes();
     }
 
     // asm 68501B: sub_581F50 —— 清空 path_WTF 的三个区表并复位搜索。
@@ -2871,10 +3060,9 @@ void Fill_In_Data()
     // ------------------------------------------------------------------
     RulesClass* pRules = RulesClass::Instance;
     if (pRules != nullptr && pRules->DrainAnimationType != nullptr &&
-        pMap != nullptr) {
-        pMap->CellIterator_Reset();
-        for (CellClass* pCell = pMap->CellIterator_NextCell();
-             pCell != nullptr; pCell = pMap->CellIterator_NextCell()) {
+        pMap != nullptr && pMap->CellArray != nullptr) {
+        for (int32 i = 0; i < pMap->CellCount; ++i) {
+            CellClass* pCell = &pMap->CellArray[i];
             if (pCell->Get_Tiberium_Value() == 0)   // asm: CellClass_TiberiumInCell
                 continue;
             // asm: Random2(Scenario+218h)(0, MindFrames-1)。
@@ -2893,4 +3081,14 @@ void Fill_In_Data()
         LogicClass_SetDetailMinFrameRateNormal(pRules->DetailMinFrameRateNormal);
         LogicClass_SetDetailBufferZoneWidth(pRules->DetailBufferZoneWidth);
     }
+
+    // 观测探针：标签按 flags 分流后的实际计数（改造前三条分支恒为 0，
+    //   因为 TagType 从不回填、房主 Tags 表从未被填过）。
+    WWDebugString("[SCEN] Fill_In_Data done: tags(0x4)=%d (0x10)=%d (house)=%d, "
+                  "tags=%d, ParticleSystem_Gas=%s\n",
+                  static_cast<int>(tagsBucketed[0]),
+                  static_cast<int>(tagsBucketed[1]),
+                  static_cast<int>(tagsBucketed[2]),
+                  (TagClass::Array != nullptr) ? static_cast<int>(TagClass::Array->Count) : -1,
+                  (ParticleSystem_Gas != nullptr) ? "created" : "null");
 }
