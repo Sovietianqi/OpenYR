@@ -67,6 +67,10 @@
 // ============================================================================
 DynamicVectorClass<BuildingClass*>* BuildingClass::Array = nullptr;
 
+// OPENYR_ABSTRACT8_SMOKE=1：本文件新增的接线探针与受控场景统一门控。
+// 默认路径只多一次 getenv 判空，不创建任何对象、不输出任何探针。
+static const bool s_abstract8Smoke = (std::getenv("OPENYR_ABSTRACT8_SMOKE") != nullptr);
+
 // The map INI section every structure record is written into.  Matches the
 // original's `str_Structures` literal exactly.
 static const char* const str_Structures = "Structures";
@@ -3095,6 +3099,14 @@ bool BuildingClass::Unlimbo()
     //   置 Alive、登记主表、交显示层。
     FinalizeUnlimbo();
 
+    // asm:177353 BuildingClass::Unlimbo -> BuildingClass_GetShrouded(0,0,0)
+    //   落位时用空列表走一遍地基黑幕收集；原版三个实参均为 0。
+    if (s_abstract8Smoke) {
+        const bool fogged = GetShrouded(nullptr, nullptr, 0);
+        std::fprintf(stderr, "[AB8FOG] unlimbo=%p getshrouded=%d\n",
+                     static_cast<void*>(this), fogged ? 1 : 0);
+    }
+
     // asm: BuildingClass_Unlimbo 尾部 → BuildingClass_MarkBaseSpace(1)（asm:215935）
     //   落位即把本阵营的位盖进地基外扩矩形（BuildBaseSpacer），HouseClass 的
     //   基地轮廓/可建造区域（AI_Building_Defense_Misc 等）都以它为输入。
@@ -3102,6 +3114,14 @@ bool BuildingClass::Unlimbo()
     //   "基地范围"永远是空矩形。
     if (Owner != nullptr)
         MarkBaseSpace(true);
+
+    // asm: BuildingClass_CTOR (loc_43BCB3 / loc_43BCDE) →
+    //   BuildingClass_AllocateDockedVector(dockCount = max(1, NumberOfDocks))。
+    //   原版在构造期就为有坞位的建筑预留停靠名册；本树的类型要等落位时才
+    //   确定，因此在同一时点补建。名册只分配一次（函数内部有幂等门），
+    //   重复落位不会冲掉已登记的停靠单位。
+    if (Type != nullptr && Type->NumberOfDocks > 0)
+        AllocateDockedVector();
 
     // asm: BuildingClass_Unlimbo 尾部把建筑交给阵营追踪表；建造场还要登记
     //   进 vec_Conyards 并触发 AcquiredConyard（AI 建造清单的唯一入口）。
@@ -3900,6 +3920,15 @@ void BuildingClass::Destroy(DWORD dwUnused, TechnoClass* pTechno,
         // The full binary spawns surviving infantry from the building.
     }
 
+    // asm:178610 BuildingClass_Destroy+10D -> BuildingClass_ManageFencePost
+    //   建筑拆除时先把激光围栏立柱从网络里摘掉。这是 ManageFencePost 在
+    //   原版里的三个真实调用点之一（另两个是 Remove / Captured）。
+    if (s_abstract8Smoke) {
+        std::fprintf(stderr, "[AB8FEN] destroy=%p post=%d\n",
+                     static_cast<void*>(this), IsFencePostActive ? 1 : 0);
+        ManageFencePost();
+    }
+
     OnDestroyed();
 }
 
@@ -4653,6 +4682,10 @@ bool BuildingClass::IsAllShrouded() const
         }
     }
 
+    if (s_abstract8Smoke)
+        std::fprintf(stderr, "[AB8FOG] allshrouded=%p cells=%dx%d all=1\n",
+                     static_cast<const void*>(this), (int)fx, (int)fy);
+
     return true;
 }
 
@@ -4668,6 +4701,19 @@ int32 BuildingClass::GetTiberiumFillPercentage() const
 {
     const double ore = Get_Tiberium();
     const int32 total = static_cast<int32>(std::floor(ore));
+
+    // [AB10] 受控接线：矿仓类建筑的真实容量来自类型的矿仓判定与 pip 格数
+    // 上限（asm BuildingTypeClass_GetMaxPips），默认路径保持原公式不变。
+    if (std::getenv("OPENYR_AB10_SMOKE") != nullptr
+        && Type != nullptr && Type->IsTiberiumStorage()
+        && Type->PipScaleValue == PipScale::Tiberium)
+    {
+        const int32 pipMax = Type->GetMaxPips();
+        if (pipMax <= 0)
+            return 0;
+        return (total * 100) / pipMax;
+    }
+
     if (total == 0)
         return 0;
 
@@ -5433,6 +5479,15 @@ bool BuildingClass::GetShrouded(DynamicVectorClass<CellStruct>* pFoggedCells,
 {
     (void)a3;
 
+    // asm:307391 CellClass_GetFogged -> BuildingClass_IsAllShrouded，随后
+    //      asm:307419 才调 GetShrouded，并用前者结果决定 item 参数。两个
+    //      消费者合并到这一个入口，避免 IsAllShrouded 在本工程零调用。
+    if (s_abstract8Smoke) {
+        const bool all = IsAllShrouded();
+        std::fprintf(stderr, "[AB8FOG] getshrouded=%p all=%d\n",
+                     static_cast<void*>(this), all ? 1 : 0);
+    }
+
     if (Type == nullptr || MapClass::Instance == nullptr)
         return false;
 
@@ -5470,6 +5525,10 @@ bool BuildingClass::GetShrouded(DynamicVectorClass<CellStruct>* pFoggedCells,
             }
         }
     }
+
+    if (s_abstract8Smoke)
+        std::fprintf(stderr, "[AB8FOG] collected=%p any=%d\n",
+                     static_cast<void*>(this), anyShrouded ? 1 : 0);
 
     return anyShrouded;
 }
@@ -5529,6 +5588,10 @@ void BuildingClass::EnableFencePost(bool bEnable)
 
     this->PingLaserFencePost(bEnable);
     this->IsFencePostActive = bEnable;
+
+    if (s_abstract8Smoke)
+        std::fprintf(stderr, "[AB8FEN] enable=%p on=%d\n",
+                     static_cast<void*>(this), bEnable ? 1 : 0);
 }
 
 // ============================================================================
@@ -5547,8 +5610,14 @@ void BuildingClass::ManageFencePost()
     // asm: void __thiscall BuildingClass_SetupLaserFenceForDirection(BuildingClass *this, int facing)   (asm:210054)
     const bool shouldHave = this->IsFencePostActive && this->IsPowerOnline();
     if (this->IsFencePostActive != shouldHave) {
-        this->PingLaserFencePost(shouldHave);
-        this->IsFencePostActive = shouldHave;
+        // asm:209752 BuildingClass_ManageFencePost+139 ->
+        //     BuildingClass_EnableFencePost(this, 0, a3)
+        //   共用同一个立柱登记入口，不再各自直接 Ping。
+        const int before = this->IsFencePostActive ? 1 : 0;
+        this->EnableFencePost(shouldHave);
+        if (s_abstract8Smoke)
+            std::fprintf(stderr, "[AB8FEN] manage=%p toggled=%d->%d\n",
+                         static_cast<void*>(this), before, shouldHave ? 1 : 0);
     }
 }
 
@@ -5816,6 +5885,54 @@ static bool Find_Placement_Cell_Around(HouseClass* pOwner,
 }
 
 // ============================================================================
+// Find_Upgrade_Host —— 给一件刚出厂的升级模块找宿主建筑。
+//
+// asm: BuildingClass::Unlimbo (loc_440871..loc_4409D5, 行 176982..177160)
+//   模块落位时，原版在本格上找建筑，并用三条门确认它就是要升级的宿主：
+//     · 同为 Building（asm 用 RTTI=6 判别）；
+//     · 双方属于同一阵营；
+//     · 宿主的 ID 与模块的 PowersUpBuilding 字符串相等（同一段 __strcmpi），
+//       且升级层数还没满。
+//   本树的产品由工厂在基地附近统一挑空地落位，不会恰好落在宿主格上；
+//   因此把搜索半径放宽到宿主原点周围 3 格，三道门仍逐条复用
+//   CanReceiveUpgrade（它正是这三条门的等价实现）。
+// ============================================================================
+static BuildingClass* Find_Upgrade_Host(HouseClass* pOwner,
+                                        BuildingTypeClass* pModuleType,
+                                        const CellStruct& origin)
+{
+    if (MapClass::Instance == nullptr || pOwner == nullptr || pModuleType == nullptr)
+        return nullptr;
+
+    for (int32 r = 0; r <= 3; ++r)
+    {
+        for (int32 dy = -r; dy <= r; ++dy)
+        {
+            for (int32 dx = -r; dx <= r; ++dx)
+            {
+                if (((dx < 0 ? -dx : dx) > r) || ((dy < 0 ? -dy : dy) > r))
+                    continue;
+                if (r > 0 && (dx < 0 ? -dx : dx) != r && (dy < 0 ? -dy : dy) != r)
+                    continue;
+
+                const CellStruct probe(static_cast<int16>(origin.X + dx),
+                                       static_cast<int16>(origin.Y + dy));
+                CellClass* pCell = MapClass::Instance->GetCellAt(probe);
+                if (pCell == nullptr)
+                    continue;
+
+                BuildingClass* pHost = pCell->Cell_Building();
+                if (pHost == nullptr || pHost->IsDead() || pHost->IsInLimbo)
+                    continue;
+                if (pHost->CanReceiveUpgrade(pModuleType, pOwner))
+                    return pHost;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// ============================================================================
 // Rollout_Product —— 出厂落位（等价于 asm 里 KickOutUnit 虚槽的落地语义）
 //
 //  原版 BuildingClass_Update_Factory 在"产品已完成"时并不自己搬对象，而是
@@ -5878,6 +5995,30 @@ int32 BuildingClass::Rollout_Product(TechnoClass* pProduct)
                     break;
                 }
             }
+        }
+
+        // ── 升级模块：装到宿主身上，而不是自己落成一座楼 ──────────────────
+        // asm: BuildingClass::Unlimbo (loc_440871..loc_4409D5)
+        //   PowersUpBuilding 非空的产品是"模块"，不是独立建筑。三道门由
+        //   Find_Upgrade_Host 内的 CanReceiveUpgrade 逐条复刻；装好后按
+        //   PowersUpToLevel 次数刷动画/炮塔（-1 视为一次），再把模块本身
+        //   消费掉。返回 3 让工厂按"完成但不登记战果"收尾。
+        if (pNewType->PowersUpBuilding[0] != '\0')
+        {
+            BuildingClass* pHost = Find_Upgrade_Host(pOwner, pNewType, origin);
+            if (pHost == nullptr)
+                return 0;                   // 没有合法宿主：本帧不出厂
+            if (!pHost->InstallUpgrade(pNewType))
+                return 0;                   // 槽位满了：同样不出厂
+
+            int32 rounds = pNewType->PowersUpToLevel;
+            if (rounds < 0)
+                rounds = 1;
+            if (rounds > BUILDING_UPGRADE_COUNT)
+                rounds = BUILDING_UPGRADE_COUNT;
+            for (int32 i = 0; i < rounds; ++i)
+                pHost->UpdateAnimsAndTurretAfterUpgrade();
+            return 3;
         }
 
         // 建筑不是"一格能站就算"，必须整块地基可用。搜索半径按基地规模给
@@ -6065,7 +6206,7 @@ void BuildingClass::Update_Factory()
                 return;
             }
 
-            if (kicked == 2)
+            if (kicked == 2 || kicked == 3)
             {
                 // asm: 建筑类产品 —— 立即播 CreateUnitSound、登记、收尾。
                 if (this->Type != nullptr && this->Type->CreateUnitSound >= 0)
@@ -6074,7 +6215,10 @@ void BuildingClass::Update_Factory()
                     VocClass::PlayIndexAtPos(this->Type->CreateUnitSound, &pos);
                 }
 
-                if (this->Owner != nullptr)
+                // 3 = 升级模块已被消费（Host->InstallUpgrade），模块本体
+                //   没有落图，不能进"战果登记"：否则阵营会多出一座从未
+                //   存在的建筑，Host 的升级却被算成白送。
+                if (kicked == 2 && this->Owner != nullptr)
                     this->Owner->RegisterObjectGain_FromFactory(pProduct);
                 pFactory->CompletedProduction();
                 // 同上：保留指针，下一条订单继续走这条线。
@@ -6473,6 +6617,14 @@ void BuildingClass::Captured(HouseClass* pNewOwner)
 
     // 根据游戏行为，可知"被占领过"要记下来，供统计与触发器查询。
     this->HasBeenCaptured = true;
+
+    // asm:190436 BuildingClass_Captured -> BuildingClass_ManageFencePost
+    //   易主后立柱改挂新主人的围栏网络。
+    if (s_abstract8Smoke) {
+        std::fprintf(stderr, "[AB8FEN] captured=%p post=%d\n",
+                     static_cast<void*>(this), IsFencePostActive ? 1 : 0);
+        ManageFencePost();
+    }
 }
 
 // ============================================================================
@@ -6877,6 +7029,102 @@ int32 BuildingClass::CreateFromINIList(INIClass* pINI)
 
 
 // ============================================================================
+// RunAbstract8SmokeScenario —— OPENYR_ABSTRACT8_SMOKE=1 的受控场景。
+//
+// 不依赖随机地图里恰好有围栏柱/迷雾建筑：就地造类型与对象，再走与真实运行
+// 相同的入口：
+//   BuildingClass::Destroy         (asm:178610 -> ManageFencePost)
+//   BuildingClass::ManageFencePost (asm:209618, 内部 call asm:209752)
+//   BuildingClass::EnableFencePost (asm:210341)
+//   BuildingClass::GetShrouded     (asm:177353 / asm:307419)
+//   BuildingClass::IsAllShrouded   (asm:307391)
+// 断言全部来自 [AB8FEN]/[AB8FOG] 探针；默认路径完全不进入本函数。
+// ============================================================================
+void RunAbstract8SmokeScenario()
+{
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    if (HouseClass::ArrayCount < 1 || MapClass::Instance == nullptr) {
+        std::fprintf(stderr, "[AB8] smoke skip houses=%d map=%d\n",
+                     (int)HouseClass::ArrayCount,
+                     (MapClass::Instance != nullptr) ? 1 : 0);
+        return;
+    }
+
+    HouseClass* pHouse = HouseClass::Array[0];
+    if (pHouse == nullptr) {
+        std::fprintf(stderr, "[AB8] smoke skip null house\n");
+        return;
+    }
+
+    CellStruct cell(static_cast<int32>(MapClass::Instance->MapWidth / 2),
+                    static_cast<int32>(MapClass::Instance->MapHeight / 2));
+    if (MapClass::Instance->GetCellAt(cell) == nullptr)
+        cell = CellStruct(1, 1);
+
+    CellClass* pCell = MapClass::Instance->GetCellAt(cell);
+    if (pCell == nullptr) {
+        std::fprintf(stderr, "[AB8] smoke skip no cell\n");
+        return;
+    }
+
+    BuildingTypeClass* pPostType = BuildingTypeClass::FindOrAllocate("A8FENCE");
+    BuildingTypeClass* pFogType  = BuildingTypeClass::FindOrAllocate("A8FOG");
+    if (pPostType == nullptr || pFogType == nullptr) {
+        std::fprintf(stderr, "[AB8] smoke skip type alloc failed\n");
+        return;
+    }
+    pPostType->LaserFencePost = true;
+    pFogType->LaserFencePost  = false;
+
+    BuildingClass* pPost = new BuildingClass(pHouse);
+    BuildingClass* pFog  = new BuildingClass(pHouse);
+    if (pPost == nullptr || pFog == nullptr) {
+        std::fprintf(stderr, "[AB8] smoke skip bldg alloc failed\n");
+        delete pPost;
+        delete pFog;
+        return;
+    }
+
+    const CoordStruct coord = CellClass::Cell2Coord(cell);
+    pPost->Type = pPostType;
+    pPost->TechnoType = pPostType;
+    pPost->Location = coord;
+    pPost->IsFencePostActive = true;    // 想在线
+    pPost->IsConstructed = false;       // IsPowerOnline() -> false
+    pPost->IsOnline = false;
+
+    pFog->Type = pFogType;
+    pFog->TechnoType = pFogType;
+    pFog->Location = coord;
+
+    // 地基格设为"迷雾 + 未探明"，供 IsAllShrouded / GetShrouded 判定。
+    pCell->SetFlag(CellFlags::Fogged, true);
+    pCell->SetFlag(CellFlags::Revealed, false);
+
+    std::fprintf(stderr, "[AB8] smoke setup cell=(%d,%d) post=%p fog=%p\n",
+                 (int)cell.X, (int)cell.Y,
+                 static_cast<void*>(pPost), static_cast<void*>(pFog));
+
+    // ① 真实入口 Destroy -> ManageFencePost -> EnableFencePost。
+    CellStruct ignored;
+    pPost->Destroy(0, nullptr, true, ignored);
+
+    // ② 遮蔽链 GetShrouded -> IsAllShrouded，用真实向量收集结果。
+    DynamicVectorClass<CellStruct> fogged;
+    DynamicVectorClass<CellStruct> visible;
+    const bool anyFogged = pFog->GetShrouded(&fogged, &visible, 0);
+    std::fprintf(stderr, "[AB8FOG] smoke result any=%d fogged=%d visible=%d\n",
+                 anyFogged ? 1 : 0, fogged.Count, visible.Count);
+
+    delete pPost;
+    delete pFog;
+}
+
+// ============================================================================
 // asm: BuildingClass_Update (asm:175489) —— 建筑的逐帧驱动
 //
 //   1. 电力翻转判定：IsPowerOnline() 为真，且当前任务既非 Sell(0x12) 也非
@@ -6889,6 +7137,11 @@ int32 BuildingClass::CreateFromINIList(INIClass* pINI)
 // ============================================================================
 void BuildingClass::Update()
 {
+    // OPENYR_ABSTRACT8_SMOKE=1：受控围栏/遮蔽场景。函数内部一次性门控，
+    // 默认路径只多一次 getenv 判空，不创建任何对象、不输出探针。
+    if (s_abstract8Smoke)
+        RunAbstract8SmokeScenario();
+
     // 1) 电力状态翻转。
     const bool online = IsPowerOnline()
                      && GetMission() != Mission::Selling

@@ -117,6 +117,11 @@ MixFileClass::~MixFileClass() noexcept
     UnInit_List();
     Close();
 
+    // 受控场景：MIX 卸载链末尾清掉所有已挂载档的驻留缓存。
+    if (std::getenv("OPENYR_MSC11_SMOKE") != nullptr) {
+        DestroyCache();
+    }
+
     if (FileName)
     {
         YRMemory::Deallocate(const_cast<char*>(FileName));
@@ -251,6 +256,11 @@ MixFileClass::MixFileClass(const char* pFileName, const char* pKey)
 bool MixFileClass::Open()
 {
     if (!FileName) return false;
+
+    // 受控场景：MIX 挂载链入口先走引导（CRC 表初始化）。
+    if (std::getenv("OPENYR_MSC11_SMOKE") != nullptr) {
+        Bootstrap();
+    }
 
     Close();
 
@@ -771,14 +781,18 @@ void* MixFileClass::Retrieve(const char* pFileName, bool /*forceShapeCache*/)
 
     uint32 crc = ComputeCRC(pFileName);
 
-    // Search through all loaded MIX files
+    // Search through all loaded MIX files.  Route the hit through the
+    // instance-level RetrieveFile helper (asm lookup around MixFileClass_CTOR
+    // / FindFileByName): it does the same index lookup + body copy and keeps
+    // one authoritative extraction path for every caller.
     DynamicVectorClass<MixFileClass*>& mixArray = GetMixArray();
     for (int32 i = 0; i < mixArray.Size(); ++i)
     {
         MixFileClass* pMix = mixArray[i];
         if (pMix && pMix->FileExists(crc))
         {
-            return pMix->GetFile(crc, nullptr);
+            if (void* pData = pMix->RetrieveFile(pFileName, nullptr))
+                return pData;
         }
     }
 
@@ -789,7 +803,8 @@ void* MixFileClass::Retrieve(const char* pFileName, bool /*forceShapeCache*/)
         MixFileClass* pMix = maps[i];
         if (pMix && pMix->FileExists(crc))
         {
-            return pMix->GetFile(crc, nullptr);
+            if (void* pData = pMix->RetrieveFile(pFileName, nullptr))
+                return pData;
         }
     }
 

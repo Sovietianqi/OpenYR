@@ -35,7 +35,7 @@ namespace
 
 MessageBoxClass::MessageBoxClass() noexcept
     : GadgetClass()
-    , MsgFlags(MB_OK)
+    , MsgFlags(MessageBoxFlags::None)
     , Result(MessageBoxResult::None)
     , ButtonCount(0)
     , ResultCallback(nullptr)
@@ -47,12 +47,14 @@ MessageBoxClass::MessageBoxClass() noexcept
     Buttons[1] = nullptr;
     Buttons[2] = nullptr;
     SetState(GadgetState::Modal);
+    // 走真实标志入口：SetFlags 负责重建按钮并自适应尺寸。
+    SetFlags(MB_OK);
 }
 
 MessageBoxClass::MessageBoxClass(const char* pTitle, const char* pMessage,
                                  MessageBoxFlags flags) noexcept
     : GadgetClass()
-    , MsgFlags(flags)
+    , MsgFlags(MessageBoxFlags::None)
     , Result(MessageBoxResult::None)
     , ButtonCount(0)
     , ResultCallback(nullptr)
@@ -68,8 +70,9 @@ MessageBoxClass::MessageBoxClass(const char* pTitle, const char* pMessage,
     // Default dialog size.
     SetRect(0, 0, 300, 120);
 
-    CreateButtons();
-    AutoSize();
+    // 构造函数不再绕过 SetFlags 直接写 MsgFlags / CreateButtons；
+    // 标志的每一次落地都经由同一真实入口。
+    SetFlags(flags);
 }
 
 // ============================================================================
@@ -129,7 +132,8 @@ void MessageBoxClass::SetMessage(const char* pMessage) noexcept
 
 void MessageBoxClass::SetFlags(MessageBoxFlags flags) noexcept
 {
-    if (MsgFlags == flags)
+    // 构造期 ButtonCount==0 时即使标志相同也要建按钮，避免空对话框。
+    if (MsgFlags == flags && ButtonCount > 0)
         return;
     MsgFlags = flags;
     DestroyButtons();
@@ -226,6 +230,16 @@ void MessageBoxClass::DestroyButtons() noexcept
     {
         if (Buttons[i])
         {
+            // 按钮同时挂在 Buttons[] 和 GadgetClass::Children 上；销毁前必须
+            // 先从 Children 摘除，否则基类 GadgetClass 析构会再删一次 → 双重释放。
+            for (int32 c = 0; c < Children.Count; ++c)
+            {
+                if (Children[c] == Buttons[i])
+                {
+                    Children.Remove(c);
+                    break;
+                }
+            }
             Buttons[i]->Parent = nullptr;
             delete Buttons[i];
             Buttons[i] = nullptr;

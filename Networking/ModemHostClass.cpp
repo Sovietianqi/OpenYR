@@ -8,6 +8,9 @@
 // ============================================================================
 
 #include "Networking/ModemHostClass.h"
+#include <Core/SmokeRegistry.h>
+#include <cstdlib>
+#include <new>
 
 #include "Network/SessionClass.h"
 #include "Network/ModemClass.h"
@@ -354,3 +357,22 @@ uint8 ModemHostClass::ReadDialog()
     std::printf("ModemHost.ReadDialog(exit)\n");        // asm: WWDebugString
     return 1;                                          // asm: mov al,1
 }
+
+// NOL 受控场景：ModemHost 的真实构造/析构（此前析构零调用）。
+// 全局 Instance 指针在测试前后保存恢复。
+static void NolModemHost_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    ModemHostClass* const saved = ModemHostClass::Instance;
+    ModemHostClass* pHost = new ModemHostClass();
+    std::fprintf(stderr, "[NOL] ModemHost hwnd=%p name=%ls\n",
+                 pHost->Hwnd, pHost->Name);
+    pHost->~ModemHostClass();
+    ::operator delete(pHost);
+    ModemHostClass::Instance = saved;
+}
+OPENYR_SMOKE_REGISTER(NolModemHost_Smoke)

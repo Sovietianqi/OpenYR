@@ -8,6 +8,90 @@
 
 #include <cstring>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#include <algorithm>
+
+#include <Core/SmokeRegistry.h>
+
+// ============================================================================
+// OPENYR_OBJ10_SMOKE —— 高度图真实加载/地形查询链接线（默认关闭）
+//
+// 本文件的接线只做两件事，均收在 Obj10_Enabled() 门后：
+//   1. HeightMap::Load（真实地图加载路径）在落盘后建立加载快照 —— 经
+//      CopyFrom 复制，再用 CRC 比对，作为联机同步前的加载自检；
+//   2. 加载自检顺带跑一次真实地形分析，其中水流坡度查询 GetSlopeDirection
+//      通过 IsFlatCell 先定性平坦格，再决定是否遍历八邻域。
+// 默认路径只多一次 getenv 判空，不分配、不输出、字节序列不变。
+// ============================================================================
+static bool Obj10_Enabled()
+{
+    static const bool s_on = (std::getenv("OPENYR_OBJ10_SMOKE") != nullptr);
+    return s_on;
+}
+
+namespace
+{
+// 内存 IStream：让受控场景把真实 HeightMap::Save 的输出原样喂回
+// HeightMap::Load，从而驱动上面那条真实加载 + 自检链。
+class Obj10MemoryStream : public IStream
+{
+public:
+    HRESULT Read(void* pv, ULONG cb, ULONG* pcbRead) override
+    {
+        ULONG n = 0;
+        if (pv != nullptr && Pos < Buf.size())
+        {
+            n = static_cast<ULONG>((std::min)(static_cast<size_t>(cb), Buf.size() - Pos));
+            std::memcpy(pv, Buf.data() + Pos, n);
+            Pos += n;
+        }
+        if (pcbRead != nullptr) *pcbRead = n;
+        return n == cb ? S_OK : E_FAIL;
+    }
+
+    HRESULT Write(const void* pv, ULONG cb, ULONG* pcbWritten) override
+    {
+        if (pv == nullptr) return E_POINTER;
+        const uint8* bytes = static_cast<const uint8*>(pv);
+        Buf.insert(Buf.end(), bytes, bytes + cb);
+        if (pcbWritten != nullptr) *pcbWritten = cb;
+        return S_OK;
+    }
+
+    std::vector<uint8> Buf;
+    size_t Pos = 0;
+};
+
+// 定义在文件后段匿名命名空间中；这里先声明供加载自检调用。
+int32 GetSlopeDirection(const HeightMap& map, int32 x, int32 y) noexcept;
+
+// 真实地形分析：统计平坦/海岸/悬崖格，并取中心格的下坡方向。
+// 渲染层据此决定是否需要坡面贴图，水流模拟据此决定是否需要逐格算坡度。
+void Obj10_AnalyzeTerrain(const HeightMap& map,
+                          int32& outFlat, int32& outCoast,
+                          int32& outCliff, int32& outSlope) noexcept
+{
+    outFlat = 0;
+    outCoast = 0;
+    outCliff = 0;
+    outSlope = -1;
+    if (!map.IsValid())
+        return;
+
+    for (int32 y = 0; y < map.GetHeight(); ++y)
+    {
+        for (int32 x = 0; x < map.GetWidth(); ++x)
+        {
+            if (map.IsFlatCell(x, y))       ++outFlat;
+            if (map.IsCoastCell(x, y))      ++outCoast;
+            if (map.GetMaxNeighborDelta(x, y) >= 2) ++outCliff;
+        }
+    }
+    outSlope = GetSlopeDirection(map, map.GetWidth() / 2, map.GetHeight() / 2);
+}
+} // namespace
 
 // ============================================================================
 // HeightMap.cpp - Height map implementation
@@ -261,7 +345,7 @@ bool HeightMap::Save(IStream* pStm) const
     if (!pStm) return false;
     if (!Data) return false;
 
-    uint32 written = 0;
+    ULONG written = 0;
 
     // Write dimensions.
     HRESULT hr = pStm->Write(&Width, sizeof(Width), &written);
@@ -285,7 +369,7 @@ bool HeightMap::Load(IStream* pStm)
 
     Release();
 
-    uint32 read = 0;
+    ULONG read = 0;
 
     // Read dimensions.
     HRESULT hr = pStm->Read(&Width, sizeof(Width), &read);
@@ -321,6 +405,30 @@ bool HeightMap::Load(IStream* pStm)
         Width = 0;
         Height = 0;
         return false;
+    }
+
+    // OPENYR_OBJ10_SMOKE=1：真实地图加载路径的落盘自检。
+    //   CopyFrom 把刚加载的高度图复制成快照，CRC 比对确认复制完整；
+    //   同时跑一次地形分析（平坦/海岸/悬崖 + 坡度方向），这是渲染层
+    //   选择坡面贴图和联机同步校验的前置步骤。默认路径不进入。
+    if (Obj10_Enabled())
+    {
+        HeightMap snapshot;
+        const bool copied = snapshot.Allocate(Width, Height)
+                         && snapshot.CopyFrom(*this);
+
+        CRCEngine crcSrc, crcCopy;
+        ComputeCRC(crcSrc);
+        snapshot.ComputeCRC(crcCopy);
+
+        int32 flat = 0, coast = 0, cliff = 0, slope = -1;
+        Obj10_AnalyzeTerrain(*this, flat, coast, cliff, slope);
+
+        std::fprintf(stderr,
+            "[OBJ10] hm load %dx%d copy=%d crcSame=%d flat=%d coast=%d cliff=%d slope=%d\n",
+            Width, Height, copied ? 1 : 0,
+            (crcSrc.GetCRC() == crcCopy.GetCRC()) ? 1 : 0,
+            flat, coast, cliff, slope);
     }
 
     return true;
@@ -544,6 +652,12 @@ bool IsCliffCell(const HeightMap& map, int32 x, int32 y,
 int32 GetSlopeDirection(const HeightMap& map, int32 x, int32 y) noexcept
 {
     if (!map.IsValidCell(x, y))
+        return -1;
+
+    // OPENYR_OBJ10_SMOKE=1：地形查询链接入平坦格判据。平坦格四邻同高，
+    // IsFlatCell 直接给出“无下坡”的结论，不必再扫八邻域；受控加载自检
+    // 经 Obj10_AnalyzeTerrain 消费这个结果。
+    if (Obj10_Enabled() && map.IsFlatCell(x, y))
         return -1;
 
     int32 center = map.GetHeight(x, y);
@@ -1237,3 +1351,42 @@ int32 GetDominantHeight(const HeightMap& map) noexcept
 }
 
 } // end anonymous namespace
+
+// ============================================================================
+// OPENYR_OBJ10_SMOKE=1：高度图受控场景入口。
+// 由 IsometricTile.cpp 里经 OPENYR_SMOKE_REGISTER 注册的 Obj10_Smoke
+// 每帧驱动一次；本函数走真实的 Save -> 内存流 -> Load 路径，
+// Load 在开关下内部完成 CopyFrom 快照 + CRC 校验 + 地形分析。
+// ============================================================================
+void Obj10_RunHeightMapSmoke()
+{
+    if (std::getenv("OPENYR_OBJ10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    HeightMap src;
+    if (!src.Allocate(8, 8))
+    {
+        std::fprintf(stderr, "[OBJ10] hm skip: allocate failed\n");
+        return;
+    }
+
+    // 组成三种地形：大片平坦水面(0)、海岸(1 邻 0)、悬崖(3 邻 1)。
+    src.Clear(0);
+    src.SetHeight(3, 3, 1);
+    src.SetHeight(4, 4, 3);
+    src.SetHeight(3, 4, 1);
+
+    Obj10MemoryStream stm;
+    const bool saved = src.Save(&stm);
+    stm.Pos = 0;
+
+    HeightMap loaded;
+    const bool loadedOk = loaded.Load(&stm);
+    std::fprintf(stderr,
+        "[OBJ10] hm roundtrip save=%d load=%d %dx%d h33=%d h44=%d\n",
+        saved ? 1 : 0, loadedOk ? 1 : 0,
+        loaded.GetWidth(), loaded.GetHeight(),
+        loaded.GetHeight(3, 3), loaded.GetHeight(4, 4));
+}

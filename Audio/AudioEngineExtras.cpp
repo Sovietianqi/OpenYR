@@ -20,12 +20,18 @@
 //   RulesClass+710h   -- "VocTest" sample handle loaded from RULES.INI
 // ----------------------------------------------------------------------------
 static SoundStream      g_SoundStream_Singleton;
+static int32            g_SetVolumeWithSampleCalls = 0;
 static int32            g_AudioCriticalSectionDepth = 0;
 static VocClass*        g_RulesVocTest = nullptr;
 
 SoundStream* Get_SoundStream_Singleton()
 {
     return &g_SoundStream_Singleton;
+}
+
+int32 Get_SetVolumeWithSample_CallCount()
+{
+    return g_SetVolumeWithSampleCalls;
 }
 
 // ----------------------------------------------------------------------------
@@ -82,6 +88,8 @@ void Set_Rules_VocTest(VocClass* pVoc)
 // ============================================================================
 void SoundStream::Set_Volume_With_Sample(float volume, bool doSample)
 {
+    ++g_SetVolumeWithSampleCalls;
+
     // asm: fld volume / fcomp dbl1_0 / fnstsw ax / test ah,1
     //      jz -> load 1.0 else load volume  (i.e. clamp to at most 1.0)
     const float clamped = (volume > 1.0f) ? 1.0f : volume;

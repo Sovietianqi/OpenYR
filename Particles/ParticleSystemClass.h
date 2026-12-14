@@ -41,6 +41,15 @@ public:
 
     static DynamicVectorClass<ParticleSystemClass*>* Array;
 
+    // ------------------------------------------------------------------------
+    // asm: ParticleSystemClass_Default_X/Y/Z —— 创建粒子时作为 loc2 起点传给
+    //      ParticleClass 构造的默认世界坐标（三个 32 位分量）。
+    // asm: ParticleSystemClass_Init_DefaultRoomCoords（InitList_2224 之后的
+    //      init-list 项）：xor eax,eax / mov Default_X,eax / Y / Z / retn。
+    // ------------------------------------------------------------------------
+    static CoordStruct DefaultRoomCoords;
+    static void Init_DefaultRoomCoords();
+
     ParticleSystemClass();
     virtual ~ParticleSystemClass();
 

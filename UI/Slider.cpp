@@ -4,6 +4,7 @@
 #include <Core/Macros.h>
 #include <Core/Memory.h>
 #include <Math/Rectangle.h>
+#include <Rendering/Surface.h>
 
 // ============================================================================
 // Slider.cpp - Slider implementation
@@ -214,18 +215,111 @@ void SliderClass::UpdateFromMouse(int32 mouseX, int32 mouseY) noexcept
 
 void SliderClass::Draw(Surface* pSurface)
 {
-    (void)pSurface;
-
     if (!IsVisible())
         return;
 
-    // The rendering layer would:
-    // 1. Draw the track (a thin rectangle in TrackColor).
-    // 2. Draw the filled portion (from min to current value) in FillColor.
-    // 3. If ShowTicks, draw tick marks along the track.
-    // 4. Draw the thumb (a small rectangle/circle in ThumbColor) at
-    //    GetThumbPosition().
-    // 5. If focused, draw a focus rectangle around the slider.
+    // 归一化取值是滑块绘制的真实数据源：填充长度与滑块位置都从它推导。
+    // 与 ValueToPixel() 的几何保持一致：trackStart = ThumbSize/2，
+    // 填充长度 = trunc(normalized * trackLen)。
+    const float normalized = GetNormalized();
+
+    if (!pSurface)
+    {
+        SetNeedsRedraw(false);
+        return;
+    }
+
+    const int32 w = GetWidth();
+    const int32 h = GetHeight();
+    const bool horizontal = (SliderOrientation == SliderStyle::Horizontal);
+    const int32 trackStart = ThumbSize / 2;
+    const int32 trackLen = (horizontal ? w : h) - ThumbSize;
+    if (w < 8 || h < 8 || trackLen <= 0)
+    {
+        SetNeedsRedraw(false);
+        return;
+    }
+
+    // ColorStruct -> 目标面原生像素（16bpp RGB565 / 32bpp ARGB / 8bpp 灰度）。
+    const int32 bpp = pSurface->GetBytesPerPixel();
+    auto toNative = [bpp](const ColorStruct& c) -> DWORD
+    {
+        if (bpp == 2)
+        {
+            const uint16 r5 = static_cast<uint16>(c.R >> 3);
+            const uint16 g6 = static_cast<uint16>(c.G >> 2);
+            const uint16 b5 = static_cast<uint16>(c.B >> 3);
+            return static_cast<DWORD>((r5 << 11) | (g6 << 5) | b5);
+        }
+        if (bpp == 4)
+        {
+            return (static_cast<DWORD>(c.A) << 24) |
+                   (static_cast<DWORD>(c.R) << 16) |
+                   (static_cast<DWORD>(c.G) << 8)  |
+                   static_cast<DWORD>(c.B);
+        }
+        return static_cast<DWORD>((c.R + c.G + c.B) / 3);
+    };
+
+    const DWORD trackColor = toNative(TrackColor);
+    const DWORD fillColor  = toNative(FillColor);
+    const DWORD thumbColor = toNative(ThumbColor);
+
+    const int32 x = GetX();
+    const int32 y = GetY();
+    const int32 barThick = 6;
+    const int32 fillLen = static_cast<int32>(normalized * static_cast<float>(trackLen));
+
+    Rectangle trackRect;
+    Rectangle fillRect;
+    if (horizontal)
+    {
+        trackRect = Rectangle(x + trackStart, y + (h - barThick) / 2,
+                              trackLen, barThick);
+        fillRect  = Rectangle(x + trackStart, y + (h - barThick) / 2,
+                              fillLen, barThick);
+    }
+    else
+    {
+        trackRect = Rectangle(x + (w - barThick) / 2, y + trackStart,
+                              barThick, trackLen);
+        fillRect  = Rectangle(x + (w - barThick) / 2, y + trackStart,
+                              barThick, fillLen);
+    }
+
+    pSurface->FillRectEx(nullptr, &trackRect, trackColor);
+    if (fillLen > 0)
+        pSurface->FillRectEx(nullptr, &fillRect, fillColor);
+
+    // ShowTicks: tick marks along the track.
+    if (ShowTicks && TickCount > 0)
+    {
+        for (int32 i = 0; i <= TickCount; ++i)
+        {
+            const int32 t = static_cast<int32>(
+                (static_cast<float>(i) / static_cast<float>(TickCount)) * trackLen);
+            Rectangle tick;
+            if (horizontal)
+                tick = Rectangle(x + trackStart + t, y + (h - barThick) / 2,
+                                 1, barThick);
+            else
+                tick = Rectangle(x + (w - barThick) / 2, y + trackStart + t,
+                                 barThick, 1);
+            pSurface->FillRectEx(nullptr, &tick, trackColor);
+        }
+    }
+
+    // Thumb: centred on the pixel position derived from the normalized value.
+    const int32 thumbPixel = trackStart + static_cast<int32>(
+        normalized * static_cast<float>(trackLen));
+    Rectangle thumbRect;
+    if (horizontal)
+        thumbRect = Rectangle(x + thumbPixel - ThumbSize / 2,
+                              y + (h - ThumbSize) / 2, ThumbSize, ThumbSize);
+    else
+        thumbRect = Rectangle(x + (w - ThumbSize) / 2,
+                              y + thumbPixel - ThumbSize / 2, ThumbSize, ThumbSize);
+    pSurface->FillRectEx(nullptr, &thumbRect, thumbColor);
 
     SetNeedsRedraw(false);
 }

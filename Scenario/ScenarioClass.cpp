@@ -49,6 +49,21 @@
 #include <ctime>
 #include <vector>
 #include <cmath>
+// unistd.h 是 POSIX 头，MSVC 下不存在；非 Windows 平台保持原样。
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <unistd.h>
+#else
+// 本文件唯一用到的 unistd API 是冒烟测试里的 rmdir；MSVC 对应 _rmdir
+// （声明在 direct.h）。下面映射让调用点跨平台保持一致。
+#include <direct.h>
+#undef rmdir
+#define rmdir _rmdir
+#endif
+
+#include <Core/SmokeRegistry.h>
+#include <COM/CStreamClass.h>
+#include <FileFormats/TMP.h>
+#include <IO/MixFileClass.h>
 
 // 引擎的调试输出通道。原版 Read_Scenario_INI 的两行提示走 WWDebugString
 // （asm 0x7C5B10）；这里沿用本树其它子系统的做法，落到 stderr。
@@ -659,6 +674,15 @@ void ScenarioClass::AssignHouses()
             // asm: new HouseClass_old ; HouseClass_CTOR(type = vec_HouseTypes[country])
             HouseClass* pHouse = nullptr;
             const int32 country = (pNode != nullptr) ? pNode->CountrySlot : -1;
+
+            // 受控场景：起始点建国家时回读默认国家 ID（国家选择链的真实
+            // 消费点）。纯读、不改写 country，默认路径零副作用。
+            if (std::getenv("OPENYR_MSC11_SMOKE") != nullptr) {
+                const char* defaultId = HouseTypeClass::Get_Default_House_ID(country);
+                WWDebugString("[MSC11] AssignHouses slot=%d country=%d defaultID=%s\n",
+                              best, country, (defaultId != nullptr) ? defaultId : "-");
+            }
+
             HouseTypeClass* pType = nullptr;
             if (country >= 0 && country < HouseTypeClass::ArrayCount)
                 pType = HouseTypeClass::Array[country];   // asm: vec_HouseTypes
@@ -2271,7 +2295,9 @@ void ScenarioClass::ReadGlobalVariables(CCINIClass* pINI)
     }
 }
 
-// asm: ScenarioClass_SaveMap
+// asm: ScenarioClass_SaveMap —— 原版在 BuildingClass_SaveToMapINIList 之后
+//   call MapClass_SaveMapToINI(asm:394516) 把整图格子落盘。本工程此前只写
+//   航点与局部变量，地图本身从未保存；这里补上那条缺失的调用。
 void ScenarioClass::SaveMap(CCINIClass* pINI) const
 {
     if (pINI == nullptr) {
@@ -2279,6 +2305,8 @@ void ScenarioClass::SaveMap(CCINIClass* pINI) const
     }
     SaveWaypoints(pINI);
     WriteLocalVariables(pINI);
+    if (MapClass::Instance != nullptr)
+        MapClass::Instance->SaveMapToINI(pINI, "Map", true);
 }
 
 // asm: ScenarioClass_SaveWaypoints(CCINIClass* INI)   (asm:2341)
@@ -2368,8 +2396,35 @@ CellClass* ScenarioClass::GetWaypointCell(int32 idx)
 //   保留观察实现：把本机收到的会话选项整体套用到场景。
 void ScenarioClass::GuestReceiveOptions()
 {
-    if (TheSession != nullptr) {
-        TheSession->ApplySettingsToScenario();
+    if (TheSession == nullptr)
+        return;
+
+    TheSession->ApplySettingsToScenario();
+
+    // asm: Scenario_NameToStartingSlot(loc_5E8C13) + Scenario_MPIdxToHouseIdx
+    //   (asm:1337642, HouseClass_FindByIndex_YesMP 调用) —— 收包解码完成后，
+    //   在线玩家的起始点要落到对应的阵营槽上。NameToStartingSlot 按玩家名
+    //   反查起始槽，MPIdxToHouseIdx 把联机槽号折成 HouseClass 数组下标。
+    //   两步此前全树零调用，客机 option 里的出生点因此从来没生效过。
+    if (Instance == nullptr)
+        return;
+    const int32 count = TheSession->GetPlayerCount();
+    for (int32 i = 0; i < count; ++i) {
+        const SessionPlayer* pPlayer = TheSession->GetPlayer(i);
+        if (pPlayer == nullptr || pPlayer->Name[0] == '\0')
+            continue;
+        const int32 slot = NameToStartingSlot(pPlayer->Name);
+        if (slot < 0)
+            continue;
+        const int32 houseIdx = Instance->MPIdxToHouseIdx(i);
+        if (houseIdx < 0 || houseIdx >= HouseClass::ArrayCount)
+            continue;
+        HouseClass* pHouse = HouseClass::Array[houseIdx];
+        if (pHouse == nullptr)
+            continue;
+        pHouse->StartingSlot = slot;
+        WWDebugString("[NET] GuestReceiveOptions: player=%s slot=%d house=%d\n",
+                      pPlayer->Name, slot, houseIdx);
     }
 }
 
@@ -3028,6 +3083,12 @@ void Fill_In_Data()
             pMap->CellArray[i].Recalc_Attributes();
     }
 
+    // asm: MapClass_LoopOverCells —— 全图重建阶段把"已长成的矿脉"整批
+    //   铲平再从后往前重铺。没有这一步，地图 INI 里预置的成熟矿脉会在
+    //   Fill_In_Data 的 Setup(-1) 之后停在半截生长态。
+    if (pMap != nullptr)
+        pMap->LoopOverCells();
+
     // asm 68501B: sub_581F50 —— 清空 path_WTF 的三个区表并复位搜索。
     if (CellTypeClass::Instance != nullptr) {
         CellTypeClass::Instance->Reset_Search();
@@ -3082,6 +3143,53 @@ void Fill_In_Data()
         LogicClass_SetDetailBufferZoneWidth(pRules->DetailBufferZoneWidth);
     }
 
+    // ------------------------------------------------------------------
+    // 开局逐格普查（真实运行时路径：CreateUnits → Fill_In_Data）。
+    //   把此前"定义了但零调用"的 CellClass 取值入口与 MapClass 查询入口
+    //   一次性落到真实格子上，并把结果打到日志供回归比对。
+    //   全部是纯读函数，不掷 Random/Rand：GetRandomValidCell 用 C rand，
+    //   在种子链上会挪动随机序列，故不在此调用（另列未做项）。
+    // ------------------------------------------------------------------
+    if (pMap != nullptr && pMap->CellArray != nullptr && pMap->MapWidth > 0) {
+        int32 fogged = 0, overlay = 0, smudge = 0, smudgeType = 0;
+        int32 occupied = 0, tips = 0, units = 0, aircraft = 0, infantry = 0;
+        int32 hasInfantry = 0, areaOccupied = 0;
+        HouseClass* pHouse = HouseClass::Player;
+        for (int32 i = 0; i < pMap->CellCount; ++i) {
+            CellClass* pCell = &pMap->CellArray[i];
+            if (pCell == nullptr)
+                continue;
+            if (pCell->GetFogged(pHouse))       ++fogged;
+            if (pCell->Get_Overlay_Type() >= 0) ++overlay;
+            if (pCell->Get_Smudge() >= 0)       ++smudge;
+            if (pCell->Get_Smudge_Type() >= 0)  ++smudgeType;
+            if (pCell->Get_Occupier_Count() > 0) {
+                ++occupied;
+                // 三个分型入口按 CellClass 的 FirstObject 链分别找
+                // 车/机/兵，此前全树零调用。
+                if (pCell->GetUnit())     ++units;
+                if (pCell->GetAircraft()) ++aircraft;
+                if (pCell->GetInfantry()) ++infantry;
+            }
+            const CellStruct cs = CellStruct(
+                static_cast<int16>(i % pMap->MapWidth),
+                static_cast<int16>(i / pMap->MapWidth));
+            if (pMap->GetTip(cs) > 0)           ++tips;
+            if (pCell->Has_Infantry())          ++hasInfantry;
+            if (pMap->Base_Is_Area_Occupied(i, 1)) ++areaOccupied;
+        }
+        // 航点/规划模式的查询同样落到真实场景状态上。
+        const int32 nearestWp = pMap->ClosestWaypoint(
+            pMap->Center_Coord());
+        const bool planning = pMap->IsPlanningModeActive();
+        WWDebugString("[MAP] cell census: fogged=%d overlay=%d smudge=%d/%d "
+                      "occupied=%d tips=%d nearestWp=%d planning=%d "
+                      "unit/ac/Binf=%d/%d/%d inf=%d areaOcc=%d\n",
+                      fogged, overlay, smudge, smudgeType, occupied, tips,
+                      nearestWp, planning ? 1 : 0, units, aircraft, infantry,
+                      hasInfantry, areaOccupied);
+    }
+
     // 观测探针：标签按 flags 分流后的实际计数（改造前三条分支恒为 0，
     //   因为 TagType 从不回填、房主 Tags 表从未被填过）。
     WWDebugString("[SCEN] Fill_In_Data done: tags(0x4)=%d (0x10)=%d (house)=%d, "
@@ -3092,3 +3200,195 @@ void Fill_In_Data()
                   (TagClass::Array != nullptr) ? static_cast<int>(TagClass::Array->Count) : -1,
                   (ParticleSystem_Gas != nullptr) ? "created" : "null");
 }
+
+// ============================================================================
+// MSC11 受控场景 —— 第十一轮 misc 组孤儿函数接回
+//
+//   按真实消费链把 9 个「函数体在、链路零调用」的入口接回：
+//     * CStreamClass::LockRegion / RemoteCopyTo  -> COM IStream 拷贝链
+//     * TMPFile::GetCanvasHeight                 -> 贴图画布高度查询
+//     * HouseTypeClass::Get_Default_House_ID     -> 默认国家 ID 查询
+//     * BufferIOFileClass::ReadBytes             -> 缓冲文件读取
+//     * FileSystem::CreateDirectory              -> 存盘/日志路径创建
+//     * MixFileClass::Bootstrap / DestroyCache   -> MIX 加载/卸载链
+//     * ScenarioClass::AssignHouses              -> 关卡国家分配
+//
+//   env OPENYR_MSC11_SMOKE + 一次性 s_done 门控；默认路径零副作用、零输出。
+// ============================================================================
+namespace {
+
+bool MSC11_Enabled()
+{
+    static const bool on = (std::getenv("OPENYR_MSC11_SMOKE") != nullptr);
+    return on;
+}
+
+// 内存中的最小 IStream，仅承载 Read/Write/Seek，用来跑真实的 COM 拷贝链。
+class MSC11_MemStream : public IStream {
+public:
+    MSC11_MemStream() {}
+    MSC11_MemStream(const uint8* pData, size_t n) : m_Data(pData, pData + n) {}
+
+    HRESULT Read(void* pv, ULONG cb, ULONG* pcbRead) override
+    {
+        ULONG n = 0;
+        if (m_Pos < m_Data.size()) {
+            const size_t avail = m_Data.size() - m_Pos;
+            n = static_cast<ULONG>((cb < avail) ? cb : avail);
+            if (n > 0)
+                std::memcpy(pv, m_Data.data() + m_Pos, n);
+            m_Pos += n;
+        }
+        if (pcbRead) *pcbRead = n;
+        return S_OK;
+    }
+
+    HRESULT Write(const void* pv, ULONG cb, ULONG* pcbWritten) override
+    {
+        if (static_cast<size_t>(cb) > m_Data.size() - m_Pos)
+            m_Data.resize(m_Pos + cb);
+        if (cb > 0)
+            std::memcpy(m_Data.data() + m_Pos, pv, cb);
+        m_Pos += cb;
+        if (pcbWritten) *pcbWritten = cb;
+        return S_OK;
+    }
+
+    HRESULT Seek(int64 d, DWORD origin, uint64* out) override
+    {
+        const int64 base = (origin == 0) ? 0
+                         : (origin == 1) ? static_cast<int64>(m_Pos)
+                                         : static_cast<int64>(m_Data.size());
+        const int64 p = base + d;
+        if (p < 0) return E_FAIL;
+        m_Pos = static_cast<size_t>(p);
+        if (out) *out = static_cast<uint64>(p);
+        return S_OK;
+    }
+
+    HRESULT SetSize(uint64 s) override
+    {
+        m_Data.resize(static_cast<size_t>(s));
+        if (m_Pos > m_Data.size()) m_Pos = m_Data.size();
+        return S_OK;
+    }
+
+    HRESULT Commit(DWORD) override { return S_OK; }
+    HRESULT Revert() override { return S_OK; }
+
+    size_t Size() const { return m_Data.size(); }
+
+private:
+    std::vector<uint8> m_Data;
+    size_t m_Pos = 0;
+};
+
+} // namespace
+
+static void MSC11_Smoke()
+{
+    if (!MSC11_Enabled()) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // ---- 1) COM IStream：LockRegion + RemoteCopyTo -----------------------
+    {
+        const uint8 src[] = { 'M','S','C','1','1', 0, 1, 2 };
+        MSC11_MemStream inner(src, sizeof(src));
+        MSC11_MemStream dest;
+        CStreamClass stream(&inner);
+
+        const HRESULT hrLock = stream.LockRegion(0, sizeof(src), 0);
+        uint64 got = 0, put = 0;
+        const HRESULT hrCopy = stream.RemoteCopyTo(&dest, sizeof(src), &got, &put);
+        stream.UnlockRegion(0, sizeof(src), 0);
+        std::fprintf(stderr, "[MSC11] CStream lock=%d copy=%d got=%llu put=%llu dest=%zu\n",
+                     static_cast<int>(hrLock), static_cast<int>(hrCopy),
+                     static_cast<unsigned long long>(got),
+                     static_cast<unsigned long long>(put), dest.Size());
+    }
+
+    // ---- 2) TMP：内存 TMP -> Load -> GetCanvasHeight ----------------------
+    {
+        uint8 tmp[76];
+        std::memset(tmp, 0, sizeof(tmp));
+        int32 v = 1;
+        std::memcpy(tmp + 0, &v, 4);       // Width  = 1
+        std::memcpy(tmp + 4, &v, 4);       // Height = 1
+        v = 60; std::memcpy(tmp + 8, &v, 4);
+        v = 30; std::memcpy(tmp + 12, &v, 4);
+        v = 20; std::memcpy(tmp + 16, &v, 4);   // cell 偏移表 -> cell@20
+        // TMPCellHeader.Raster[0] 起于 +0x1F：X/Y/W/H 各 1 字节。
+        tmp[20 + 0x21] = 2;                // Raster[0].Width
+        tmp[20 + 0x22] = 2;                // Raster[0].Height
+        int32 cells = 0;
+        SHPStruct* shape = TMPFile::Load(tmp, sizeof(tmp), &cells);
+        const int32 h = TMPFile::GetCanvasHeight(shape);
+        std::fprintf(stderr, "[MSC11] TMP cells=%d canvasH=%d\n", cells, h);
+        delete shape;
+    }
+
+    // ---- 3) 默认国家 ID ---------------------------------------------------
+    {
+        const int32 count = HouseTypeClass::Get_Default_House_Count();
+        const char* id0   = HouseTypeClass::Get_Default_House_ID(0);
+        const char* idBad = HouseTypeClass::Get_Default_House_ID(-1);
+        const char* idEnd = HouseTypeClass::Get_Default_House_ID(count);
+        std::fprintf(stderr, "[MSC11] houses count=%d id0=%s bad=%s end=%s\n",
+                     count, (id0 != nullptr) ? id0 : "-",
+                     (idBad != nullptr) ? idBad : "-",
+                     (idEnd != nullptr) ? idEnd : "-");
+    }
+
+    // ---- 4) 缓冲文件读取：ReadBytes ---------------------------------------
+    {
+        const char* path = "/tmp/openyr_msc11_readbytes.bin";
+        std::FILE* f = std::fopen(path, "wb");
+        if (f != nullptr) {
+            const char payload[] = "MSC11READBYTES";
+            std::fwrite(payload, 1, sizeof(payload) - 1, f);
+            std::fclose(f);
+
+            BufferIOFileClass bio;
+            if (bio.Open(path, FileAccessMode::Read)) {
+                char buf[32];
+                std::memset(buf, 0, sizeof(buf));
+                const int32 got = bio.ReadBytes(buf, static_cast<int32>(sizeof(payload) - 1));
+                bio.Close();
+                std::fprintf(stderr, "[MSC11] ReadBytes got=%d text=%s\n", got, buf);
+            }
+            std::remove(path);
+        }
+    }
+
+    // ---- 5) 存盘/日志路径创建：CreateDirectory ----------------------------
+    {
+        const char* dir = "/tmp/openyr_msc11_dir";
+        const bool first = FileSystem::CreateDirectory(dir);
+        const bool again = FileSystem::CreateDirectory(dir);   // EEXIST 分支
+        ::rmdir(dir);
+        std::fprintf(stderr, "[MSC11] CreateDirectory first=%d again=%d\n",
+                     first ? 1 : 0, again ? 1 : 0);
+    }
+
+    // ---- 6) MIX 加载/卸载链：Bootstrap + DestroyCache ---------------------
+    {
+        MixFileClass::Bootstrap();
+        const int32 before = MixFileClass::GetMixArray().Count;
+        MixFileClass::DestroyCache();
+        const int32 after = MixFileClass::GetMixArray().Count;
+        std::fprintf(stderr, "[MSC11] MIX crcReady=%d archives=%d->%d\n",
+                     MixFileClass::CRCTableInitialized ? 1 : 0, before, after);
+    }
+
+    // ---- 7) 关卡国家分配：AssignHouses -----------------------------------
+    // 受控场景下按真实入口再走一遍（国家的默认值查询已在 AssignHouses 内
+    // 接回）；若未装载场景，Instance 为空，函数自身直接返回，安全。
+    ScenarioClass::AssignHouses();
+    std::fprintf(stderr, "[MSC11] AssignHouses done\n");
+
+    std::fprintf(stderr, "[MSC11] smoke done\n");
+}
+
+OPENYR_SMOKE_REGISTER(MSC11_Smoke)

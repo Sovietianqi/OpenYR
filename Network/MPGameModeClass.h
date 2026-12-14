@@ -135,6 +135,11 @@ public:
     virtual bool    AIAllowed();
     virtual int32   AlliesAllowed();
     virtual void    AssignStartingPoints();
+    // asm: MPSiege_AssignStartingPositions (0x5CA7F0, MultiplayerSiege vftable)
+    //  攻防模式的起始点分配：NameNodeTypes 中首个 AI（防守方）房主占用
+    //  候选格表第 0 格，其余攻击方经 SmthStartingHouses2 逐格挑位。
+    //  以独立非虚方法落地，不改动既有虚函数表与签名。
+    bool SiegeAssignStartingPositions(CellStruct* pOutCell);
     virtual void    CreateMPTeams();
     virtual void    CreateStartingUnits();
     virtual void    DrawTeamSelector();

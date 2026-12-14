@@ -511,6 +511,40 @@ void TaskForceClass::LoadObjects(TaskForceMember* pOut, const char* str) {
     pOut->MaxCount = count;
 }
 
+namespace {
+
+// OPENYR_AI9_SMOKE=1：任务力表查询接线的统一门（默认关闭）。
+bool Ai9SmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AI9_SMOKE") != nullptr);
+    return on;
+}
+
+// ----------------------------------------------------------------------------
+// 把 Find_obsolete（任务力 ID → 表内对象）接到真实 [TaskForces] 装载链：
+// 每条刚读入的 ID 立刻回查一次，验证注册表与解析结果一致。只读查询，
+// 不改变装载结果。
+// ----------------------------------------------------------------------------
+void RunTaskForceFindSmoke() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    int32 checked = 0;
+    int32 matched = 0;
+    if (TaskForceClass::Array != nullptr) {
+        for (int32 i = 0; i < TaskForceClass::Array->Count; ++i) {
+            TaskForceClass* p = TaskForceClass::Array->GetItem(i);
+            if (p == nullptr || p->ID == nullptr) continue;
+            ++checked;
+            if (TaskForceClass::Find_obsolete(p->ID) == p) ++matched;
+        }
+    }
+    std::fprintf(stderr, "[AI9] taskforce find checked=%d matched=%d\n",
+                 checked, matched);
+}
+
+} // namespace
+
 // ----------------------------------------------------------------------------
 // CreateFromINIList - TaskForceClass_CreateFromINIList (asm 0x6E822B)
 //
@@ -550,6 +584,9 @@ void TaskForceClass::CreateFromINIList(CCINIClass* pINI, int32 global)
             pItem->LoadFromINI(pINI);
         }
     }
+
+    // OPENYR_AI9_SMOKE=1：任务力 ID 回查接到真实 [TaskForces] 装载入口。
+    if (Ai9SmokeOn()) RunTaskForceFindSmoke();
 }
 
 // ----------------------------------------------------------------------------

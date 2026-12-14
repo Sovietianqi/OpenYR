@@ -5,6 +5,39 @@
 #include <Houses/HouseClass.h>
 #include <Map/CellClass.h>
 #include <Map/MapClass.h>
+#include <Rules/RulesClass.h>
+#include <Game/Externs.h>
+#include <cmath>
+
+// ============================================================================
+// BuildingLightClass::GetMovementDelta (asm:158529)
+//
+//  asm: 取宿主 [this+0xE4] 与自身的 GetCoords(vt+48h) 相减，3D 距离开方后
+//  floor；小于 Rules+78Ch(SpotlightLocationRadius) 记 0，否则
+//  (dist - min) / ((Rules+788h(SpotlightMovementRadius) - min) / 5)。
+// ============================================================================
+int32 BuildingLightClass::GetMovementDelta() const
+{
+    if (OwnerBuilding == nullptr || TheRules == nullptr)
+        return 0;
+
+    const CoordStruct ownerPos = OwnerBuilding->GetCoords();
+    const CoordStruct lightPos = GetCoords();
+    const double dx = static_cast<double>(lightPos.X) - ownerPos.X;
+    const double dy = static_cast<double>(lightPos.Y) - ownerPos.Y;
+    const double dz = static_cast<double>(lightPos.Z) - ownerPos.Z;
+    const int32 dist = static_cast<int32>(std::floor(
+        std::sqrt(dx * dx + dy * dy + dz * dz)));
+
+    const int32 minRadius = TheRules->SpotlightLocationRadius;
+    if (dist < minRadius)
+        return 0;
+
+    const int32 span = TheRules->SpotlightMovementRadius - minRadius;
+    if (span <= 0)                 // asm 在 span==0 时会除零；此处保守返回 0
+        return 0;
+    return (dist - minRadius) / (span / 5);
+}
 
 // ============================================================================
 // BuildingLightClass::SetBehaviour (asm 0x436C40)

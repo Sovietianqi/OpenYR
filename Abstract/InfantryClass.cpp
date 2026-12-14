@@ -371,7 +371,9 @@ void InfantryClass::StopCrawling()
 void InfantryClass::GoProne()
 {
     IsProneNow = true;
-    IsCrawlingNow = false;
+    // asm: DoAction(seq_Down) 把爬行位清掉；与 Scatter 的 StartCrawling
+    //   构成一对入口，统一走姿态原语而不是直接改布尔。
+    StopCrawling();
 
     // asm: DoAction(seq_Down) 把 +0x6DB 置 1；序列本身由 DoAction 切换。
     //   本树没有独立的 DoAction(seq_Down)，在姿态入口直接落到 Prone 序列。
@@ -392,7 +394,8 @@ void InfantryClass::StandUp()
 
 void InfantryClass::Panic()
 {
-    IsCrawlingNow = false;
+    // asm: 恐慌打断爬行姿态，与普通行走姿态切换共用同一个原语。
+    StopCrawl();
     Scatter(CoordStruct{0, 0, 0}, true, false);
 }
 
@@ -416,11 +419,11 @@ void InfantryClass::Scatter(const CoordStruct& crd, bool ignoreMission, bool ign
     IsAiming = false;
 
     // Stand up from prone / deployed posture so the unit can run.
-    IsProneNow = false;
+    Unprone();
     IsDeployedNow = false;
 
     // Begin crawling (moving away from danger).
-    IsCrawlingNow = true;
+    StartCrawling();
 
     // Switch to the walk / crawl animation sequence.
     PlayAnim(Sequence::Walk, true, false);
@@ -1131,6 +1134,13 @@ void InfantryClass::Update()
 }
 
 void InfantryClass::SetMission(Mission mission) {
+    // asm: InfantryClass_4F4 → FootClass_AbandonHunt（asm:636006）。
+    //   追猎被新命令打断时必须先丢目标、撤目的地，否则步兵会一边走向
+    //   新任务一边继续追旧目标。调用要在覆盖 CurrentMission 之前——
+    //   AbandonHunt 以"当前任务仍是 Hunt"作为生效门。
+    if (CurrentMission == Mission::Hunt && mission != Mission::Hunt)
+        AbandonHunt();
+
     CurrentMission = mission;
 
     // The Sleep mission suspends all combat and movement activity until the
@@ -4788,6 +4798,27 @@ int32 InfantryClass::Mission_Enter()
         BuildingClass* pBldg = static_cast<BuildingClass*>(pTarget);
         if (GarrisonBuilding(pBldg))
             return 1;
+    }
+
+    // asm: UnitClass_On_Enter —— 目标是运兵车时由对方完成装载结算。
+    //   步兵需要先贴近一格，再由载具挂链 + 置 limbo（IFV 还会顺带占炮手位）。
+    if (pTarget != nullptr && pTarget->WhatAmI() == AbstractType::Unit)
+    {
+        CoordStruct tgt;
+        pTarget->GetCoords(&tgt);
+        if (GetCoords().DistanceFrom(tgt) > 0x100)
+        {
+            SetDestination(tgt);
+            return 0;
+        }
+
+        UnitClass* pTransport = static_cast<UnitClass*>(pTarget);
+        if (pTransport->On_Enter(this))
+        {
+            SetTarget(nullptr);
+            SetMission(Mission::Stop);
+            return 1;
+        }
     }
 
     return FootClass::Mission_Enter();

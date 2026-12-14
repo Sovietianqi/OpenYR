@@ -54,6 +54,12 @@ inline bool IsUsableTechno(TechnoClass* pTech) {
     return pTech != nullptr && !pTech->IsDead() && pTech->Health > 0;
 }
 
+// OPENYR_AI9_SMOKE=1：本 cpp 脚本命令读取接线的门（默认关闭）。
+bool Ai9SmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AI9_SMOKE") != nullptr);
+    return on;
+}
+
 inline TechnoClass* FirstUsableMember(TeamClass* pTeam) {
     if (pTeam == nullptr) return nullptr;
     for (int32 i = 0; i < pTeam->Members.Count; ++i) {
@@ -163,8 +169,14 @@ BuildingClass* FindFriendlyBuilding(TeamClass* pTeam, bool bunkerOnly) {
 
 // ============================================================================
 // 原版动作语义表 —— asm: switch_Team_ScriptCmd（65 项跳转表）
-//   顺序严格照抄跳转表，不得重排。越界的草案编号（如把 51 当
-//   FireAtAssigned）一律以本表为准。
+//   顺序严格照抄跳转表，不得重排。
+//   注：功能指标矩阵 A2 的草稿把 51..64 写成 PlayAnimType / FireAtAssigned /
+//   GatherAtAssigned / AttackAssigned / ChronoWarpAssigned / CaptureAssigned /
+//   MoveToCell / AttackCell / AttackMove / EnterBuilding / GarrisonStructure /
+//   MoveToCellFar / ClearAssigned / FollowAssigned。该草稿仅 51 与权威表一致；
+//   外部 RA2 脚本动作表也证实 52=DisplayTalkBubble、53/54=GatherAtEnemy/
+//   FriendlyBase、56/57=ChronoSphere/ChronoWarpToStructure、64=GarrisonStructure。
+//   因此本文件只对下表（=asm 权威跳转表）的 51..64 深化语义。
 // ============================================================================
 static const char* const kActionNames[] = {
     /* 0  */ "AttackTargetType",
@@ -314,8 +326,22 @@ void ScriptClass::Execute() {
         return;
     }
 
-    int32 action = ScriptType->ScriptActions[CurrentLine].Action;
-    int32 argument = ScriptType->ScriptActions[CurrentLine].Argument;
+    int32 action = 0;
+    int32 argument = 0;
+    // 开关打开时，逐行取令改走 ScriptTypeClass::GetCommand（与直接读
+    // ScriptActions[index] 完全等价的 const 访问器），让命令表查询进入
+    // 每一帧的真实脚本执行链；默认路径保持原来的直接读取。
+    if (Ai9SmokeOn()) {
+        ScriptType->GetCommand(CurrentLine, &action, &argument);
+        static int32 s_probe = 0;
+        if (s_probe++ == 0) {
+            std::fprintf(stderr, "[AI9] script exec line=%d action=%d arg=%d\n",
+                         (int)CurrentLine, (int)action, (int)argument);
+        }
+    } else {
+        action = ScriptType->ScriptActions[CurrentLine].Action;
+        argument = ScriptType->ScriptActions[CurrentLine].Argument;
+    }
 
     // OPENYR_TRIGDBG 下的脚本行追踪：把"本次派发的是第几行、哪个动作、
     // 由哪个处理函数执行"打到 stderr。GetLine / GetActionCount /
@@ -1309,6 +1335,9 @@ void ScriptClass::Action_IronCurtain(int32 argument) {
 void ScriptClass::Action_ChronoSphereToStructure(int32 argument) {
     if (Team != nullptr) {
         Team->ChronoSphereToStructure(reinterpret_cast<void*>(static_cast<intptr_t>(argument)));
+        // 本树的推进在 AdvanceLine()，Team_* 写的 +0x80 必须清掉，
+        // 否则 TeamClass::Update 下一帧会再推一次行（见文件头说明）。
+        Team->ActionExecuted = false;
     }
     AdvanceLine();
 }
@@ -1316,6 +1345,7 @@ void ScriptClass::Action_ChronoSphereToStructure(int32 argument) {
 void ScriptClass::Action_ChronoWarpToStructure(int32 argument) {
     if (Team != nullptr) {
         Team->ChronoWarpToStructure(reinterpret_cast<void*>(static_cast<intptr_t>(argument)));
+        Team->ActionExecuted = false;
     }
     AdvanceLine();
 }

@@ -48,6 +48,8 @@
 #include "Game/Game.h"
 #include "Math/FloatMath.h"
 #include "Helpers/AsmMath.h"
+#include "../Combat/WeaponWaveClass.h"   // wp22: 消费波束段渲染队列
+#include "../Objects/LineTrailClass.h"   // wp22: 推进并绘制尾迹
 
 #include <cstring>
 #include <cwchar>
@@ -1550,6 +1552,38 @@ void TacticalClass::Draw_Transient_Objects()
             pParticle->Draw(&screen, &clip);
         }
     }
+
+    // ---- 波束段（声波 / 磁能 / 激光）-------------------------------------
+    // WeaponWaveClass 的各 Draw_* 把几何与风格折算成段提交进队列；帧末由
+    // 战术层通过 GetSegmentQueue 取出并真正画线，随后清空，避免跨帧重画。
+    DynamicVectorClass<BeamSegment>* pSegments = WeaponWaveClass::GetSegmentQueue();
+    if (pSegments != nullptr && pSegments->Count > 0)
+    {
+        // 色系见 WeaponWaveClass::BeamSegment：绿/紫/红激光/磁波/声波/经典。
+        static const DWORD kBeamColors[6] = {
+            0x0000FF00u, 0x00FF00FFu, 0x000000FFu,
+            0x00FF00A0u, 0x00FFFFFFu, 0x000080FFu
+        };
+        Rectangle beamClip = clip;
+        for (int32 i = 0; i < pSegments->Count; ++i)
+        {
+            const BeamSegment& seg = (*pSegments)[i];
+            Point2D from = CoordsToScreen(seg.From);
+            Point2D to   = CoordsToScreen(seg.To);
+            from.X -= origin.X; from.Y -= origin.Y;
+            to.X   -= origin.X; to.Y   -= origin.Y;
+
+            const DWORD rgb = kBeamColors[seg.ColorIndex % 6];
+            (void)seg.Width;   // 宽度留给带 z 缓冲的束体后端；当前后端画单像素线
+            (void)seg.Phase;   // 相位由 WaveClass 的亮度 LUT 消费
+            pSrf->DrawLineEx(&beamClip, &from, &to, rgb);
+        }
+        pSegments->Clear();
+    }
+
+    // ---- 尾迹（UseLineTrail 对象，按 Decrement 逐帧淡出） ---------------
+    UpdateLineTrails();
+    DrawLineTrails(pSrf, origin);
 }
 
 // =============================================================================

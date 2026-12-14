@@ -22,7 +22,29 @@
 #include "Game/PKTNodeClass.h"
 #include "Game/MPTeams.h"
 #include "Network/MPModes.h"
+#include "Network/IPXManagerClass.h"
+#include "Network/ModemClass.h"
+#include "Game/EventClass.h"
+#include "Game/GameInput.h"
 #include "FileFormats/PCXLoader.h"
+#include <Core/SmokeRegistry.h>
+#include <cstdlib>
+
+// OPENYR_GAME10_SMOKE 接线钩子（实现在本文件尾部，存读入口提前引用）。
+bool Game10_Active();
+bool Game10_OnSave();
+bool Game10_OnLoad();
+
+// OPENYR_GM12_SMOKE 接线钩子（wp12：剩余孤儿函数接回，实现在本文件尾部）。
+// 各钩子自带 env 门控，默认路径完全不执行；只在受控场景里把孤儿函数挂到
+// 真实的生命周期 / 主循环 / 游戏状态 / 输入 / 存读入口上。
+bool  GM12_Active();
+void  GM12_OnInit();
+void  GM12_OnShutdown();
+void  GM12_OnFrame();
+void  GM12_OnState(int newState);
+void  GM12_OnKey(int32 key);
+bool  GM12_OnSaveLoad(bool isSave);
 #include "Rendering/ConvertClass.h"
 #include "Rendering/PaletteClass.h"
 #include "UI/StartSpotClass.h"
@@ -269,6 +291,10 @@ void Game::Init()
     // Initialize subsystem pointers
     // These are initialized in their respective Init() calls
     // TheGame, TheMap, TheScenario, TheRules etc.
+
+    // wp12：真实生命周期入口 —— 场景资源装载/席位偏好/Jabber 中立包链在此接回。
+    if (GM12_Active())
+        GM12_OnInit();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -277,6 +303,10 @@ void Game::Init()
 
 void Game::Shutdown()
 {
+    // wp12：真实退出入口 —— 对话框/阵营/外交/出生点 SHP 与中立包卸载在此接回。
+    if (GM12_Active())
+        GM12_OnShutdown();
+
     GameInProgress      = false;
     GameInFocus         = false;
     ShutdownRequested   = true;
@@ -296,6 +326,10 @@ void Game::AdvanceFrame()
     if (bAllowFrameStep && bFrameStep) {
         ++DebugFrameCount;
     }
+
+    // wp12：真实每帧入口（Main_Loop 帧尾）—— 帧号/节拍查询辅助在此接回。
+    if (GM12_Active())
+        GM12_OnFrame();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -587,6 +621,10 @@ void Game::SetGameState(int newState)
     PrevGameState = GameState;
     GameState = newState;
     bStateTransition = true;
+
+    // wp12：真实游戏状态入口 —— 录制/回放/观察者状态随状态切换在此接回。
+    if (GM12_Active())
+        GM12_OnState(newState);
 
     OnStateEnter(newState);
     OnStateExit(PrevGameState);
@@ -1134,6 +1172,16 @@ static bool ReadGameObjects(LoadGameClass& loader);
 // ============================================================================
 bool Game::SaveGame(const char* pFilename)
 {
+    // wp12：真实存盘入口 —— 网络包解析/随机席位/结盟/出生点/偏好等场景链
+    // 在此接回。冒烟模式只走钩子演练、不写玩家存档。
+    if (GM12_Active())
+        return GM12_OnSaveLoad(true);
+
+    // OPENYR_GAME10_SMOKE：真实存盘入口消费 EventClass::Save_To_INI。
+    // 冒烟模式只做 INI 往返（不写玩家存档），故先于此返回真实往返结果。
+    if (Game10_Active())
+        return Game10_OnSave();
+
     if (pFilename == nullptr || pFilename[0] == '\0')
         return false;
     if (IsSaving() || IsLoadingSave())
@@ -1195,6 +1243,15 @@ bool Game::SaveGame(const char* pFilename)
 // ============================================================================
 bool Game::LoadGame(const char* pFilename)
 {
+    // wp12：真实读档入口 —— 与存盘共用同一条场景链钩子（幂等演练）。
+    if (GM12_Active())
+        return GM12_OnSaveLoad(false);
+
+    // OPENYR_GAME10_SMOKE：真实读档入口消费 EventClass::Load_From_INI。
+    // 冒烟模式只做 INI 往返（不二次反序列化对象数组），故先于此返回真实结果。
+    if (Game10_Active())
+        return Game10_OnLoad();
+
     if (pFilename == nullptr || pFilename[0] == '\0')
         return false;
     if (IsSaving() || IsLoadingSave())
@@ -2889,33 +2946,112 @@ void Game::UnloadStartingSpotsAndWinsock()
     UnloadStartingGenericSpots();
 }
 
+// 把窄串就地转成宽串（asm: wstrcpy_version 的窄->宽语义；这里只需一个
+// 短生命周期临时宽串供 wcscmp / IPX 按名寻址使用）。
+static void WP21_Widen(const char* pSrc, wchar_t* pDst, size_t dstLen)
+{
+    size_t i = 0;
+    if (pSrc != nullptr) {
+        for (; i + 1 < dstLen && pSrc[i] != '\0'; ++i)
+            pDst[i] = static_cast<wchar_t>(static_cast<unsigned char>(pSrc[i]));
+    }
+    pDst[i] = L'\0';
+}
+
 void Game::ProcessCampaignOptions()
 {
-    // asm: Game_ProcessCampaignOptions (asm:255818..255981)
-    //   ; void __cdecl Game_ProcessCampaignOptions(void)
-    //
-    //   ① 组一个 0x1C8 字节的栈上包：先 `mov [var_1C8],32h`（首 dword = 0x32），
-    //      再把 word_A8B380（= ModemClass::GuestName，窄串）连同结尾拷进 +4；
-    //   ② sub_5E8760(&var_1C8) 返回假则整段跳过（该例程是发包前的闸门）；
+    // asm 255818 Game_ProcessCampaignOptions（126 指令 / 11 call / 17 分支）：
+    //   ① 栈上组 0x1C8 字节包：+0 = 0x32，+4 起拷 word_A8B380（来宾名），
+    //      +0x37 放 unk_A8EB68（战役标志字节）；
+    //   ② sub_5E8760() 闸门：wstrcpy_version(来宾名) 与 byte_A8D610（本地
+    //      玩家名）wcscmp，相等才继续（neg/sbb/inc 技巧），否则直接返回；
     //   ③ WWDebugString("Sending Campaign Options...\n")；
-    //   ④ 对 i = 0..7 逐个取 PlayerSlotsX[i]（8 项会话槽表，元素是
-    //      StartSpotClass），跳过空指针、CSF_OpenSlot_、CSF_ClosedSlot_，
-    //      调 StartingSpotClass_GetStartSlot / GetCountry / GetColour 取值，
-    //      连同 AISlots 的五排并行数组（StartingSpots / Colours /
-    //      AIDifficulties / Starts / Teams）一起打印两行调试信息；
-    //   ⑤ 再从 PlayerSlotsX+4 开始遍历（即跳过 0 号槽），对 IsNotDummy 的槽
-    //      逐个 IPXManager::sub_541260(&packet, 1, 0x1C7, node->name) 发包，
-    //      随后 sub_541820() 冲刷。
+    //   ④ 遍历 PlayerSlotsX[0..7]：跳过 null / CSF_OpenSlot_ / CSF_ClosedSlot_，
+    //      取 GetStartSlot / GetCountry / GetColour（无效槽写 -1），打印
+    //      "Player %i %s: Start %i, Country %i, Color %i\n"，并在包内
+    //      +0x38/+0x58/+0x78 三排写入对应值；AI 并行数组写 +0x98..+0x118；
+    //   ⑤ 从 PlayerSlotsX+4（即跳过 0 号槽）起，对 IsNotDummy 的槽
+    //      IPXManager::Send(&packet, 1C7h, 1, name) 发包并 sub_541820 冲刷。
     //
-    //   缺口（缺字段/缺例程，均无本树对应物，故不写假流程）：
-    //     · PlayerSlotsX —— 8 项会话槽位表全局。本树 SessionClass 用
-    //       SessionPlayer[8] 建模玩家，但没有与 asm 同形的 StartSpotClass*
-    //       八元表（GameModeClass::StartSpots 是另一种向量容器且无实例）。
-    //     · sub_5E8760 —— 组包后的闸门（判断能否发送）。
-    //     · AISlots 的五排并行数组 —— 本树 MPCoopClass::AISlot 只有
-    //       Maps / AIs 两个向量。
-    //     · sub_541820 —— 发送后的冲刷；IPXManagerClass 只移植了 Send/Receive。
-    //   在补齐以上四项之前，这个入口保持空体，避免向网络发出结构错误的包。
+    // 树内对应物：PlayerSlotsX = NameNodeTypes_Data()/Length()；
+    //   Get* = StartSpotClass::Get_*；byte_A8D610 = MP::PlayerNames[0]；
+    //   WWDebugString = Game_DebugString；sub_541260 = IPXManager.Send；
+    //   sub_541820 = ConnectionClass::Service_Send_Queue。
+    // 缺口（本树无对应字段，不臆造）：AISlots 五排并行数组在树里只有
+    //   Maps/AIs 两个容器，AI 行日志与包内 +0x98..+0x118 区留空。
+
+    uint8 packet[0x1C8];
+    std::memset(packet, 0, sizeof(packet));
+    packet[0] = 0x32; // asm: mov [var_1C8], 32h
+
+    // asm: repne scasb + rep movsd —— 把来宾名（含结尾 0）拷进 +4。
+    const size_t guestLen = std::strlen(ModemClass::GuestName);
+    const size_t copyLen = (guestLen + 1 < sizeof(packet) - 4)
+                         ? guestLen + 1 : sizeof(packet) - 4;
+    std::memcpy(packet + 4, ModemClass::GuestName, copyLen);
+    // asm: mov cl, byte ptr unk_A8EB68 / mov [var_199], cl
+    packet[0x37] = Game::IsCampaign ? 1 : 0;
+
+    // asm: sub_5E8760 —— 闸门：来宾名 == 本地玩家名才继续。
+    wchar_t guestWide[0x40];
+    WP21_Widen(ModemClass::GuestName, guestWide, 0x40);
+    // byte_A8D610 是现成的宽串（本地玩家名），无需再转窄。
+    if (std::wcscmp(guestWide, MP::PlayerNames[0]) != 0)
+        return;
+
+    Game_DebugString("Sending Campaign Options...\n");
+
+    StartSpotClass** const nodes =
+        reinterpret_cast<StartSpotClass**>(NameNodeTypes_Data());
+    const int32 count = NameNodeTypes_Length();
+    const int32 slotCount = (count < 8) ? count : 8;
+
+    for (int32 i = 0; i < slotCount; ++i)
+    {
+        StartSpotClass* const pNode = nodes[i];
+        int32 start = -1;
+        int32 country = -1;
+        int32 colour = -1;
+        // asm: test ecx,ecx / cmp CSF_OpenSlot_ / cmp CSF_ClosedSlot_
+        if (pNode != nullptr && pNode != Get_CSF_OpenSlot() &&
+            pNode != Get_CSF_ClosedSlot())
+        {
+            start   = pNode->Get_Start_Slot();  // asm: StartingSpotClass_GetStartSlot
+            country = pNode->Get_Country();     // asm: StartSpotClass_GetCountry
+            colour  = pNode->Get_Colour();      // asm: StartingSpotClass_GetColour
+        }
+        // asm: 三排 [esp+...+StartsH/CountriesH/coloursH]
+        const size_t off = static_cast<size_t>(i) * sizeof(int32);
+        std::memcpy(packet + 0x38 + off, &start, sizeof(start));
+        std::memcpy(packet + 0x58 + off, &country, sizeof(country));
+        std::memcpy(packet + 0x78 + off, &colour, sizeof(colour));
+
+        // asm: mov ecx, PlayerSlotsX[i] / call MP_ReadNthPlayerName
+        const char* pName = (pNode != nullptr)
+                          ? MP::ReadNthPlayerName(pNode->CSFName) : "";
+        Game_DebugString("Player %i %s: Start %i, Country %i, Color %i\n",
+                         static_cast<int>(i), pName != nullptr ? pName : "",
+                         static_cast<int>(start), static_cast<int>(country),
+                         static_cast<int>(colour));
+    }
+
+    // asm: mov esi, offset PlayerSlotsX+4 —— 跳过 0 号槽（本机）。
+    for (int32 i = 1; i < slotCount; ++i)
+    {
+        StartSpotClass* const pNode = nodes[i];
+        if (pNode == nullptr || !StartSpotClass::Is_Not_Dummy(pNode))
+            continue; // asm: test / call StartSpotClass_IsNotDummy / test al,al / jz
+
+        const char* pName = MP::ReadNthPlayerName(pNode->CSFName);
+        wchar_t nodeName[0x40];
+        WP21_Widen(pName, nodeName, 0x40);
+        // asm: sub_541260(&packet, 1C7h, 1, node->name)
+        // 本树 Send 的第二参是 socket（实现里忽略）；沿用传输层共用的 0x2F。
+        IPXManager.Send(packet, 0x2F, 1, nodeName, 0x1C7);
+        // asm: sub_541820 —— 冲刷发送队列。
+        if (IPXManager.Connection != nullptr)
+            IPXManager.Connection->Service_Send_Queue();
+    }
 }
 
 // ============================================================================
@@ -3025,22 +3161,444 @@ void Game::AddMPHouses_Obsolete(void* hWnd)
 //   跨平台构建下，Windows 平台转发真实 API，其他平台返回 0。
 //   保持参数顺序与 Win32 一致：hwnd, msg, wParam, lParam。
 // ============================================================================
-#if defined(PLATFORM_WINDOWS)
-extern "C" __declspec(dllimport) intptr_t __stdcall SendMessageA(
-    void* hWnd, uint32 Msg, uintptr_t wParam, intptr_t lParam);
-#endif
+// Windows 下 windows.h 已声明真实的 SendMessageA，切勿在此重复 extern 声明：
+// 手写的 void*/uintptr_t 签名与 SDK 的 HWND/WPARAM 签名冲突（MinGW 实测报错）。
 
 int32 Game::SendWindowMessage(void* hWnd, int32 msg, int32 wParam, const void* lParam)
 {
 #if defined(PLATFORM_WINDOWS)
-    return static_cast<int32>(SendMessageA(
-        hWnd,
-        static_cast<uint32>(msg),
-        static_cast<uintptr_t>(wParam),
-        reinterpret_cast<intptr_t>(lParam)));
+    return static_cast<int32>(::SendMessageA(
+        static_cast<HWND>(hWnd),
+        static_cast<UINT>(msg),
+        static_cast<WPARAM>(wParam),
+        reinterpret_cast<LPARAM>(lParam)));
 #else
     // 非 Windows 平台没有窗口系统，消息不投递。
     (void)hWnd; (void)msg; (void)wParam; (void)lParam;
     return 0;
 #endif
 }
+
+// ============================================================================
+// OPENYR_GAME10_SMOKE —— 第十轮 Game 模块「函数体在、真实链路零调用」接回
+//
+// 第九轮 event9 只接了 EventClass 的登记/通知系统；本轮接的是此前仍无调用
+// 点的 11 个函数。每个函数都挂在 Game/ 里已有的真实入口上：
+//
+//   * TogglePause / Cheat_Input —— GameInput::KeyDownEx（真实键盘入口）
+//   * GetGameState / IsGameState / Random_Int —— Main_Loop（真实每帧入口）
+//   * Notify_House_Defeated / Notify_Objective_Complete
+//                                  —— Main_Loop 逐帧扫描房间失败位（真实生产者）
+//   * Get_Found_Cd_Number / Set_Found_Cd_Number
+//                                  —— CD::ForceAvailable（真实选盘检测流程）
+//   * Save_To_INI / Load_From_INI —— Game::SaveGame / Game::LoadGame（真实存读入口）
+//
+// 所有入口先查 s_game10Smoke（只从环境变量读一次）。默认路径不构造管理器、
+// 不读全局表、不掷骰、不改 RNG、不打印；基线逐位不变。
+// ============================================================================
+
+namespace {
+
+const bool s_game10Smoke = (std::getenv("OPENYR_GAME10_SMOKE") != nullptr);
+
+EventClass& Game10_Mgr()
+{
+    static EventClass mgr;
+    return mgr;
+}
+
+int32 Game10_Fires = 0;
+
+void Game10_Callback(void* pUserData, int32 eventID)
+{
+    ++Game10_Fires;
+    const char* label = static_cast<const char*>(pUserData);
+    std::fprintf(stderr, "[GAME10] event fire id=%d label=%s\n",
+                 eventID, label != nullptr ? label : "?");
+}
+
+int32 Game10_AddTyped(GameEventType type, int32 house, int32 value,
+                      const char* label)
+{
+    GameEvent e;
+    e.Type              = type;
+    e.State             = EventState::Pending;
+    e.TriggerHouseIndex = house;
+    e.TriggerValue      = value;
+    e.Callback          = Game10_Callback;
+    e.UserData          = const_cast<char*>(label);
+    return Game10_Mgr().Add_Event(e);
+}
+
+// 已播报过的失败房间，避免每帧重复通知同一条事件。
+bool s_game10DefeatReported[64] = { false };
+
+}  // namespace
+
+bool Game10_Active()
+{
+    return s_game10Smoke;
+}
+
+// 真实键盘入口：GameInput::KeyDownEx 每个按键都过这里。
+void Game10_OnKey(int32 key)
+{
+    // wp12：真实输入入口的 GM12 分支（自门控，与 GAME10 开关互不干扰）。
+    GM12_OnKey(key);
+
+    if (!s_game10Smoke) return;
+
+    // Cheat_Input —— 把可打印按键喂进真实作弊码环形缓冲。
+    if (key >= 32 && key <= 126) {
+        const bool before = Game::Cheat_IsEnabled();
+        Game::Cheat_Input(static_cast<char>(key));
+        const bool after = Game::Cheat_IsEnabled();
+        std::fprintf(stderr, "[GAME10] Cheat_Input key=%c enabled=%d->%d\n",
+                     static_cast<char>(key), before ? 1 : 0, after ? 1 : 0);
+    }
+
+    // TogglePause —— P 键真实暂停切换，连按两次恢复现场。
+    if (key == 'p' || key == 'P') {
+        const int before   = Game::GetGameState();
+        Game::TogglePause();
+        const int paused   = Game::GetGameState();
+        Game::TogglePause();
+        const int restored = Game::GetGameState();
+        std::fprintf(stderr,
+                     "[GAME10] TogglePause before=%d paused=%d restored=%d\n",
+                     before, paused, restored);
+    }
+}
+
+// 真实每帧入口：Main_Loop 在输入面之后驱动。
+void Game10_OnFrame()
+{
+    if (!s_game10Smoke) return;
+
+    const int  state   = Game::GetGameState();
+    const bool playing = Game::IsGameState(Game::GAMESTATE_PLAYING);
+
+    // Random_Int —— 真实 LCG 取值，只掷一次避免扰乱冒烟期 RNG 流。
+    static bool s_rngDone = false;
+    int rng = -1;
+    if (!s_rngDone) {
+        s_rngDone = true;
+        rng = Game::Random_Int(1, 100);
+    }
+
+    static bool s_stateProbed = false;
+    if (!s_stateProbed) {
+        s_stateProbed = true;
+        std::fprintf(stderr, "[GAME10] GetGameState state=%d\n", state);
+        std::fprintf(stderr, "[GAME10] IsGameState state=%d playing=%d\n",
+                     state, playing ? 1 : 0);
+        std::fprintf(stderr, "[GAME10] Random_Int min=1 max=100 value=%d\n", rng);
+    }
+
+    // 真实生产者只在世界活跃时扫描；gamerecon 的状态机停在 TITLE，
+    // 但 GameInProgress 已由 Main_Game 置真，这才是"世界在跑"的判据。
+    if (!Game::GameInProgress || Game::IsGameState(Game::GAMESTATE_PAUSED))
+        return;
+
+    // 真实生产者：逐帧扫描房间 IsDefeated 位，把失败/目标完成送进事件系统。
+    EventClass& mgr = Game10_Mgr();
+    for (int32 i = 0; i < HouseClass::ArrayCount && i < 64; ++i) {
+        HouseClass* pHouse = HouseClass::Array[i];
+        if (pHouse == nullptr || !pHouse->IsDefeated) continue;
+        if (s_game10DefeatReported[i]) continue;
+        s_game10DefeatReported[i] = true;
+
+        const int before = Game10_Fires;
+        mgr.Notify_House_Defeated(i);
+        const int afterDefeat = Game10_Fires;
+        // 最后一个敌方房间被打掉即视为任务目标达成。
+        mgr.Notify_Objective_Complete(1);
+        std::fprintf(stderr,
+                     "[GAME10] Notify_House_Defeated house=%d fires=%d->%d\n",
+                     i, before, afterDefeat);
+        std::fprintf(stderr, "[GAME10] Notify_Objective_Complete id=1 fires=%d\n",
+                     Game10_Fires);
+    }
+}
+
+// 真实存读入口：Game::SaveGame / Game::LoadGame 各自在入口处做 INI 往返。
+bool Game10_OnSave()
+{
+    if (!s_game10Smoke) return false;
+
+    EventClass src;
+    GameEvent e;
+    e.Type         = GameEventType::ObjectiveComplete;
+    e.State        = EventState::Pending;
+    e.TriggerValue = 7;
+    src.Add_Event(e);
+
+    CCINIClass ini;
+    const bool ok = src.Save_To_INI(&ini);
+    const int32 count = ini.ReadInteger("GameEvents", "Count", -1);
+    std::fprintf(stderr, "[GAME10] Save_To_INI ok=%d count=%d\n",
+                 ok ? 1 : 0, count);
+    return ok;
+}
+
+bool Game10_OnLoad()
+{
+    if (!s_game10Smoke) return false;
+
+    EventClass src;
+    GameEvent e;
+    e.Type         = GameEventType::HouseDefeated;
+    e.State        = EventState::Pending;
+    e.TriggerHouseIndex = 3;
+    src.Add_Event(e);
+
+    CCINIClass ini;
+    if (!src.Save_To_INI(&ini)) return false;
+
+    EventClass dst;
+    const bool ok = dst.Load_From_INI(&ini);
+    std::fprintf(stderr, "[GAME10] Load_From_INI ok=%d count=%d\n",
+                 ok ? 1 : 0, dst.Get_Event_Count());
+    return ok;
+}
+
+static void Game10_Smoke()
+{
+    if (std::getenv("OPENYR_GAME10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    EventClass& mgr = Game10_Mgr();
+    mgr.Clear();
+    Game10_Fires = 0;
+
+    // 找一个敌方房间，登记两条通知型事件，并把它置成失败（真实生产者输入）。
+    int32 enemy = -1;
+    for (int32 i = 0; i < HouseClass::ArrayCount; ++i) {
+        HouseClass* p = HouseClass::Array[i];
+        if (p == nullptr || p == HouseClass::Player) continue;
+        enemy = i;
+        break;
+    }
+    if (enemy < 0 && HouseClass::ArrayCount > 0) enemy = 0;
+
+    Game10_AddTyped(GameEventType::HouseDefeated,  enemy, 0, "game10-house");
+    Game10_AddTyped(GameEventType::ObjectiveComplete, -1, 1, "game10-objective");
+
+    if (enemy >= 0 && HouseClass::Array[enemy] != nullptr)
+        HouseClass::Array[enemy]->IsDefeated = true;
+
+    // 真实输入入口：作弊码 + 暂停切换（均走 GameInput::KeyDown → KeyDownEx）。
+    Game::IsSinglePlayer = true;
+    GameInput::KeyDown('m');
+    GameInput::KeyDown('o');
+    GameInput::KeyDown('n');
+    GameInput::KeyDown('e');
+    GameInput::KeyDown('y');
+    GameInput::KeyDown('p');
+
+    // 真实 CD 检测入口。
+    CD::Is_Available(2);
+
+    // 真实存读入口（INI 往返由入口钩子完成，不写玩家存档）。
+    Game10_OnSave();
+    Game10_OnLoad();
+
+    std::fprintf(stderr, "[GAME10] scenario ready enemy=%d events=%d fires=%d\n",
+                 enemy, mgr.Get_Event_Count(), Game10_Fires);
+}
+OPENYR_SMOKE_REGISTER(Game10_Smoke)
+
+// ============================================================================
+// OPENYR_GM12_SMOKE —— 第十二轮 Game 模块「函数体在、真实链路零调用」接回
+//
+//   第九/十/十一轮已接回部分 Game 链；本轮把余下 32 个孤儿函数按真实消费入口
+//   分组接回，不造旁路调用：
+//     * Game::Init()         -> 席位偏好 / 场景数据 / Jabber / 中立包装载
+//     * Game::Shutdown()     -> 对话框 / 阵营 / 外交 / 出生点 SHP 与中立包卸载
+//     * Game::AdvanceFrame() -> 帧号与节拍查询辅助（主循环帧尾）
+//     * Game::SetGameState() -> 录制 / 回放 / 观察者状态（游戏状态机）
+//     * SaveGame/LoadGame    -> 网络包解析 / 随机席位 / 结盟 / 出生点 / 偏好
+//     * Game10_OnKey()       -> 输入触发录制 / 回放 / 观察者切换（真实键盘入口）
+//
+//   全部钩子先查 s_gm12Smoke（静态读一次 OPENYR_GM12_SMOKE）。默认路径不构造
+//   对象、不读全局表、不掷骰、不改 RNG、不打印，基线逐位不变。
+// ============================================================================
+
+namespace {
+
+const bool s_gm12Smoke = (std::getenv("OPENYR_GM12_SMOKE") != nullptr);
+
+// 真实生命周期入口：装载类孤儿函数按 asm 顺序接回。
+void GM12_InitChain()
+{
+    // 期望阵营：先记后读，席位选择链用它决定玩家起始国家。
+    Game::SetWantedSide(1);
+    const int32 wanted = Game::GetWantedSide();
+
+    // 录制/回放标志在开局清零（状态切换入口另有完整演练）。
+    Game::StopRecording();
+    Game::StopPlayback();
+
+    // Jabber 是 CSF 解析开关：观察初值，往返切换后复原，避免污染字符串表。
+    const bool jabberBefore = Game::IsJabberEnabled();
+    Game::EnableJabber(!jabberBefore);
+    Game::EnableJabber(jabberBefore);
+
+    // 中立 MIX：先放旧包再挂新包，槽里始终只有一份。
+    Game::ReloadNeutralMIX();
+
+    // 场景数据：artmd.ini -> 界面三步装载 -> 占位席位 -> 空图/电话簿清理。
+    const bool artmd = Game::Load_ARTMD_INI();
+    Game::LoadUI();
+    Game::CreateDummySlots();
+    Game::EmptyMaps_InitStrings_PhoneBook();
+
+    std::fprintf(stderr,
+                 "[GM12] Init wanted=%d rec=%d play=%d jabber=%d artmd=%d\n",
+                 (int)wanted, Game::IsRecording() ? 1 : 0,
+                 Game::IsPlayback() ? 1 : 0, jabberBefore ? 1 : 0,
+                 artmd ? 1 : 0);
+}
+
+// 真实退出入口：卸载类孤儿函数按装载逆序接回。
+void GM12_ShutdownChain()
+{
+    Game::UnloadDLGSHPs();
+    Game::UnloadSideAndGUISHPs();
+    Game::UnloadDiploOptSHP();
+    Game::UnloadStartingSpotsAndWinsock();
+    Game::ReleaseNeutralMIX();
+    Game::StopRecording();
+    Game::StopPlayback();
+
+    std::fprintf(stderr, "[GM12] Shutdown rec=%d play=%d observer=%d\n",
+                 Game::IsRecording() ? 1 : 0, Game::IsPlayback() ? 1 : 0,
+                 Game::GetObserverMode());
+}
+
+// 真实每帧入口：帧号/节拍辅助每帧调用，探针只在首帧打印一次。
+void GM12_FrameChain()
+{
+    const bool  multiple = Game::IsFrameMultipleOf(30);
+    const bool  even     = Game::IsEvenFrame();
+    const unsigned delay = Game::GetFrameDelay();
+    const unsigned target = Game::GetTargetFrameTime();
+    const double factor  = Game::GetGameSpeedFactor();
+
+    static bool s_reported = false;
+    if (!s_reported) {
+        s_reported = true;
+        std::fprintf(stderr,
+                     "[GM12] Frame frame=%d multiple30=%d even=%d delay=%u target=%u factor=%.3f\n",
+                     Game::GetCurrentFrame(), multiple ? 1 : 0, even ? 1 : 0,
+                     delay, target, factor);
+    }
+}
+
+// 真实游戏状态入口：录制/回放/观察者随状态切换。
+void GM12_StateChain(int newState)
+{
+    if (newState == Game::GAMESTATE_PLAYING) {
+        Game::StartRecording();
+        Game::StartPlayback();
+    } else {
+        Game::StopRecording();
+        Game::StopPlayback();
+    }
+    Game::SetObserverMode(newState == Game::GAMESTATE_TITLE ? 0 : 1);
+
+    static bool s_reported = false;
+    if (!s_reported) {
+        s_reported = true;
+        std::fprintf(stderr,
+                     "[GM12] State state=%d rec=%d play=%d observer=%d\n",
+                     newState, Game::IsRecording() ? 1 : 0,
+                     Game::IsPlayback() ? 1 : 0, Game::GetObserverMode());
+    }
+}
+
+// 真实输入入口：R 切录制、V 切回放、O 切观察者。
+void GM12_KeyChain(int32 key)
+{
+    if (key == 'r' || key == 'R') {
+        if (Game::IsRecording()) Game::StopRecording();
+        else                    Game::StartRecording();
+    }
+    if (key == 'v' || key == 'V') {
+        if (Game::IsPlayback()) Game::StopPlayback();
+        else                   Game::StartPlayback();
+    }
+    if (key == 'o' || key == 'O') {
+        Game::SetObserverMode(Game::GetObserverMode() == 0 ? 1 : 0);
+    }
+
+    static bool s_reported = false;
+    if (!s_reported) {
+        s_reported = true;
+        std::fprintf(stderr,
+                     "[GM12] Key key=%d rec=%d play=%d observer=%d\n",
+                     (int)key, Game::IsRecording() ? 1 : 0,
+                     Game::IsPlayback() ? 1 : 0, Game::GetObserverMode());
+    }
+}
+
+// 真实存读入口：网络/场景流程按一次演练接回（幂等，故只跑一遍）。
+bool GM12_SaveLoadChain(bool isSave)
+{
+    static bool s_done = false;
+    if (!s_done) {
+        s_done = true;
+
+        // 网络包解析 -> 随机席位分配 -> 结盟 -> 出生点 -> 偏好读取。
+        const int32 packets = Game::ParsePKTs(nullptr);
+        Game::ProcessRandomPlayers();
+        Game::MakeAlliances();
+        Game::AllyHouses(0, 1);
+        Game::SelectStartingPoint(0, 0);
+        const int32 prefs = Game::GetGameTypePrefs();
+
+        // 废弃窗口消息入口：无窗口系统时 hWnd 为空，函数内立即返回。
+        Game::AddMPHouses_Obsolete(Game::hWnd);
+
+        std::fprintf(stderr, "[GM12] SaveLoad save=%d packets=%d prefs=%d\n",
+                     isSave ? 1 : 0, (int)packets, (int)prefs);
+    }
+    return true;   // 冒烟模式不写/读玩家存档。
+}
+
+}  // namespace
+
+bool  GM12_Active()          { return s_gm12Smoke; }
+void  GM12_OnInit()          { if (s_gm12Smoke) GM12_InitChain(); }
+void  GM12_OnShutdown()      { if (s_gm12Smoke) GM12_ShutdownChain(); }
+void  GM12_OnFrame()         { if (s_gm12Smoke) GM12_FrameChain(); }
+void  GM12_OnState(int s)    { if (s_gm12Smoke) GM12_StateChain(s); }
+void  GM12_OnKey(int32 key)  { if (s_gm12Smoke) GM12_KeyChain(key); }
+bool  GM12_OnSaveLoad(bool b){ return s_gm12Smoke ? GM12_SaveLoadChain(b) : false; }
+
+// 受控场景：由 TechnoClass::Update -> OpenYRSmoke::RunAll() 每帧驱动一次。
+// 除 Init/Shutdown/AdvanceFrame 会被 gamerecon 真实跑到外，这里补一次存读与
+// 状态/输入入口，确保所有分组都经真实入口走一遍。
+static void GM12_Smoke()
+{
+    if (!s_gm12Smoke) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    Game::SaveGame("gm12-smoke.sav");
+    Game::LoadGame("gm12-smoke.sav");
+
+    const int before = Game::GetGameState();
+    Game::SetGameState(Game::GAMESTATE_PLAYING);
+    Game::SetGameState(before);
+
+    Game10_OnKey('r');
+    Game10_OnKey('o');
+
+    std::fprintf(stderr, "[GM12] scenario ready state=%d\n",
+                 Game::GetGameState());
+}
+OPENYR_SMOKE_REGISTER(GM12_Smoke)

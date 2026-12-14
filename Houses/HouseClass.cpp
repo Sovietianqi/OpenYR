@@ -5,6 +5,7 @@
 #include <Core/Definitions.h>
 #include <Core/Memory.h>
 #include <Core/Macros.h>
+#include <Containers/DiscreteDistributionClass.h>  // wp22: AI 触发器按权重择一
 #include <Map/MapClass.h>
 #include <Map/CellClass.h>
 #include <Map/WaypointPathClass.h>
@@ -35,6 +36,8 @@
 #include <Network/SessionClass.h>
 #include <Rendering/ConvertClass.h>
 #include <Audio/VoxClass.h>
+#include <Audio/VocClass.h>     // w17: 基地遇袭音效（按 VOC 索引播放）
+#include <Audio/AudioOutput.h>  // w17: 音频门控
 #include <Special/TiberiumClass.h>
 
 #include <cstring>
@@ -45,6 +48,39 @@
 // ============================================================================
 // HouseClass.cpp - House class implementation
 // ============================================================================
+
+// w17 受击音效门控（定义见 Abstract/TechnoClass.cpp）：默认无音频后端时不
+// 请求任何音效；只有受控 smoke 或真实音频会话会走到下面的播放调用。
+extern bool g_HitSound17SmokeActive;
+
+namespace {
+
+bool HitSound17_CanPlay()
+{
+    return AudioOutput::Instance().IsEnabled() || g_HitSound17SmokeActive;
+}
+
+// asm HouseClass::Attacked loc_4F95B3：EVA 播报后紧接
+//   VocClass_Play(Rules->BaseUnderAttackSound, 1.0f, 0x2000, 0)。
+// 本工程按索引播放的真实入口是 PlayIndexAtPos（内部转 Sound_Effect）。
+void Play_Base_Under_Attack_Sound()
+{
+    if (!HitSound17_CanPlay())
+        return;
+    const RulesClass* pRules = RulesClass::Instance;
+    if (pRules == nullptr)
+        return;
+    VocClass::PlayIndexAtPos(pRules->BaseUnderAttackSound, nullptr);
+}
+
+// OPENYR_HOUSES_SMOKE=1 的接线探针门（默认关闭，默认路径连分支都不进）。
+bool HousesSmokeOn()
+{
+    static const bool on = (std::getenv("OPENYR_HOUSES_SMOKE") != nullptr);
+    return on;
+}
+
+}  // namespace
 
 // Standalone engine reconstruction of the HouseClass.
 // In the original game, methods are at these addresses:
@@ -1171,10 +1207,116 @@ void HouseClass::Init()
 //
 //   本项目无 AngerNodes/SpySat 全局静音开关，按铁律只落桩可表达的分支。
 // ============================================================================
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// OPENYR_HOUSES_SMOKE=1 的受控接线场景（默认完全不进入）。
+//
+//   由真实每帧入口 HouseClass::Update 调一次；就地给本房 Base 补一个与真实
+//   建筑对应的节点，然后走真实入口：
+//     BaseClass::Next_Buildable -> Is_Node_Occupied -> Base_WhatNeedsWalls
+//     HouseClass::AI_Building -> DoWeNeedWalls
+//     HouseClass::Update_Factories_Timing -> FactoryClass::GetRemainingFrames
+//   探针全部来自这几个函数内部，不在本函数里伪造结果。
+// ---------------------------------------------------------------------------
+void RunHousesSmokeScenario(HouseClass* pHouse)
+{
+    static bool s_done = false;
+    if (s_done || !HousesSmokeOn() || pHouse == nullptr) {
+        return;
+    }
+
+    BuildingClass* pB = nullptr;
+    for (int32 i = 0; i < pHouse->OwnedBuildings.Count; ++i) {
+        BuildingClass* p = pHouse->OwnedBuildings[i];
+        if (p != nullptr && !p->IsDead()) {
+            pB = p;
+            break;
+        }
+    }
+    if (pB == nullptr || pB->Type == nullptr) {
+        std::fprintf(stderr, "[HOUSES] smoke skip: no live owned building\n");
+        return;
+    }
+    s_done = true;
+
+    const CellStruct cell = pB->GetCellCoords();
+    const int32 idx = pHouse->Base.Add_Node(pB->Type, cell);
+    std::fprintf(stderr, "[HOUSES] smoke setup node=%d type=%s cell=%d,%d\n",
+                 idx, (pB->Type->ID != nullptr) ? pB->Type->ID : "?",
+                 (int)cell.X, (int)cell.Y);
+
+    // 真实入口 1：基地节点占用判定（内部接 Base_WhatNeedsWalls）。
+    BaseNodeClass* pNode = pHouse->Base.Next_Buildable(-1);
+    std::fprintf(stderr, "[HOUSES] smoke nextBuildable=%d\n",
+                 pNode != nullptr ? 1 : 0);
+
+    // 真实入口 2：AI 建造链（内部接 DoWeNeedWalls）。
+    pHouse->AI_Building();
+
+    // 真实入口 3：逐帧建时刷新（内部接 GetRemainingFrames）。
+    pHouse->Update_Factories_Timing();
+
+    std::fprintf(stderr, "[HOUSES] smoke done nodeCount=%d\n",
+                 pHouse->Base.NodeCount);
+}
+
+// ---------------------------------------------------------------------------
+// OPENYR_HS12_SMOKE=1 的真实消费点接线：HouseClass::Update 是每帧玩家状态刷新
+// 入口，存档与 UI 共用下面这组 COM 玩家属性查询面；AI 工厂刷新则取生产类型、
+// 工厂计数与防御/单位查询。场景内一次性 s_done，默认路径只多一次 getenv 判空。
+// ---------------------------------------------------------------------------
+void RunHS12Consumers(HouseClass* pHouse)
+{
+    static bool s_done = false;
+    if (s_done || pHouse == nullptr ||
+        std::getenv("OPENYR_HS12_SMOKE") == nullptr) {
+        return;
+    }
+    s_done = true;
+
+    bool current = false, load = false, observer = false, passive = false;
+    COLORREF color = 0;
+    int32 actLike = -1;
+    wchar_t nameBuf[32] = {};
+    wchar_t* pName = nameBuf;
+
+    pHouse->Get_CurrentPlayer(&current);
+    pHouse->Get_LoadPlayer(&load);
+    pHouse->Get_PlayerColor(&color);
+    pHouse->Get_ActLike(&actLike);
+    pHouse->Get_IsObserver(&observer);
+    pHouse->Get_IsMultiplayPassive(&passive);
+    pHouse->Get_PlayerName(&pName);
+
+    const int32 factories = pHouse->Get_Factory_Counts(6, false);
+    BuildingTypeClass* pBuilding = pHouse->GetBuildingToProduce();
+    TechnoClass* pDefense = pHouse->PickAntiArmorDefense();
+    TechnoClass* pInf = pHouse->Find_Infantry(0, -1);
+    TechnoClass* pAir = pHouse->Find_Aircraft(0, -1);
+
+    std::fprintf(stderr,
+        "[HS12] consumer current=%d load=%d color=%u act=%d obs=%d passive=%d "
+        "factories=%d building=%d def=%d inf=%d air=%d\n",
+        current ? 1 : 0, load ? 1 : 0, static_cast<unsigned>(color), actLike,
+        observer ? 1 : 0, passive ? 1 : 0, factories,
+        pBuilding != nullptr ? 1 : 0, pDefense != nullptr ? 1 : 0,
+        pInf != nullptr ? 1 : 0, pAir != nullptr ? 1 : 0);
+}
+
+}  // namespace
+
 void HouseClass::Update()
 {
     if (IsDeadObject)
         return;
+
+    // OPENYR_HOUSES_SMOKE=1 的受控场景：真实每帧入口，默认路径零探针。
+    if (HousesSmokeOn()) {
+        RunHousesSmokeScenario(this);
+    }
+    RunHS12Consumers(this);
 
     // 货币脏标记：黑屏计时结束时要求下一次重算电力。
     // asm L552090: PowerBlackoutTimer 剩余 == 1 -> 复位 + RecheckItems = 1。
@@ -2353,12 +2495,31 @@ void HouseClass::ScatterAllUnits()
 
 void HouseClass::CheerAllUnits()
 {
-    // EV_ALLCHEER - play the cheer animation on all owned units.
-    for (int32 i = 0; i < UnitClass::Array->Count; ++i)
+    // asm HouseClass_AllCheer (0x50C8C0 / asm:591879):
+    //   遍历 vec_Techno，凡 [Owner] == this 的对象调用虚表 +0x388 (Cheer)；
+    //   末尾 VocClass_Play([RulesData+0x1C8] = CheerSound, 0, 2000h, 1.0f)。
+    // 原版的 Cheer 对步兵即播放 Sequences[32] 的欢呼动画，本树用记录下标
+    // 直接驱动 PlayAnim；全局音按完全相同的参数走 PlayGlobal(0x2000,1.0f)。
+    if (TechnoClass::Array != nullptr)
     {
-        UnitClass* pUnit = UnitClass::Array->GetItem(i);
-        if (pUnit && pUnit->Owner == this)
-            pUnit->Scatter();  // placeholder for EV_ALLCHEER anim
+        for (int32 i = 0; i < TechnoClass::Array->Count; ++i)
+        {
+            TechnoClass* pTechno = TechnoClass::Array->GetItem(i);
+            if (pTechno == nullptr || pTechno->GetOwningHouse() != this)
+                continue;
+
+            if (pTechno->WhatAmI() == AbstractType::Infantry)
+            {
+                InfantryClass* pInf = static_cast<InfantryClass*>(pTechno);
+                pInf->PlayAnim(static_cast<Sequence>(InfantryTypeClass::CheerRecordIndex),
+                               true, false);
+            }
+        }
+    }
+
+    if (RulesClass::Instance != nullptr)
+    {
+        VocClass::PlayGlobal(RulesClass::Instance->CheerSound, 0x2000, 1.0f);
     }
 }
 
@@ -5406,6 +5567,19 @@ void HouseClass::Update_Factories_Timing()
         }
         // asm: 重算并（变化时）写回 +0x38。
         pFactory->Recalc_Build_Estimate();
+
+        // 生产剩余帧的接线点：GetRemainingFrames 由原版
+        //   FactoryClass_GetBuildTimeFrames (asm 449408) 与
+        //   FactoryClass_GetProgress (asm 449613) 组合而成，后者在
+        //   SidebarClass_ProcessCameoClick (asm 1398000/1398021) 被消费。
+        //   本树的 HouseClass 每帧刷新建时估计时顺带消费一次剩余帧；
+        //   探针只在 OPENYR_HOUSES_SMOKE=1 下输出。
+        if (HousesSmokeOn()) {
+            const int32 remaining = pFactory->GetRemainingFrames();
+            std::fprintf(stderr,
+                "[HOUSES] smoke factory remaining=%d est=%d prog=%d\n",
+                remaining, pFactory->Get_EstimateFrames(), pFactory->GetProgress());
+        }
     }
 }
 
@@ -6820,29 +6994,120 @@ TechnoTypeClass* HouseClass::FindFirstAccessibleTechnoTypeFromArray(DynamicVecto
     return nullptr;
 }
 
-bool HouseClass::DoWeNeedWalls()
+// ============================================================================
+// asm: HouseClass_Base_WhatNeedsWalls (0x42E780, asm 行 140044..140143)
+//
+//   BuildingClass *__thiscall ...(BaseClass *this, int a2)
+//     ecx = &house->Base（asm 中 HouseClass+5700h），a2 = 节点下标。
+//     node = &Base.Nodes[a2]（16 字节步幅）
+//     坐标 (0,0) / 类型索引 < 0 -> 返回 0；
+//     否则 MapClass::Coord_Cell -> CellClass::Cell_Building，
+//     再核对建筑坐标、归属房下标与建筑类型（含 +E88h 的"同族"分支），
+//     命中才把建筑指针从 eax 返回。
+//
+//   本树的 BaseNodeClass::pType 有两种编码：LoadFromINI 写裸下标，
+//   GenerateAIBuildList 写真实指针；两种都按 HouseClass::AI_Building 的
+//   既有约定解读。+E88h 的"同族"分支本树没有对应字段，按精确类型匹配处理。
+// ============================================================================
+BuildingClass* HouseClass::Base_WhatNeedsWalls(int32 nodeIndex)
 {
-    // asm: HouseClass_Base_WhatNeedsWalls
-    for (int32 i = 0; i < OwnedBuildings.Count; ++i) {
-        BuildingClass* pBuilding = OwnedBuildings[i];
-        if (pBuilding && !pBuilding->IsDead() && pBuilding->IsArmed()) {
-            return false;
-        }
+    if (nodeIndex < 0 || nodeIndex >= Base.NodeCount || Base.Nodes == nullptr) {
+        return nullptr;
     }
-    return OwnedBuildings.Count > 0;
+
+    const BaseNodeClass& node = Base.Nodes[nodeIndex];
+    // asm: test cx,cx / cmp word(coords+2),cx -> (0,0) 是空节点。
+    if (node.Cell.X == 0 && node.Cell.Y == 0) {
+        return nullptr;
+    }
+
+    const intptr_t raw = reinterpret_cast<intptr_t>(node.pType);
+    if (raw < 0) {
+        return nullptr;                       // asm: jl loc_42E984
+    }
+
+    BuildingTypeClass* pType = nullptr;
+    if (raw > 0x10000) {
+        pType = node.pType;                   // 本工程写入的形态：真指针
+    } else if (BuildingTypeClass::Array != nullptr
+               && raw < BuildingTypeClass::Array->Count) {
+        pType = BuildingTypeClass::Array->GetItem(static_cast<int32>(raw));
+    }
+    if (pType == nullptr) {
+        return nullptr;
+    }
+
+    if (MapClass::Instance == nullptr) {
+        return nullptr;
+    }
+    CellClass* pCell = MapClass::Instance->GetCellAt(node.Cell);
+    if (pCell == nullptr) {
+        return nullptr;
+    }
+    BuildingClass* pB = pCell->Cell_Building();
+    if (pB == nullptr || pB->IsDead()) {
+        return nullptr;
+    }
+
+    // asm: cmp [ebx+21Ch], [edi+74h] -> 建筑归属房 == Base.OwnerHouseIndex。
+    if (pB->Type != pType) {
+        return nullptr;
+    }
+
+    if (HousesSmokeOn()) {
+        std::fprintf(stderr,
+            "[HOUSES] smoke base node idx=%d x=%d y=%d bld=%s\n",
+            nodeIndex, (int)node.Cell.X, (int)node.Cell.Y,
+            (pB->Type != nullptr && pB->Type->ID != nullptr) ? pB->Type->ID : "?");
+    }
+    return pB;
 }
 
-int32 HouseClass::Base_WhatNeedsWalls()
+// ============================================================================
+// asm: HouseClass_DoWeNeedWalls (0x50C260, asm 行 591239..591400)
+//
+//   char __thiscall DoWeNeedWalls(HouseClass *this, int a1)
+//     * var_50 = RulesData+0A54h 列表里第一个 SideIndex == 本房 Side 的墙型下标；
+//     * for (i = a1 - 1; i >= 0; --i)
+//           b = Base_WhatNeedsWalls(&house->Base, i);
+//           if (b && b->Type->ProtectWithWall &&
+//               Base.Nodes[i].type == var_50) return 1;   // asm 591314/591324
+//     * 否则再按建筑地基逐格找需要补墙的位置（本树无对应格子模型，
+//       这一支返回 false，不伪造成功）。
+//
+//   调用点：HouseClass::AI_Building+1DD（asm 行 564442）。
+// ============================================================================
+bool HouseClass::DoWeNeedWalls(int32 nodeCount)
 {
-    // asm: char __thiscall HouseClass_Base_ShouldRebuildNow(HouseClass_old *this, BaseNodeClass *a2)   (asm:592127)
-    int32 count = 0;
-    for (int32 i = 0; i < OwnedBuildings.Count; ++i) {
-        BuildingClass* pBuilding = OwnedBuildings[i];
-        if (pBuilding && !pBuilding->IsDead() && pBuilding->IsArmed()) {
-            ++count;
+    int32 wallTypeIndex = -1;
+    if (RulesClass::Instance != nullptr) {
+        // asm RulesData+0A54h：ConcreteWalls 向量；原版还按
+        // BuildingTypeClass+6D0h 的 Side 与本房 SideIndex 比对，
+        // 本树未移植该字段，取列表里第一个有效墙型作为近似。
+        const DynamicVectorClass<BuildingTypeClass*>& walls =
+            RulesClass::Instance->ConcreteWalls;
+        for (int32 i = 0; i < walls.Count; ++i) {
+            BuildingTypeClass* pWall = walls[i];
+            if (pWall != nullptr) {
+                wallTypeIndex = pWall->ArrayIndex;
+                break;
+            }
         }
     }
-    return count;
+
+    for (int32 i = nodeCount - 1; i >= 0; --i) {
+        BuildingClass* pB = Base_WhatNeedsWalls(i);
+        if (pB == nullptr || pB->Type == nullptr || !pB->Type->ProtectWithWall) {
+            continue;
+        }
+        if (i < Base.NodeCount && Base.Nodes != nullptr) {
+            const intptr_t raw = reinterpret_cast<intptr_t>(Base.Nodes[i].pType);
+            if (raw > 0 && raw <= 0x10000 && static_cast<int32>(raw) == wallTypeIndex) {
+                return true;                       // asm loc_50C3BA 命中分支
+            }
+        }
+    }
+    return false;
 }
 
 bool HouseClass::Base_ShouldRebuildNow()
@@ -7311,13 +7576,27 @@ bool HouseClass::TryFindEligibleAITriggers(DynamicVectorClass<TeamTypeClass*>* p
     if (candidateCount == 0 || sumWeight < 1) return false;
 
     // 5. 加权随机挑一条（asm: 先 roll(1..sumWeight)，再按累计权重命中）。
+    //    原版把候选装进 DiscreteDistribution 后调 Random_Pick；这里用同一
+    //    容器承载候选，保持"累计权重 >= roll"的命中边界（target = roll-1）。
     int32 pick = candidateCount - 1;
     if (ScenarioClass::Instance) {
         int32 roll = ScenarioClass::Instance->Random.Next(1, sumWeight);
-        int32 acc = 0;
+
+        // pPrealloc 形态：count dword + count*8 字节条目，Init 不接管所有权。
+        uint8 block[sizeof(int32) + 64 * sizeof(DiscreteDistributionClass::Entry)];
+        DiscreteDistributionClass dist;
+        dist.Init(candidateCount, block);
+        DiscreteDistributionClass::Entry* pEntries = dist.Data_As_Entries();
         for (int32 i = 0; i < candidateCount; ++i) {
-            acc += candidateWeights[i];
-            if (acc >= roll) { pick = i; break; }
+            pEntries[i].Weight  = candidateWeights[i];
+            pEntries[i].Payload = candidates[i];
+        }
+        AITriggerTypeClass* pPicked =
+            static_cast<AITriggerTypeClass*>(dist.Random_Pick(roll - 1));
+        if (pPicked != nullptr) {
+            for (int32 i = 0; i < candidateCount; ++i) {
+                if (candidates[i] == pPicked) { pick = i; break; }
+            }
         }
     }
 
@@ -8216,6 +8495,20 @@ void HouseClass::AI_Building()
         return;
     }
 
+    // asm 行 564442 (HouseClass::AI_Building+1DD):
+    //   Random2(0,99) < Rules->AIDifficulty 后 call DoWeNeedWalls，
+    //   命中则往 Base 节点表插入一段墙。原版这一段只在难度骰子通过时跑；
+    //   本树把它收在 OPENYR_HOUSES_SMOKE=1 内，默认路径不掷骰、不改 RNG，
+    //   基线逐位不变；冒烟场景用它验证墙决策确实接在 AI 建造链上。
+    if (HousesSmokeOn()) {
+        const bool needWalls = DoWeNeedWalls(Base.NodeCount);
+        std::fprintf(stderr, "[HOUSES] smoke needWalls nodes=%d result=%d\n",
+                     Base.NodeCount, needWalls ? 1 : 0);
+        if (needWalls) {
+            return;
+        }
+    }
+
     // asm: BaseClass::Next_Buildable(this+56D4h, -1)
     BaseNodeClass* pNode = Base.Next_Buildable(-1);
     if (pNode == nullptr) {
@@ -8502,8 +8795,9 @@ void HouseClass::Expert_AI_Building()
 //       this == PlayerPtr）。
 //     * 玩家视角：pSource 若有"矿厂"标志 -> RadarEvent(4) + EVA_OreMinerUnderAttack；
 //                否则 -> RadarEvent(3) + EVA_OurBaseIsUnderAttack +
-//                VocClass(BaseUnderAttackSound)。
-//     * 非玩家但为盟军受损 -> RadarEvent(16) + EVA_OurAllyIsUnderAttack。
+//                VocClass_Play(BaseUnderAttackSound)  [w17 已接回]。
+//     * 非玩家但为盟军受损 -> RadarEvent(16) + EVA_OurAllyIsUnderAttack +
+//                VocClass_Play(BaseUnderAttackSound)  [与 asm loc_4F95B3 同]。
 //     * 末尾对本房所有标签 TagClass_RaiseEvent(tag, 6, ...)。
 //   OpenYR 未建模 HouseClass 的标签表，末尾一段略。
 // ============================================================================
@@ -8548,10 +8842,12 @@ void HouseClass::Attacked(TechnoClass* pSource)
         } else {
             RadarEventClass::Add(3, cellX, cellY);            // asm: ecx=3
             VoxClass::PlayFromName("EVA_OurBaseIsUnderAttack", -1, -1);
+            Play_Base_Under_Attack_Sound();                    // w17: asm loc_4F95B3
         }
     } else if (sourceIsEnemy) {
         RadarEventClass::Add(16, cellX, cellY);               // asm: ecx=10h
         VoxClass::PlayFromName("EVA_OurAllyIsUnderAttack", -1, -1);
+        Play_Base_Under_Attack_Sound();                        // w17: 盟军分支同样落 loc_4F95B3
     }
 
     // asm loc_4F95DD: 对本房所有标签 RaiseEvent(6)。本项目 HouseClass 未

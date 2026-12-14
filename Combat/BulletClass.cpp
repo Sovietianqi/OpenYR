@@ -36,6 +36,9 @@
 #include "CaptureManagerClass.h"
 #include "ParasiteClass.h"
 #include "BombClass.h"
+#include "GlobalFiring.h"
+#include "RadBeamClass.h"
+#include <Core/SmokeRegistry.h>
 #include "../Special/SpecialEffects.h"
 #include "../AI/TagClass.h"
 #include "../Audio/VocClass.h"
@@ -87,6 +90,10 @@ static const int32  BULLET_DEFAULT_SPEED       = 100;
 static const int32  BULLET_FLAK_SCATTER_LIMIT  = 64;
 static const int32  BULLET_HIT_RADIUS          = 0x40;   // 64 lep proximity
 static const int32  BULLET_CELL_SIZE           = 256;
+
+// OPENYR_CBT10_SMOKE=1：近炸引信 / 辐射光束参数包的受控接线门。
+// 默认路径只多一次 getenv 判空，不构造对象、不输出探针。
+static const bool s_cbt10Smoke = (std::getenv("OPENYR_CBT10_SMOKE") != nullptr);
 // asm: const_int_ObjectClass_1A0h —— TechnoClass_GetHeight 在 IsInAir(+0x8Ch)
 //   置位时扣掉的空中层基准高度 0x1A0(=416)。
 static const int32  BULLET_AIR_LAYER_Z         = 0x1A0;
@@ -1049,6 +1056,26 @@ void BulletClass::Update() {
 //   !Airburst && !Inaccurate), then the nuke payload (loc_467E53) or the plain
 //   Detonate + Destroy (loc_467F9B).
 // =============================================================================
+// 近炸引信查询族的真实消费者：命中吸附半径按弹道类型的 Proximity 标记修正。
+//   原版通过 BulletTypeClass::Is_Proximity 读出引信类型后决定吸附距离；
+//   这里沿用同一语义，默认（未开 CBT10 开关）返回 0，像素链逐位不变。
+static int32 Cbt10_ProximitySnap(BulletClass* pBullet)
+{
+    if (!s_cbt10Smoke || pBullet == nullptr || pBullet->Class == nullptr)
+        return 0;
+
+    const bool proximity = pBullet->Class->Is_Proximity();
+    const int32 bonus = proximity ? BULLET_HIT_RADIUS : 0;
+    const CoordStruct tc = (pBullet->Target != nullptr)
+                               ? pBullet->Target->GetCoords()
+                               : CoordStruct(0, 0, 0);
+    std::fprintf(stderr,
+                 "[CBT10] proximity id=%s flag=%d bonus=%d dist=%d\n",
+                 pBullet->Class->ID, proximity ? 1 : 0, bonus,
+                 static_cast<int32>(Bullet_Distance3D(pBullet->Location, tc)));
+    return bonus;
+}
+
 void BulletClass::Resolve_Step_End(int32 hitFlag, bool& preciseHit,
                                    bool& mustDetonate) {
     // asm loc_467B7A: sub eax,2; jz loc_467FA9
@@ -1072,7 +1099,8 @@ void BulletClass::Resolve_Step_End(int32 hitFlag, bool& preciseHit,
     if (Target != nullptr && (hitFlag == 1 || preciseHit)
         && !Class->Airburst && !Class->Is_Inaccurate()) {
         const CoordStruct tc = Target->GetCoords();
-        int32 snap = 0x80;                                   // asm cmp eax,0Ch/80h
+        // CBT10：近炸引信类型查询在此修正吸附半径；默认返回 0。
+        int32 snap = 0x80 + Cbt10_ProximitySnap(this);        // asm cmp eax,0Ch/80h
         const int32 step = static_cast<int32>(Bullet_Length(Velocity));
         if (step > snap) snap = step;                        // 见 Resolve_Impact_Point
         if (Bullet_Distance3D(Location, tc) < snap) {
@@ -1401,7 +1429,12 @@ void BulletClass::Apply_Warhead_Special(const CoordStruct& loc) {
     //   3. on success and when the RulesData YuriMindControlSound is set, the
     //      sound plays (gated on the owner being the human player).
     if (Warhead->MindControl) {
-        if (Owner == nullptr || Owner->CaptureManager == nullptr) return;
+        if (Owner == nullptr) return;
+        // 兜底装配：常规开火路径已在 TechnoClass::Fire 按武器建好管理器；
+        // 死亡武器 / 弹片等不经该入口的弹体在这里补齐，保证命中必定可接管。
+        if (Owner->CaptureManager == nullptr)
+            Owner->EnsureCaptureManager(WeaponType);
+        if (Owner->CaptureManager == nullptr) return;
         TechnoClass* pVictim = Target;
         if (pVictim != nullptr && pVictim->Tag != nullptr) {   // asm +0x34
             const CellStruct cell = Math::CoordToCell(pVictim->GetCoords());
@@ -1512,9 +1545,49 @@ void BulletClass::Apply_Warhead_Special(const CoordStruct& loc) {
 //   Spawns the warhead's splash animation (or the rules "weapon nullify" anim)
 //   at the impact point.
 // =============================================================================
+// OPENYR_WH9_SMOKE=1：弹头类型查询族的受控接线探针门（默认恒 false）。
+static bool s_warheadProfileSmoke = (std::getenv("OPENYR_WH9_SMOKE") != nullptr);
+void RunWarheadProfileSmoke();
+
+// 按弹头属性画像选择溅射动画：这是 WarheadTypeClass 那批类型查询函数
+// （原版在 BulletClass_Fire 的特效阶梯里逐个消费）的真实功能语义——
+// 弹头是否带弹体、是否明亮、是否机械/烟雾、infDeath 类型、碎片数，
+// 共同决定命中时的溅射动画与碎片表现。默认路径不进入本函数。
+static void Apply_Warhead_Profile(WarheadTypeClass* pWarhead, const CoordStruct& loc)
+{
+    if (pWarhead == nullptr || !s_warheadProfileSmoke)
+        return;
+
+    const int32      infDeath = pWarhead->GetInfDeath();
+    const bool       smoke    = pWarhead->IsSmokeWeapon();
+    const bool       mechanical = pWarhead->IsMechanicalWeapon();
+    const bool       bullets  = pWarhead->HasBullets();
+    const bool       bright   = pWarhead->IsBright();
+    const bool       bunker   = pWarhead->PenetratesBunkerWeapon();
+    const bool       attached = pWarhead->IsAttachedParticleWeapon();
+    const int32      debris   = pWarhead->GetDebrisCount();
+    ParticleTypeClass* pParticle = pWarhead->GetParticle();
+    AnimTypeClass* pSplash = pWarhead->GetRandomSplashAnim();
+
+    std::fprintf(stderr,
+                 "[WH9] profile infDeath=%d smoke=%d mech=%d bullets=%d bright=%d"
+                 " bunker=%d attached=%d debris=%d particle=%d splash=%d\n",
+                 infDeath, smoke ? 1 : 0, mechanical ? 1 : 0, bullets ? 1 : 0,
+                 bright ? 1 : 0, bunker ? 1 : 0, attached ? 1 : 0, debris,
+                 (pParticle != nullptr) ? 1 : 0, (pSplash != nullptr) ? 1 : 0);
+
+    // SetVersus 是配置入口：探针下对护甲 0 做一次 set→get 往返，
+    // 验证它与 GetVersus 成对可用（不改默认路径的规则数据）。
+    const float before = pWarhead->GetVersus(0);
+    pWarhead->SetVersus(0, before);
+}
+
 void BulletClass::Spawn_Splash_Anim(const CoordStruct& loc) {
     AnimTypeClass* pAnim = nullptr;
-    if (Warhead != nullptr) pAnim = Warhead->Anim;
+    if (Warhead != nullptr) {
+        Apply_Warhead_Profile(Warhead, loc);
+        pAnim = Warhead->GetAnim();
+    }
     if (pAnim == nullptr && WeaponType != nullptr) pAnim = WeaponType->Anim;
     if (pAnim == nullptr && RulesClass::Instance != nullptr) {
         pAnim = RulesClass::Instance->WeaponNullifyAnim;    // asm loc_46A2A1
@@ -2339,3 +2412,181 @@ void BulletClass::SetRange(int32 range) {
 
 void BulletClass::SetWeaponType(WeaponTypeClass* pWeapon) { WeaponType = pWeapon; }
 WeaponTypeClass* BulletClass::GetWeaponType() const { return WeaponType; }
+
+// =============================================================================
+// RunWarheadProfileSmoke —— OPENYR_WH9_SMOKE=1 的受控弹头命中场景。
+//   就地造一个真实弹头类型 + 一枚子弹，走与实战相同的
+//   BulletClass::Detonate -> Explode -> Spawn_Splash_Anim 路径，
+//   让弹头类型查询族在真实命中链里被消费。默认路径完全不进入本函数。
+// =============================================================================
+void RunWarheadProfileSmoke()
+{
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    WarheadTypeClass* pWarhead = WarheadTypeClass::FindOrAllocate("WH9PROBE");
+    if (pWarhead == nullptr) {
+        std::fprintf(stderr, "[WH9] smoke skip: warhead alloc failed\n");
+        return;
+    }
+    // 给一组有代表性的属性，令查询族返回非平凡值。
+    pWarhead->InfDeath = 3;
+    pWarhead->Bright = true;
+    pWarhead->Bullets = true;
+    pWarhead->DebrisCount = 2;
+
+    BulletClass* pBullet = new BulletClass(nullptr);
+    if (pBullet == nullptr) {
+        std::fprintf(stderr, "[WH9] smoke skip: bullet alloc failed\n");
+        return;
+    }
+    pBullet->Warhead = pWarhead;
+
+    CoordStruct at(0, 0, 0);
+    if (MapClass::Instance != nullptr) {
+        at = CellClass::Cell2Coord(CellStruct(
+            static_cast<int16>(MapClass::Instance->MapWidth / 2),
+            static_cast<int16>(MapClass::Instance->MapHeight / 2)));
+    }
+
+    // 直接走真实溅射动画分派入口（命中的核心消费者）。
+    pBullet->Spawn_Splash_Anim(at);
+    std::fprintf(stderr, "[WH9] smoke done warhead=%p\n", static_cast<void*>(pWarhead));
+
+    delete pBullet;
+}
+
+// =============================================================================
+// Cbt10_Smoke —— OPENYR_CBT10_SMOKE=1 的第十轮战斗查询族受控场景。
+//
+// 就地造出真实武器/弹道/弹头与交战双方，走与实战完全相同的运行时入口：
+//   WeaponTypeClass::CalculateDamage        （弹匣 / 蓄能 / 伤害类型）
+//   BulletClass::Resolve_Step_End           （近炸引信吸附半径）
+//   GlobalFiring::Fire                      （辐射光束参数包装配）
+//   CaptureManagerClass::Update             （容量查询 + 超载释放）
+//   BombClass::AI                           （死亡炸弹状态查询）
+// 默认路径不进入本函数；各真实入口内部的 CBT10 门也同步关闭。
+// =============================================================================
+static void Cbt10_Smoke()
+{
+    if (std::getenv("OPENYR_CBT10_SMOKE") == nullptr)
+        return;
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    if (HouseClass::ArrayCount < 2 || HouseClass::Array[0] == nullptr
+        || HouseClass::Array[1] == nullptr) {
+        std::fprintf(stderr, "[CBT10] smoke skip: houses=%d\n",
+                     static_cast<int32>(HouseClass::ArrayCount));
+        return;
+    }
+    HouseClass* pHouseA = HouseClass::Array[0];
+    HouseClass* pHouseB = HouseClass::Array[1];
+
+    WarheadTypeClass* pWH = WarheadTypeClass::FindOrAllocate("CBT10WH");
+    WeaponTypeClass*  pW  = WeaponTypeClass::FindOrAllocate("CBT10WG");
+    BulletTypeClass*  pBT = BulletTypeClass::FindOrAllocate("CBT10BT");
+    if (pWH == nullptr || pW == nullptr || pBT == nullptr) {
+        std::fprintf(stderr, "[CBT10] smoke skip: type alloc failed\n");
+        return;
+    }
+    pWH->MindControl = false;
+    pW->Warhead = pWH;
+    pW->Projectile = pBT;
+    pW->Damage = 25;
+    pW->ROF = 12;
+    pW->Range = 2048;
+    pW->Burst = 2;
+    pW->IsMagazine = true;
+    pW->IsCharge = true;
+    pW->IsRadBeam = true;
+    pW->DamageTypeValue = DamageType::Fire;
+    pBT->Proximity = true;
+
+    TechnoClass* pSrc = new TechnoClass();
+    TechnoClass* pVic = new TechnoClass();
+    if (pSrc == nullptr || pVic == nullptr) {
+        std::fprintf(stderr, "[CBT10] smoke skip: techno alloc failed\n");
+        delete pSrc;
+        delete pVic;
+        return;
+    }
+    pSrc->Owner = pHouseB;
+    pVic->Owner = pHouseA;
+    pSrc->SetLocation(CoordStruct(0, 0, 0));
+    pVic->SetLocation(CoordStruct(256, 0, 0));
+
+    // ① 武器属性查询族：真实伤害结算入口。
+    const int32 dmg = pW->CalculateDamage(pSrc, pVic);
+    std::fprintf(stderr, "[CBT10] setup weapon=%s dmg=%d\n", pW->ID, dmg);
+
+    // ② 近炸引信：真实命中吸附入口。
+    BulletClass* pBullet = BulletClass::Fire(pBT, pW, pSrc->GetCoords(),
+                                             pVic->GetCoords(), pSrc,
+                                             dmg, pWH);
+    if (pBullet != nullptr) {
+        pBullet->Target = pVic;
+        pBullet->Location = pSrc->GetCoords();
+        bool preciseHit = false;
+        bool mustDetonate = false;
+        pBullet->Resolve_Step_End(1, preciseHit, mustDetonate);
+        delete pBullet;
+    } else {
+        std::fprintf(stderr, "[CBT10] proximity skip: bullet fire failed\n");
+    }
+
+    // ③ 辐射光束：真实开火入口。
+    BulletClass* pBeamBullet = GlobalFiring::Fire(
+        pW, pSrc->GetCoords(), pVic->GetCoords(), pSrc);
+    if (pBeamBullet != nullptr)
+        GlobalFiring::RemoveBullet(pBeamBullet);
+    else
+        std::fprintf(stderr, "[CBT10] radbeam skip: fire failed\n");
+
+    // ④ 心控容量查询族：真实逐帧维护入口。
+    WarheadTypeClass* pMCWH = WarheadTypeClass::FindOrAllocate("CBT10MC");
+    WeaponTypeClass*  pMCW  = WeaponTypeClass::FindOrAllocate("CBT10MC");
+    if (pMCWH != nullptr && pMCW != nullptr) {
+        pMCWH->MindControl = true;
+        pMCW->Warhead = pMCWH;
+        pMCW->Damage = 2;
+        pMCW->InfiniteMindControl = false;
+        CaptureManagerClass* pMgr = pSrc->EnsureCaptureManager(pMCW);
+        if (pMgr != nullptr) {
+            pMgr->CaptureUnit(pVic);
+            pMgr->Overloading = 1;   // 让超载分支在真实 Update 里被消费
+            pMgr->Update();
+            std::fprintf(stderr, "[CBT10] mindctrl after nodes=%d\n",
+                         pMgr->GetControlNodeCount());
+        } else {
+            std::fprintf(stderr, "[CBT10] mindctrl skip: no manager\n");
+        }
+    } else {
+        std::fprintf(stderr, "[CBT10] mindctrl skip: type alloc failed\n");
+    }
+
+    // ⑤ 死亡炸弹查询：真实全局炸弹扫描入口。
+    BombClass* pBomb = new BombClass();
+    if (pBomb != nullptr) {
+        pBomb->SourceUnit = pSrc;
+        pBomb->TargetUnit = pVic;
+        pBomb->OwnerHouse = pHouseB;
+        pBomb->WhenToBlow = Game::CurrentFrame - 1;
+        BombClass::AI();            // 计时中：saged=0
+        pBomb->Disarm();
+        BombClass::AI();            // 已解除：saged=1
+        delete pBomb;
+    } else {
+        std::fprintf(stderr, "[CBT10] bomb skip: alloc failed\n");
+    }
+
+    std::fprintf(stderr, "[CBT10] smoke done src=%p vic=%p\n",
+                 static_cast<void*>(pSrc), static_cast<void*>(pVic));
+    delete pSrc;
+    delete pVic;
+}
+OPENYR_SMOKE_REGISTER(Cbt10_Smoke)

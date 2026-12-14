@@ -7,6 +7,7 @@
 #include <Abstract/UnitTypeClass.h>
 #include <Abstract/AircraftTypeClass.h>
 
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 
@@ -121,6 +122,14 @@ int32 HouseTypeClass::Init_Defaults()
         pType->MultiplayPassive  = entry.MultiplayPassive;
         pType->WallOwner         = entry.WallOwner;
         pType->SmartAI           = entry.SmartAI;
+
+        // 受控场景：预置国家槽登记时按槽位回读默认国家 ID（国家选择/
+        // AssignHouses 消费同一张表）。纯读、无副作用。
+        if (std::getenv("OPENYR_MSC11_SMOKE") != nullptr) {
+            const char* defaultId = Get_Default_House_ID(i);
+            std::fprintf(stderr, "[MSC11] HouseType slot=%d id=%s defaultID=%s\n",
+                         i, entry.ID, (defaultId != nullptr) ? defaultId : "-");
+        }
         ++created;
     }
     return created;

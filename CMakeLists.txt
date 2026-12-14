@@ -63,7 +63,7 @@ target_include_directories(gamerecon PRIVATE
 if(WIN32)
     target_link_libraries(gamerecon PRIVATE
         winmm ws2_32 ddraw dxguid dsound
-        user32 gdi32 kernel32 advapi32 shell32 comctl32
+        user32 gdi32 kernel32 advapi32 shell32 comctl32 version
     )
 elseif(PLATFORM_LINUX)
     target_link_libraries(gamerecon PRIVATE

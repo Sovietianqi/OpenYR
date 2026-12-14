@@ -436,8 +436,9 @@ bool TEventClass::ParseSaveString(const char* pString) {
 bool TEventClass::Evaluate(int32 eventKind, HouseClass* pHouse,
                            AbstractClass* pObject, TriggerClass* pTrigger,
                            bool* isRepeating) {
-    return EventClass::HasOccurred(this, eventKind, pHouse, pObject,
-                                   pTrigger, pObject, isRepeating);
+    // 走 asm 原名的真实入口（TriggerClass_HaveAllEventsOccured 的 call 点）。
+    return EventClass_HasOccured(this, eventKind, pHouse, pObject,
+                                 pTrigger, pObject, isRepeating);
 }
 
 // ============================================================================

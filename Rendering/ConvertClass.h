@@ -131,7 +131,17 @@ public:
     static ConvertClass* LoadFromPaletteFile(const char* pName);
 
 protected:
-    explicit ConvertClass(int) {} // noinit constructor
+    // noinit 构造：仍需把所有"析构会 free"的指针清零，否则委托构造
+    // （如 LightConvertClass：ConvertClass(0)）若未逐一赋值，析构会对
+    // 栈垃圾指针调用 free 而 SIGSEGV（OPENYR_RENDER_SMOKE 已复现）。
+    explicit ConvertClass(int) noexcept
+        : BytesPerPixel(2), ShadeCount(0), FullColorData(nullptr),
+          PaletteData(nullptr), ByteColorData(nullptr), CurrentZRemap(0),
+          HalfTranslucencyMask(0), QuatTranslucencyMask(0)
+    {
+        memset(Blitters, 0, sizeof(Blitters));
+        memset(RLEBlitters, 0, sizeof(RLEBlitters));
+    }
 
     // Build blitter tables
     void BuildBlitters(DSurface* pSurface, bool skipBlitters);

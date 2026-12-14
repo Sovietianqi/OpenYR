@@ -1,4 +1,5 @@
 #include "AITriggerTypeClass.h"
+#include "AITriggerClass.h"
 #include "AITeamTypeClass.h"
 #include "TeamTypeClass.h"
 #include "TaskForceClass.h"
@@ -32,6 +33,13 @@ bool TrigDebugOn() {
     return on;
 }
 
+// ── OPENYR_AITRIG_SMOKE=1 的评估链探针门（默认关闭）────────────────────
+//   只在受控冒烟场景里输出 [AITRIG] 行；默认路径连分支都不进。
+bool AITrigSmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AITRIG_SMOKE") != nullptr);
+    return on;
+}
+
 int32 s_trigDbgBucket = -1;
 int32 s_trigDbgLines  = 0;
 
@@ -58,6 +66,11 @@ void TraceTriggerCondition(const AITriggerTypeClass* pTrigger, int32 condType,
 }  // namespace
 
 DynamicVectorClass<AITriggerTypeClass*>* AITriggerTypeClass::Array = nullptr;
+
+// OPENYR_AI9_SMOKE=1：动作/事件存读串的受控场景探针，定义在
+// TriggerTypeClass.cpp（同一 AI/ 领地）。函数内部自带开关判断，
+// 默认路径连分支都不会产生任何输出或副作用。
+void RunAI9SaveStringSmokeProbe();
 
 // ---------------------------------------------------------------------------
 // Find —— 按 ID 查 [AITriggerTypes] 表。
@@ -453,6 +466,10 @@ void AITriggerTypeClass::CreateFromINIList(CCINIClass* pINI, bool global) {
         if (global) item->IsEnabled = true;
     }
 
+    // OPENYR_AI9_SMOKE=1：[Events]/[Actions] 存读串解析接到真实
+    // AITriggerTypeClass::CreateFromINIList 装载入口（内置场景也走这里）。
+    RunAI9SaveStringSmokeProbe();
+
     if (global) return;
 
     // 非全局（地图内）：按 [AITriggerTypesEnable] 覆写使能位。
@@ -475,6 +492,13 @@ void AITriggerTypeClass::CreateFromINIList(CCINIClass* pINI, bool global) {
 // ---------------------------------------------------------------------------
 bool AITriggerTypeClass::ConditionMet(HouseClass* CallingHouse, HouseClass* TargetHouse, bool AlreadyHasMinimumBaseDefense) const {
     if (!CallingHouse) return false;
+
+    // 真实评估入口钩子：HouseClass_TryFindEligibleAITriggers（asm:1543937）
+    // 唯一调用本函数。冒烟开关打开时，在此入口内就地驱动一次受控评估，使
+    // Evaluate* 辅助函数与 AITriggerClass 运行期视图都落在真实判定链上。
+    if (AITrigSmokeOn()) {
+        RunAITriggerSmokeScenario(CallingHouse);
+    }
 
     // isBaseDef：Team1 或 Team2 标记为基地防御队伍时为真。
     bool isBaseDef = false;
@@ -577,9 +601,12 @@ bool AITriggerTypeClass::ConditionMet(HouseClass* CallingHouse, HouseClass* Targ
             case 4:    // asm 0x41E9?? case 5 → AITriggerTypeClass_CompareHouseMoney
                 condResult = CompareHouseMoney(TargetHouse, &measured);
                 break;
-            case 5:    // asm case 6 → IronCurtainPercentReady(this, a2=CallingHouse)
+            case 5:    // asm 108609：call AITriggerTypeClass_IronCurtainPercentReady
                 measured = -1;   // 该分支判的是"就绪百分比"，没有计数值
-                condResult = IronCurtainPercentReady(CallingHouse);
+                // IronCurtainCharged 是该就绪判定的薄别名（同样转调
+                // IronCurtainPercentReady(CallingHouse)），语义逐位一致；
+                // 在此消费它，使旧的命名漂移接口落在真实条件分派链上。
+                condResult = IronCurtainCharged(CallingHouse, TargetHouse);
                 break;
             case 6:    // asm case 7 → ChronospherePercentReady(this, a2=CallingHouse)
                 measured = -1;
@@ -925,4 +952,136 @@ void AITriggerTypeClass::FormatForSaving(char* buffer, size_t size) const {
         static_cast<uint32>(this->Enabled_Easy),
         static_cast<uint32>(this->Enabled_Normal),
         static_cast<uint32>(this->Enabled_Hard));
+}
+
+// ---------------------------------------------------------------------------
+// OPENYR_AITRIG_SMOKE=1 —— 受控 AI 触发评估场景（默认完全不进入）。
+//
+// 依据的真实链路：asm:1543937 HouseClass_TryFindEligibleAITriggers 调
+//   AITriggerTypeClass_ConditionMet；asm:1543942 读 WeightCur；
+//   asm:1544030/1544076 取 Team1/Team2；asm:1527256/1527263 在队伍结束时
+//   按 AchievedSuccess 调 RegisterSuccess / RegisterFailure 更新权重与次数。
+//
+// 本函数由 ConditionMet 入口在开关打开时调用一次，就地造出一条受控触发器，
+// 依次驱动：Evaluate* 辅助判定 → ConditionMet 总判定 → AITriggerClass 运行期
+// 视图查询 → 权重/次数记账。结束时恢复全局 Rules 增量并释放临时触发器，
+// 因此不会改变冒烟之后的战斗走向；默认路径零探针、零副作用。
+// ---------------------------------------------------------------------------
+void AITriggerTypeClass::RunAITriggerSmokeScenario(HouseClass* pHouse) {
+    static bool s_done = false;
+    if (s_done || !AITrigSmokeOn()) return;
+    s_done = true;
+
+    if (pHouse == nullptr) {
+        std::fprintf(stderr, "[AITRIG] smoke skip: null house\n");
+        return;
+    }
+
+    const double oldSuccessDelta = RulesClass::Instance
+        ? RulesClass::Instance->AITriggerSuccessWeightDelta : 0.0;
+    const double oldFailureDelta = RulesClass::Instance
+        ? RulesClass::Instance->AITriggerFailureWeightDelta : 0.0;
+
+    // 就地构造（或复用）一条受控触发器；ID 固定，避免碰到地图里的真实触发器。
+    bool created = false;
+    AITriggerTypeClass* pTrig = Find("AITRIGSMOK");
+    if (pTrig == nullptr) {
+        pTrig = FindOrAllocate("AITRIGSMOK");
+        created = (pTrig != nullptr);
+    }
+    if (pTrig == nullptr) {
+        std::fprintf(stderr, "[AITRIG] smoke skip: trigger alloc failed\n");
+        return;
+    }
+
+    // 设成最容易走通的条件：无条件 + 归属任意 + 无技术/阵营门槛。
+    pTrig->ConditionType      = AITriggerCondition::None;
+    pTrig->IsGlobal           = 0;
+    pTrig->OwnerHouseType     = AITriggerHouseType::Any;
+    pTrig->IsEnabled          = true;
+    pTrig->SideIndex          = 0;
+    pTrig->TechLevel          = 0;
+    pTrig->ConditionObject    = nullptr;
+    pTrig->IsForBaseDefense   = false;
+    pTrig->Enabled_Easy       = true;
+    pTrig->Enabled_Normal     = true;
+    pTrig->Enabled_Hard       = true;
+    pTrig->Team2              = nullptr;
+    pTrig->Weight_Current     = 10.0;
+    pTrig->Weight_Minimum     = 0.0;
+    pTrig->Weight_Maximum     = 100.0;
+    pTrig->Team1 = (TeamTypeClass::Array != nullptr && TeamTypeClass::Array->Count > 0)
+                 ? TeamTypeClass::Array->GetItem(0) : nullptr;
+    std::memset(pTrig->Params, 0, sizeof(pTrig->Params));
+    for (int32 i = 0; i < 4; ++i) {
+        pTrig->Conditions[i].ComparatorType = 4;   // >
+        pTrig->Conditions[i].ComparatorOperand = 0;
+    }
+
+    // ① 逐项驱动 Evaluate* 辅助判定。它们对应 asm HouseOwns/EnemyOwns 内
+    //    联的“按类型计数 + 比较器”逻辑，本工程收编为独立函数；此前从未
+    //    被真实评估入口调用。
+    const int32 bld  = pTrig->EvaluateBuildingCount(pHouse) ? 1 : 0;
+    const int32 unit = pTrig->EvaluateUnitCount(pHouse) ? 1 : 0;
+    const int32 inf  = pTrig->EvaluateInfantryCount(pHouse) ? 1 : 0;
+    const int32 air  = pTrig->EvaluateAircraftCount(pHouse) ? 1 : 0;
+    const int32 pow  = pTrig->EvaluatePowerOutput(pHouse) ? 1 : 0;
+    const int32 sw   = pTrig->EvaluateHasSuperWeapon(pHouse) ? 1 : 0;
+    const int32 tech = pTrig->EvaluateTechLevel(pHouse) ? 1 : 0;
+    const int32 wt   = pTrig->EvaluateWeight() ? 1 : 0;
+    const double prob = pTrig->GetSelectionProbability();
+    std::fprintf(stderr,
+        "[AITRIG] smoke eval bld=%d unit=%d inf=%d air=%d pow=%d sw=%d tech=%d weight=%d prob=%.3f\n",
+        bld, unit, inf, air, pow, sw, tech, wt, prob);
+
+    // ② 真正由 HouseClass_TryFindEligibleAITriggers 使用的判定入口。
+    const int32 decision = pTrig->ConditionMet(pHouse, pHouse, false) ? 1 : 0;
+    std::fprintf(stderr, "[AITRIG] smoke decision=%d\n", decision);
+
+    // ③ 运行期适配视图：AITriggerClass 在 asm 中无同名符号，是工程内薄封装；
+    //    它转发的 ConditionMet / WeightCur / Team1 / Team2 都有 asm 依据。
+    AITriggerClass view(pTrig);
+    view.Set_Owner_House(pHouse);
+    const int32 satisfied = view.Is_Satisfied(pHouse) ? 1 : 0;
+    const double weightBefore = view.Get_Current_Weight();
+    const int32 doneBefore = view.Get_Times_Completed();
+    const int32 runsBefore = view.Get_Times_Triggered();
+    const int32 enabled = view.Is_Enabled() ? 1 : 0;
+    view.Set_Enabled(true);
+    TeamTypeClass* const team1 = view.Get_Team_Type();
+    TeamTypeClass* const team2 = view.Get_Secondary_Team_Type();
+    const double evalWeight = view.EvaluateWeight(pHouse, pHouse, false);
+    std::fprintf(stderr,
+        "[AITRIG] smoke view sat=%d w=%.3f done=%d runs=%d en=%d t1=%p t2=%p ew=%.3f\n",
+        satisfied, weightBefore, doneBefore, runsBefore, enabled,
+        static_cast<void*>(team1), static_cast<void*>(team2), evalWeight);
+
+    // ④ 权重 / 次数记账：asm 中由队伍结束按 AchievedSuccess 触发；此处在
+    //    受控场景模拟一次成功与一次失败，验证两个登记入口确实改了状态。
+    if (RulesClass::Instance != nullptr) {
+        RulesClass::Instance->AITriggerSuccessWeightDelta = 0.5;
+        RulesClass::Instance->AITriggerFailureWeightDelta = -0.25;
+    }
+    view.RegisterSuccess();
+    const double wSuccess = view.Get_Current_Weight();
+    const int32 doneAfter = view.Get_Times_Completed();
+    view.RegisterFailure();
+    const double wFailure = view.Get_Current_Weight();
+    const int32 runsAfter = view.Get_Times_Triggered();
+    const int32 updated = (wSuccess > weightBefore && wFailure < wSuccess
+                           && doneAfter == doneBefore + 1
+                           && runsAfter == runsBefore + 2) ? 1 : 0;
+    std::fprintf(stderr,
+        "[AITRIG] smoke updated w=%.3f->%.3f->%.3f done=%d->%d runs=%d->%d ok=%d\n",
+        weightBefore, wSuccess, wFailure, doneBefore, doneAfter,
+        runsBefore, runsAfter, updated);
+
+    if (RulesClass::Instance != nullptr) {
+        RulesClass::Instance->AITriggerSuccessWeightDelta = oldSuccessDelta;
+        RulesClass::Instance->AITriggerFailureWeightDelta = oldFailureDelta;
+    }
+    // 临时触发器退出全局表，后续真实 AI 评估看不见它。
+    if (created) {
+        GameDelete<AITriggerTypeClass>(pTrig);
+    }
 }

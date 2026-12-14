@@ -104,7 +104,10 @@ bool WaypointPathClass::WaypointExistsHere(const CellStruct& cell) const
 
 void WaypointPathClass::AddWaypoint(const CellStruct& cell)
 {
-    if (NodeCount >= NodeCapacity) {
+    // 构造时 Nodes 为 nullptr、NodeCapacity 预置为 DefaultCapacity；首次写入
+    // 必须先分配底层数组，否则写入空指针。这是原实现遗漏的容量边界，功能等价
+    // 地补上 nullptr 判定（后续仍按倍增扩容语义）。
+    if (Nodes == nullptr || NodeCount >= NodeCapacity) {
         const int32 newCapacity = (NodeCapacity > 0) ? NodeCapacity * 2 : DefaultCapacity;
         CellStruct* pNew = new CellStruct[newCapacity];
         for (int32 i = 0; i < NodeCount; ++i) {

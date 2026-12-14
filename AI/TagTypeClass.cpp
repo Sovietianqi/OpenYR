@@ -1,6 +1,8 @@
 #include "TagTypeClass.h"
 #include "TriggerTypeClass.h"
 #include "TriggerClass.h"
+#include "TEventClass.h"
+#include "TActionClass.h"
 #include "TagClass.h"
 #include "../Abstract/AbstractTypeClass.h"
 #include "../Abstract/AbstractClass.h"
@@ -116,6 +118,73 @@ TagClass* TagTypeClass::CreateInstance(TagTypeClass* pSource)
     return pNew;
 }
 
+namespace {
+
+// OPENYR_AI9_SMOKE=1：标签判定/查找接线的统一门（默认关闭）。
+bool Ai9SmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AI9_SMOKE") != nullptr);
+    return on;
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
+// 标签穿线/胜负判定 + 按 ID/名称查找接线。
+//
+// 落点是真实场景装载入口 TagTypeClass::CreateFromINIList（WinMain 在
+// TriggerTypeClass::CreateFromINIList 之后调用）。开关打开时构造一条含
+// 事件 0x19(CrossHorizontal) / 0x1A(CrossVertical) 与 AllowWin 动作的
+// 触发器链，经 TagClass 实例逐项询问，并用真实类型表验证
+// FindByNameOrID。scratch 触发器/事件/动作/标签都是 noinit 栈对象，
+// 不进全局表；唯一登记项在退出前摘除。
+// ----------------------------------------------------------------------------
+void RunAI9TagQuerySmokeProbe() {
+    if (!Ai9SmokeOn()) return;
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    TriggerTypeClass trigger(noinit);
+    TEventClass horizontal(noinit);
+    TEventClass vertical(noinit);
+    TActionClass allowWin(noinit);
+    horizontal.EventKind = 0x19;
+    vertical.EventKind = 0x1A;
+    allowWin.ActionKind = TAction::AllowWin;
+    trigger.EventList.Add(&horizontal);
+    trigger.EventList.Add(&vertical);
+    trigger.ActionList.Add(&allowWin);
+
+    TagTypeClass type(noinit);
+    type.Trigger = &trigger;
+
+    TagClass tag(noinit);
+    tag.TagType = &type;
+    const bool crossH = tag.CrossHorizontal(0);
+    const bool crossV = tag.CrossVertical(0);
+    const bool allow = tag.DoesAllowWin();
+
+    // 真实类型表里的按 ID / 名称查找（大小写不敏感）。
+    TagTypeClass* registered = TagTypeClass::FindOrAllocate("AI9TAGQ");
+    TagTypeClass* byID = TagTypeClass::FindByNameOrID("ai9tagq");
+    const bool found = (registered != nullptr && byID == registered);
+
+    std::fprintf(stderr,
+        "[AI9] tag crossH=%d crossV=%d allowWin=%d findByNameOrID=%d "
+        "events=%d actions=%d\n",
+        crossH ? 1 : 0, crossV ? 1 : 0, allow ? 1 : 0, found ? 1 : 0,
+        trigger.EventList.Count, trigger.ActionList.Count);
+
+    // 栈上 noinit 对象不能被 TagTypeClass 析构误当作堆链节点释放。
+    type.Trigger = nullptr;
+    trigger.EventList.Clear();
+    trigger.ActionList.Clear();
+    if (registered != nullptr) {
+        registered->Trigger = nullptr;
+        GameDelete<TagTypeClass>(registered);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // asm: TagTypeClass_CreateFromINIList   (asm:0x6E5E60)
 // 遍历 [Tags] 段的每个键：读其命令串，按键名解析出十六进制句柄并登记到
@@ -185,6 +254,9 @@ void TagTypeClass::CreateFromINIList(CCINIClass* pINI)
             }
         }
     }
+
+    // OPENYR_AI9_SMOKE=1：标签穿线/胜负判定接到真实 [Tags] 装载入口。
+    if (Ai9SmokeOn()) RunAI9TagQuerySmokeProbe();
 }
 
 // ----------------------------------------------------------------------------

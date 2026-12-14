@@ -666,6 +666,60 @@ bool TeamTypeClass::Is_Allowed_Difficulty(int32 difficulty) const {
     }
 }
 
+namespace {
+
+// OPENYR_AI9_SMOKE=1：队伍编制查询接线的统一门（默认关闭）。
+bool Ai9SmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AI9_SMOKE") != nullptr);
+    return on;
+}
+
+// ----------------------------------------------------------------------------
+// AI 队伍编制查询接线：在真实 [TeamTypes] 装载完成后，对本场次真正建立的
+// 队伍类型逐项执行原版查询族（任务力 / 脚本 / 重放脚本 / 上限 / 优先级 /
+// 老兵等级 / 自动建队 / 满员），并用任务力 ID 回查 TaskForceClass 表。
+// 这些都是只读访问器，不改变装载结果与后续决策；开关关闭时整段不进入。
+// ----------------------------------------------------------------------------
+void RunTeamTypeQuerySmoke() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    if (TeamTypeClass::Array == nullptr || TeamTypeClass::Array->Count == 0) {
+        std::fprintf(stderr, "[AI9] teamtype query empty\n");
+        return;
+    }
+
+    TeamTypeClass* p = TeamTypeClass::Array->GetItem(0);
+    if (p == nullptr) {
+        std::fprintf(stderr, "[AI9] teamtype query null\n");
+        return;
+    }
+
+    TaskForceClass* tf = p->Get_TaskForce();
+    ScriptTypeClass* sc = p->Get_ScriptType();
+    ScriptTypeClass* replay = p->Get_ReplayScriptType();
+    const int32 maxCount = p->Get_Max_Count();
+    const int32 priority = p->Get_Priority();
+    const int32 veterans = p->Get_Veterans_Level();
+    const bool autocreate = p->Is_Autocreate();
+    const bool full = p->Is_Full();
+    TaskForceClass* byID = nullptr;
+    if (tf != nullptr && TaskForceClass::Array != nullptr) {
+        byID = TaskForceClass::Find_obsolete(tf->ID);
+    }
+
+    std::fprintf(stderr,
+        "[AI9] teamtype query n=%d id=%s tf=%d sc=%d replay=%d "
+        "max=%d pri=%d vet=%d auto=%d full=%d tfLookup=%d\n",
+        TeamTypeClass::Array->Count, (p->ID != nullptr) ? p->ID : "?",
+        tf != nullptr ? 1 : 0, sc != nullptr ? 1 : 0, replay != nullptr ? 1 : 0,
+        (int)maxCount, (int)priority, (int)veterans,
+        autocreate ? 1 : 0, full ? 1 : 0, byID == tf && tf != nullptr ? 1 : 0);
+}
+
+} // namespace
+
 // ----------------------------------------------------------------------------
 // CreateFromINIList - TeamTypes_CreateFromINIList (asm 0x5CC2E0)
 //
@@ -704,6 +758,9 @@ void TeamTypeClass::CreateFromINIList(CCINIClass* pINI)
             pItem->LoadFromINI(pINI);
         }
     }
+
+    // OPENYR_AI9_SMOKE=1：队伍编制查询族接到真实 [TeamTypes] 装载入口。
+    if (Ai9SmokeOn()) RunTeamTypeQuerySmoke();
 }
 
 // ------------------------------------------------------------------------

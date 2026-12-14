@@ -20,14 +20,25 @@ int32 Console_ReadChar();
 // asm: Fetch_String (0x4A3B80) -- resource string fetch; returns null here.
 const char* Fetch_String(int32 id);
 
-// asm: Fetch_Resource (0x4A3B30) -- FindResourceA/LoadResource/LockResource
-// chain against the module handle; returns the locked resource or null.
-void* Fetch_Resource(int32 type, int32 name);
+// asm: Fetch_Resource (0x4A3B30)
+//   ecx = name & 0xFFFF, edx = type；FindResourceA -> LoadResource ->
+//   LockResource。本树无 PE 资源段，改为登记式资源表等价实现：按 (name,type)
+//   查已登记的资源块，返回锁定后的数据指针；查不到返回 null（与 asm 的
+//   test/jz 失败分支一致）。
+void* Fetch_Resource(int32 name, int32 type);
+
+// 登记 / 清空嵌入式资源（Fetch_Resource 的 Find/Load 数据源）。
+void AsmUI_RegisterResource(int32 name, int32 type, const void* pData, int32 size);
+void AsmUI_ClearResources();
+
+// asm: GetEventFlags_ (0x71F94A, byte_71F978)
+// 按 eventKind-1 查 byte_71F978（0 -> al=1 真，1 -> xor al,al 假）；
+// 越界（kind<1 或 kind>59）走 default = 假。
+bool GetEventFlags_(int32 eventId);
 
 // asm: GetEventFlags__ (0x71F9B0)
-// TriggerClass event-predicate table: events 0,5,30,43,58 (and everything
-// outside 1..59) return false; all other triggers return true.
-bool GetEventFlags_(int32 eventId);
+// 按 byte_71F9E8：原版 id 5/30/43/58 为假，其余（含越界）为真。
+bool GetEventFlags__(int32 eventId);
 
 // asm: IDX_Container_Unlink (0x401BD0)
 // Detaches a doubly-linked container node: both link slots point at self
@@ -96,8 +107,14 @@ void GraphicMenuItem_Frame_Update(void* pItem);
 void* Event_Mempool_Allocate(int32 count, int32 stride);
 
 // asm: EventClass_Setf54 (0x4C7DE0)
-// EventClass.House (asm +0x54) write accessor.
-void EventClass_Setf54(void* pEvent, int32 houseIndex);
+//   mov eax,[esp+arg_0] / mov [ecx+EventClass.House],eax / retn 4
+// EventClass.House (asm +0x54) 是指针宽度的写访问器；pEvent 为 TEventClass，
+// pHouse 为要写入的 HouseClass*（原版写的是指针，不是下标）。
+void EventClass_Setf54(void* pEvent, void* pHouse);
+
+// asm: EventClass_GetHouse (0x4C7DD0)
+//   mov eax,[ecx+EventClass.House] / retn
+HouseClass* EventClass_GetHouse(void* pEvent);
 
 // asm: Key_Voodoo3 (0x5C6960)
 // Scans back over trailing zero dwords of a key table; then bit-scans the
@@ -245,3 +262,19 @@ void AsmUI_Set_Movies(char** pData, int32 length);
 void AsmUI_Set_PlayerColor(int32 color);
 void AsmUI_Set_lpDD(void* pDD);
 void AsmUI_Set_MissionControlSections(const char** pNames, int32 count);
+
+// ============================================================================
+// MessageListClass —— 超武就绪/发射的屏幕文字播报入口。
+// Core/Definitions.h 已有前向声明；这里给出完整定义。AddMessage 经可绑定的
+// MessageListClass_PrintMessage 回调落地，未绑定 UI 后端时仍记录请求，
+// 供受控 smoke 观测"播报被请求"。
+// ============================================================================
+class MessageListClass
+{
+public:
+    static void  AddMessage(const char* pText, int32 color);
+    static int32 GetAddMessageRequestCount();
+    static const char* GetLastAddMessageText();
+    static int32 GetLastAddMessageColor();
+    static void  ResetAddMessageRequests();
+};

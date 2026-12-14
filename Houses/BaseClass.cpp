@@ -1,4 +1,5 @@
 #include "BaseClass.h"
+#include "HouseClass.h"
 #include "../Abstract/BuildingClass.h"
 #include "../Abstract/BuildingTypeClass.h"
 #include "../INI/INIClass.h"
@@ -456,13 +457,18 @@ bool BaseClass::Is_Node_Occupied(int32 index) const
         return false;
     }
 
-    // asm: call CellClass::Cell_Building -> 非空即认为该起始位已被占。
-    BuildingClass* pBuilding = pCell->Cell_Building();
-    if (pBuilding != nullptr) {
-        return true;
+    // asm 139944: sub_42E780 一进来就 call
+    //   HouseClass_Base_WhatNeedsWalls(this, a2)，非空立即返回 true。
+    //   本树把该 asm 函数接在 HouseClass 上（Base 内嵌其中），这里按
+    //   OwnerHouseIndex 找回所属房再调用；失败时保留原有的格子查询兜底，
+    //   以免没有 House 上下文时把"已占用"误判成空闲。
+    HouseClass* pHouse = HouseClass::GetHouseByIndex(OwnerHouseIndex);
+    BuildingClass* pBuilding = (pHouse != nullptr)
+        ? pHouse->Base_WhatNeedsWalls(index) : nullptr;
+    if (pBuilding == nullptr) {
+        pBuilding = pCell->Cell_Building();
     }
-
-    return false;
+    return pBuilding != nullptr;
 }
 
 // ============================================================================

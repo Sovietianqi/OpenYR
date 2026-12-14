@@ -72,5 +72,10 @@ void          Tab_Bind_Map_Screen(GScreenClass* pScreen);
 // asm: lea ecx,[eax+eax*2] / shl ecx,5 / add ecx,offset ShapeButtonsTabs
 ShapeButtonClass* Tab_Get_Shape_Button(int32 index);
 
+// 侧栏侧调用入口。Rendering/MouseClass.h 里另有一个同名 TabClass（侧栏子类），
+// 两个头文件不能同时包含一个 TU；这里用自由函数转发，使调用方无需引入本头。
+void TabFlash_Tabs(int32 index);
+void TabStop_Flash(int32 index);
+
 // asm: Frame —— 全局帧计数（原版由主循环递增）
 extern int32 Frame;

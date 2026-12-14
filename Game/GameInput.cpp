@@ -12,6 +12,11 @@
 #include "Houses/HouseClass.h"
 #include "Houses/FactoryClass.h"
 
+// OPENYR_GAME10_SMOKE：真实键盘入口消费 TogglePause / Cheat_Input。
+// 实现在 Game/Game.cpp，门控在函数内部（默认路径只是一次静态布尔判断）。
+extern bool Game10_Active();
+extern void Game10_OnKey(int32 key);
+
 // ============================================================================
 // 输入泵实现说明
 //
@@ -208,6 +213,11 @@ void KeyDown(int32 key)
 void KeyDownEx(int32 key, bool ctrl, bool shift)
 {
     (void)shift;
+
+    // wp10/game10：每个真实按键先过一次受控钩子（TogglePause / Cheat_Input）。
+    if (Game10_Active())
+        Game10_OnKey(key);
+
     DisplayClass* pDisp = Disp();
 
     // ── 编组（Ctrl+数字 = 设定，数字 = 召回）──────────────────────────────

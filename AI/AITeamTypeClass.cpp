@@ -6,6 +6,7 @@
 #include "TagTypeClass.h"
 #include "ScriptTypeClass.h"
 #include "../Abstract/TechnoTypeClass.h"
+#include "../Abstract/InfantryTypeClass.h"
 #include "../Abstract/TechnoClass.h"
 #include "../Houses/HouseClass.h"
 #include "../Houses/HouseTypeClass.h"
@@ -17,6 +18,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <cctype>
 
 // ============================================================================
@@ -74,6 +76,14 @@ int32 Waypoint_Str_To_Idx(const char* pStr) {
     return high * 26 + (c1u - 'A') + 26;
 }
 
+} // namespace
+
+// OPENYR_AI_SMOKE=1：本文件所有新接链路的统一门（默认关闭）。
+namespace {
+bool AITeamSmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AI_SMOKE") != nullptr);
+    return on;
+}
 } // namespace
 
 // ============================================================================
@@ -143,6 +153,13 @@ void AITeamTypeClass::CreateFromINIList(CCINIClass* pINI, bool isGlobal) {
         pItem->LoadFromINI(pINI);
         pItem->isGlobal = isGlobal ? 1 : 0;
     }
+
+    // asm:1329836 —— 原版 INIClass_ReadScenario 在 [TeamTypes]/[ScriptTypes]/
+    // [TaskForces]/[TriggerTypes]/[TagTypes]/[AITriggerTypes] 六张表全部读完
+    // 之后调用 AITeamTypeClass_ProcessAllTaskforces。本树把 AI 五表集中在
+    // Init_AI_Tables，故刷新接在同一次装载的末尾；默认路径零输出、零副作用。
+    if (AITeamSmokeOn())
+        RunAITeamTypeSmokeScenario();
 }
 
 // ============================================================================
@@ -751,4 +768,66 @@ void AITeamTypeClass::ProcessAllTaskforces() {
         AITeamTypeClass* item = Array->GetItem(i);
         if (item) item->ProcessTaskforce();
     }
+}
+
+// ============================================================================
+// OPENYR_AI_SMOKE=1 —— 任务力可用性刷新场景（默认完全不进入）。
+//
+// asm 依据：
+//   * asm:1546327 AITeamTypeClass_ProcessAllTaskforces proc
+//   * asm:1329836 唯一调用点，位于 INIClass_ReadScenario 六张 AI 表读完之后
+//   * asm:1546255 AITeamTypeClass_ProcessTaskforce：写 field_F0/F1/field_EC
+//   * asm:111319 sub_41FEE0 读 field_F0/field_F1/field_EC，该函数由
+//     AITriggerTypeClass_ConditionMet+2D5 调用（AI 触发器可达性门）
+//
+// 本函数由真实装载入口 CreateFromINIList 在开关打开时调用一次。就地造两条
+// 受控类型（有任务力 / 基地防御），刷新后打印 F0/F1/EC 供回归断言，随后
+// 从全局表摘除并释放，不改变后续战斗走向。
+// ============================================================================
+void AITeamTypeClass::RunAITeamTypeSmokeScenario() {
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    if (Array == nullptr) {
+        std::fprintf(stderr, "[AI] taskforce skip: null array\n");
+        return;
+    }
+
+    TaskForceClass* pTF = GameCreate<TaskForceClass>("AISMOKTF");
+    TechnoTypeClass* pSample = nullptr;
+    if (InfantryTypeClass::Array != nullptr && InfantryTypeClass::Array->Count > 0)
+        pSample = InfantryTypeClass::Array->GetItem(0);
+    if (pSample != nullptr)
+        pTF->Add_Member(pSample, 2);
+
+    AITeamTypeClass* pAvail = FindOrAllocate("AISMOKTA");
+    AITeamTypeClass* pBase = FindOrAllocate("AISMOKTB");
+    if (pAvail == nullptr || pBase == nullptr) {
+        std::fprintf(stderr, "[AI] taskforce skip: type alloc failed\n");
+        GameDelete<TaskForceClass>(pTF);
+        return;
+    }
+
+    pAvail->TaskForce = pTF;
+    pAvail->IsBaseDefense = false;
+    pBase->TaskForce = pTF;
+    pBase->IsBaseDefense = true;   // asm: loc_6F2020 —— F6 置位则 F0 必清
+
+    ProcessAllTaskforces();
+
+    int32 available = 0;
+    for (int32 i = 0; i < Array->Count; ++i) {
+        AITeamTypeClass* p = Array->GetItem(i);
+        if (p != nullptr && p->field_F0)
+            ++available;
+    }
+    std::fprintf(stderr,
+        "[AI] taskforce refresh n=%d avail=%d ctrlAvailF0=%d ctrlBaseF0=%d EC=%d\n",
+        Array->Count, available, pAvail->field_F0 ? 1 : 0,
+        pBase->field_F0 ? 1 : 0, pAvail->field_EC);
+
+    GameDelete<AITeamTypeClass>(pAvail);
+    GameDelete<AITeamTypeClass>(pBase);
+    GameDelete<TaskForceClass>(pTF);
 }

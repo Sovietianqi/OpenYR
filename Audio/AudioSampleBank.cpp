@@ -1,4 +1,6 @@
 #include "AudioSampleBank.h"
+#include "Audio9Smoke.h"
+#include "Audio.h"
 #include "AudFile.h"
 #include "../Core/Macros.h"
 #include "../IO/CCFileClass.h"
@@ -236,7 +238,23 @@ const uint8* AudioSampleBank::GetByIndex(int32 index, uint32* pBytes)
 {
     if (!Opened || index < 0 || index >= Count())
         return nullptr;
-    return SliceSample(Entries[index].Offset, pBytes) ? Scratch.data() : nullptr;
+
+    uint32 offset = Entries[index].Offset;
+
+    // wp7/audio9：audio.idx 的排序表与采样库的偏移同源；门控下按名字从
+    // AudioIndexTable::GetOffset 取值再切片，默认路径完全保持原样。
+    if (Audio9SmokeActive() && g_pAudioIndexTable != nullptr &&
+        g_pAudioIndexTable->IsLoaded())
+    {
+        const int32 idx = g_pAudioIndexTable->FindIndex(Entries[index].Name);
+        if (idx >= 0) {
+            const uint32 mapped = g_pAudioIndexTable->GetOffset(idx);
+            if (mapped < Bag.size())
+                offset = mapped;
+        }
+    }
+
+    return SliceSample(offset, pBytes) ? Scratch.data() : nullptr;
 }
 
 const uint8* AudioSampleBank::Get(const char* pName, uint32* pBytes)

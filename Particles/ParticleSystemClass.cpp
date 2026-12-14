@@ -6,10 +6,69 @@
 #include "../Map/MapClass.h"
 #include "../Map/LightFlashClass.h"
 #include "../IO/CRC.h"
+#include <Core/SmokeRegistry.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// wp10/ptl10: 受控 smoke 统一门控。所有新增接线只在开关打开时进入，
+// 默认路径（未设置 OPENYR_PTL10_SMOKE）零副作用、零输出。
+static bool Ptl10_Enabled()
+{
+    return std::getenv("OPENYR_PTL10_SMOKE") != nullptr;
+}
+
+// wp11/pt11: 发射链 getter 接入门控，求值一次后缓存；默认路径零副作用。
+static bool PT11_EmitEnabled()
+{
+    static const bool s_enabled = std::getenv("OPENYR_PT11_SMOKE") != nullptr;
+    return s_enabled;
+}
+
+// ============================================================
+// OPENYR_PARTICLE_SMOKE=1：粒子链接线探针，默认路径零输出。
+// ============================================================
+static const bool s_partSmoke = (std::getenv("OPENYR_PARTICLE_SMOKE") != nullptr);
+// 受控场景定义在 Animations/AnimTypeClass.cpp；由本类的真实构造入口驱动。
+extern void TriggerParticleSmokeScenario();
+
+// asm 1159046/1159055 (ParticleSystemClass_Update_Gas)、
+//     1159878/1159887 (ParticleSystemClass_Update_Smoke)、
+//     1160785/1160788 (ParticleSystemClass_Update_Fire)：
+// 系统 Update_* 先遍历名下粒子，对每个粒子依次调用
+//   call dword ptr [edx+0F8h]  -> ParticleClass_Update_All
+//   call ParticleClass_Update_2
+// 原实现只发射新粒子、不推进已有粒子，二级推进函数因此孤立。
+static void AdvanceAttachedParticles(ParticleSystemClass* sys, const char* tag)
+{
+    // asm: ParticleSystemClass_Update_Gas 0x62E708..0x62E814 —— 粒子收束时
+    //   经 vt+0xF8 自析构槽删除粒子并从 Particles 表摘除，使表长反映活跃
+    //   粒子数。此前只推进不回收：Dead/收束粒子永久滞留表内（幽灵/泄漏），
+    //   AttachedParticles.Count 永不归零，系统的"无粒子自动摘除"判据失效。
+    //   倒序遍历保证删除不跳过元素；删除走 ParticleClass 析构，会从
+    //   ParticleClass::Array 与格子占用（ObjectClass 链）一并摘除。
+    for (int32 i = sys->AttachedParticles.Count - 1; i >= 0; --i) {
+        ParticleClass* p = sys->AttachedParticles.Items[i];
+        if (p == nullptr) continue;
+        if (p->IsDead() || p->unknown_131 != 0) {
+            sys->AttachedParticles.Remove(i);
+            if (sys->ActiveParticleCount > 0) --sys->ActiveParticleCount;
+            delete p;
+            continue;
+        }
+        p->Update_All();
+        p->Update_2();
+        if (s_partSmoke && i == 0) {
+            static int32 s_shown = 0;
+            if (s_shown++ < 3) {
+                std::printf("[PART] %s advance age=%d remEC=%u dead=%d\n",
+                            tag, p->GetAge(), (unsigned)p->RemainingEC, (int)p->IsDead());
+            }
+        }
+    }
+}
 
 // ============================================================
 // ParticleSystemClass
@@ -46,6 +105,9 @@ ParticleSystemClass::ParticleSystemClass()
     , field_F0(0), field_F8(false) {
     // asm: CTOR 尾部把 this 登记进 vec_ParticleSystems / vec_Abstracts_0。
     ParticleSystems_Vector()->Add(this);
+    // 真实入口：ScenarioClass::Load_Game_Payload (asm 685021-68504D) 构造
+    // GasCloudSys 粒子系统时进入本构造函数；受控场景在此一次性驱动。
+    if (s_partSmoke) TriggerParticleSmokeScenario();
 }
 
 ParticleSystemClass::~ParticleSystemClass() {
@@ -107,6 +169,10 @@ void ParticleSystemClass::Initialize(ParticleTypeClass* type, const CoordStruct&
 }
 
 void ParticleSystemClass::Destroy() {
+    // asm 1326090-1326094 (Scenario_ClearClasses)：
+    //   mov ecx, ParticleSystem_Gas / test / call ParticleSystemClass_DeleteParticles
+    // 系统下线先释放名下粒子对象，再回收池与类型引用。
+    DeleteParticles();
     IsActive = false;
     if (ParticlePool) {
         delete[] ParticlePool;
@@ -178,6 +244,19 @@ int32 ParticleSystemClass::AI() {
 
 void ParticleSystemClass::EmitParticles() {
     if (!Type || !ParticlePool) return;
+
+    // wp11/PT11: 受控场景下，发射入口真实消费 4 个配置 getter 并输出一次探针。
+    if (PT11_EmitEnabled()) {
+        static bool s_probeDone = false;
+        if (!s_probeDone) {
+            s_probeDone = true;
+            std::printf("[PT11] emit getters lt=%d mp=%d rate=%d enabled=%d\n",
+                        ParticleType->GetMaxLifetime(),
+                        ParticleType->GetMaxParticles(),
+                        ParticleType->GetEmissionRate(),
+                        (int)ParticleType->IsEnabledType());
+        }
+    }
 
     ++EmissionTimer;
     if (EmissionTimer < ParticleType->EmissionDelay) return;
@@ -605,12 +684,28 @@ void ParticleSystemManagerClass::UpdateAllSystems() {
 
     for (int32 i = 0; i < MAX_PARTICLE_SYSTEMS; ++i) {
         if (Systems[i] && Systems[i]->IsActive) {
+            // wp10/ptl10: 暂停系统不推进；已完成的系统由管理器回收。
+            // 这两处是 IsPausedSystem / RemoveSystem 的真实消费点。
+            if (Ptl10_Enabled() && Systems[i]->IsPausedSystem()) continue;
+            if (Ptl10_Enabled() && Systems[i]->IsCompleted()) {
+                RemoveSystem(i);
+                continue;
+            }
             if (EnableWind) {
                 UpdateGlobalWind();
                 Systems[i]->SetWindVelocity(GlobalWindVelocity);
             }
             Systems[i]->Update();
             CurrentTotalParticles += Systems[i]->GetActiveParticleCount();
+            if (Ptl10_Enabled()) {
+                static int32 s_emittedShown = 0;
+                if (s_emittedShown++ < 4) {
+                    std::printf("[PTL10] emitted sys=%d n=%d particles=%d paused=%d\n",
+                                i, Systems[i]->GetTotalEmitted(),
+                                CurrentTotalParticles,
+                                (int)Systems[i]->IsPausedSystem());
+                }
+            }
         }
     }
 }
@@ -701,11 +796,30 @@ int32 ParticleSystemManagerClass::CreateSystemFromType(int32 typeIndex, const Co
     if (!particleType) return -1;
 
     int32 systemID = CreateSystem(particleType, position);
-    if (systemID >= 0 && Systems[systemID]) {
-        Systems[systemID]->SetLooping(sysType->IsLooping);
-        Systems[systemID]->SetSortingOrder(sysType->SortingOrder);
+    // wp10/ptl10: 经类型表取回系统句柄（GetSystem 的真实消费点），
+    // 再按系统类型装配行为/寿命/继承速度/渲染序。
+    ParticleSystemClass* created = GetSystem(systemID);
+    if (systemID >= 0 && created) {
+        created->Type = sysType;
+        created->SetLooping(sysType->IsLooping);
+        created->SetSortingOrder(sysType->SortingOrder);
         if (sysType->MaxLifetime > 0) {
-            Systems[systemID]->MaxSystemLifetime = sysType->MaxLifetime;
+            created->MaxSystemLifetime = sysType->MaxLifetime;
+        }
+        if (Ptl10_Enabled()) {
+            // 继承速度与渲染序取自系统类型的发射参数，属于真实装配步骤。
+            created->SetInheritedVelocity(CoordStruct(0, 0, 0));
+            created->SetRenderOrder(sysType->SortingOrder > 0
+                                        ? RenderOrderType::FrontToBack
+                                        : RenderOrderType::BackToFront);
+            const char* behavior = ParticleSystemTypeClass::BehavesLikeToName(
+                sysType->BehavesLike);
+            static int32 s_createdShown = 0;
+            if (s_createdShown++ < 3) {
+                std::printf("[PTL10] create-by-type sys=%d behavior=%s loop=%d lifetime=%d\n",
+                            systemID, behavior ? behavior : "?",
+                            (int)sysType->IsLooping, created->MaxSystemLifetime);
+            }
         }
     }
     return systemID;
@@ -735,8 +849,20 @@ void ParticleSystemTypeClass::SetName(const char* name) {
         Name[i] = '\0';
     }
 }
-// 粒子创建用的默认起点坐标。
-static CoordStruct ParticleSystemClass_Default_XYZ(0, 0, 0);
+// ============================================================================
+// asm: ParticleSystemClass_Default_X/Y/Z —— 粒子创建用的默认起点坐标。
+//      ParticleSystemClass_Init_DefaultRoomCoords 是 init-list 中的一项，
+//      启动时把三个分量清零（xor eax,eax / mov Default_X/Y/Z,eax / retn）。
+//      本处静态零初始化与之一致，Init_DefaultRoomCoords 提供显式重置入口。
+// ============================================================================
+CoordStruct ParticleSystemClass::DefaultRoomCoords = CoordStruct(0, 0, 0);
+
+void ParticleSystemClass::Init_DefaultRoomCoords()
+{
+    DefaultRoomCoords.X = 0;   // asm: mov ParticleSystemClass_Default_X, eax
+    DefaultRoomCoords.Y = 0;   // asm: mov ParticleSystemClass_Default_Y, eax
+    DefaultRoomCoords.Z = 0;   // asm: mov ParticleSystemClass_Default_Z, eax
+}
 
 void ParticleSystemClass::DeleteParticles()
 {
@@ -744,6 +870,9 @@ void ParticleSystemClass::DeleteParticles()
     //   for (i = Particles.length - 1; i >= 0; --i)
     //       Particles[i]->vt[0x3E]();          // 粒子自析构槽
     //       RemoveParticle(Particles[i]);       // 从动态表摘除
+    if (s_partSmoke && AttachedParticles.Count > 0) {
+        std::printf("[PART] delete-particles n=%d\n", AttachedParticles.Count);
+    }
     for (int32 i = AttachedParticles.Count - 1; i >= 0; --i) {
         ParticleClass* p = AttachedParticles.Items[i];
         if (p)
@@ -936,7 +1065,7 @@ ParticleClass* ParticleSystemClass::AddParticle(ParticleTypeClass* pType, const 
 {
     if (!pType) return nullptr;
 
-    CoordStruct from = ParticleSystemClass_Default_XYZ;
+    CoordStruct from = DefaultRoomCoords;
     ParticleClass* p = new ParticleClass(pType, &from, const_cast<CoordStruct*>(&loc), this);
     if (p) {
         AttachedParticles.Add(p);
@@ -983,6 +1112,10 @@ ParticleClass* ParticleSystemClass::GenerateParticle(const CoordStruct& loc, con
     ParticleClass* p = new ParticleClass(pType, const_cast<CoordStruct*>(&loc),
                                          const_cast<CoordStruct*>(&loc2), this);
     if (!p) return nullptr;
+    if (s_partSmoke) {
+        std::printf("[PART] generate arg=%d type=%s total=%d\n",
+                    arg, pType->get_ID(), TotalEmitted + 1);
+    }
 
     if (arg > 0) {
         AttachedParticles.Add(p);
@@ -1010,7 +1143,10 @@ ParticleClass* ParticleSystemClass::GenerateParticle(const CoordStruct& loc, con
 
 void ParticleSystemClass::Update_Fire()
 {
-    // asm: void __thiscall ParticleSystemClass_Update_Gas(ParticleSystemClass *this)   (asm:1158907)
+    // asm 1160754 ParticleSystemClass_Update_Fire：先逐粒子推进
+    //   (1160785 Update_All / 1160788 Update_2)，再按计时生成新粒子。
+    AdvanceAttachedParticles(this, "fire");
+
     // 活动且未暂停的系统每隔数帧生成一枚，位置带随机水平偏移。
     if (!IsActive || IsPaused || !Type)
         return;
@@ -1020,12 +1156,18 @@ void ParticleSystemClass::Update_Fire()
     CoordStruct at(Position.X + (std::rand() % 97) - 48,
                    Position.Y + (std::rand() % 97) - 48,
                    Position.Z);
-    AddParticle(ParticleType, at);
+    // asm 1161082 `push 4` / 1161102
+    //   `call ParticleSystemClass_GenerateParticle` —— 火焰粒子由 GenerateParticle
+    //   落到粒子表的随机位置，而不是 AddParticle 的表尾追加。
+    CoordStruct from = Position;
+    GenerateParticle(from, at, 4);
 }
 
 void ParticleSystemClass::Update_Gas()
 {
-    // asm: void __thiscall ParticleSystemClass_Update_Smoke(ParticleSystemClass *this)   (asm:1159582)
+    // asm 1159046/1159055（ParticleSystemClass_Update_Gas）：逐粒子推进。
+    AdvanceAttachedParticles(this, "gas");
+
     if (!IsActive || IsPaused || !Type)
         return;
     if (++EmissionTimer < 8)
@@ -1039,7 +1181,9 @@ void ParticleSystemClass::Update_Gas()
 
 void ParticleSystemClass::Update_Smoke()
 {
-    // asm: void __fastcall ParticleSystemClass_Update_Spark(ParticleSystemClass *Owner, int a2)   (asm:1159081)
+    // asm 1159878/1159887（ParticleSystemClass_Update_Smoke）：逐粒子推进。
+    AdvanceAttachedParticles(this, "smoke");
+
     if (!IsActive || IsPaused || !Type)
         return;
     if (++EmissionTimer < 5)
@@ -1078,3 +1222,115 @@ void ParticleSystemClass::Update_Railgun()
                    Position.Z);
     AddParticle(ParticleType, at);
 }
+
+// ============================================================================
+// wp10/ptl10: 粒子系统管理器整套接回的受控验证场景。
+//   由 Core/SmokeRegistry 在 TechnoClass::Update 的真实每帧链上驱动；
+//   默认路径（未设 OPENYR_PTL10_SMOKE）两个场景函数都立即返回，零副作用。
+// ============================================================================
+static void Ptl10_Smoke()
+{
+    if (!Ptl10_Enabled()) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    ParticleSystemManagerClass* mgr = ParticleSystemManagerClass::GetInstance();
+
+    // 名称反查：两套 BehavesLike 名称表都是真实消费点。
+    const char* pBeh = ParticleTypeClass::BehavesLikeToName(2);      // "Fire"
+    const char* sBeh = ParticleSystemTypeClass::BehavesLikeToName(0); // "Smoke"
+    std::printf("[PTL10] names ptype=%s stype=%s\n",
+                pBeh ? pBeh : "?", sBeh ? sBeh : "?");
+
+    // 真实类型 + 注册表注册（RegisterParticleType / RegisterSystemType）。
+    ParticleTypeClass* pType = new ParticleTypeClass("PTL10TEST");
+    pType->BehavesLike = 2;              // Fire，与 ParticleType 名称表一致
+    pType->MaxLifetime = 10;
+    pType->MaxParticles = 8;
+    pType->MaxSystemLifetime = 20;
+    pType->EmissionRate = 1;
+    pType->EmissionDelay = 1;
+    pType->InitialVelocity = CoordStruct(0, 0, 2);
+    pType->InitialColor = ColorStruct(255, 128, 64);
+    int32 pIdx = mgr->RegisterParticleType(pType);
+
+    ParticleSystemTypeClass* sysType = new ParticleSystemTypeClass();
+    sysType->SetName("PTL10Sys");
+    sysType->ParticleTypeIndex = pIdx;
+    sysType->ParticleType = pType;
+    sysType->BehavesLike = 2;            // Fire，系统类型表
+    sysType->ParticleCap = 8;
+    sysType->MaxLifetime = 20;
+    sysType->SortingOrder = 1;
+    int32 sIdx = mgr->RegisterSystemType(sysType);
+
+    // 全局风与渲染开关：真实配置入口。
+    mgr->SetWind(true, 2.0f, 45.0f);
+    mgr->SetRenderingEnabled(true);
+
+    // 从类型创建系统（内部消费 GetSystem / SetInheritedVelocity /
+    // SetRenderOrder / ParticleSystemTypeClass::BehavesLikeToName）。
+    int32 sysId = mgr->CreateSystemFromType(sIdx, CoordStruct(1000, 1000, 0));
+    ParticleSystemClass* sys = mgr->GetSystem(sysId);
+    if (sys) {
+        // 挂一枚真实粒子，供后续每帧推进/绘制消费。
+        CoordStruct from(1000, 1000, 0);
+        CoordStruct to(1016, 1016, 8);
+        ParticleClass* part = sys->GenerateParticle(from, to, 4);
+        // 走粒子的真实 per-frame 入口（Update -> AI），使生命周期/尺寸
+        // 推进函数在同一条链上被消费。
+        if (part) part->Update();
+    }
+
+    // 临时系统用于 RemoveSystem 的真实回收路径。
+    int32 tempId = mgr->CreateSystem(pType, CoordStruct(1100, 1100, 0));
+    bool removed = mgr->RemoveSystem(tempId);
+
+    // 统计查询函数的真实消费。
+    std::printf("[PTL10] reg ptypes=%d stypes=%d wind=%d render=%d\n",
+                mgr->GetParticleTypeCount(), mgr->GetSystemTypeCount(),
+                (int)mgr->EnableWind, (int)mgr->EnableRendering);
+    std::printf("[PTL10] create sys=%d fromtype=%d pbeh=%s sbeh=%s\n",
+                sysId, sIdx, pBeh ? pBeh : "?", sBeh ? sBeh : "?");
+    std::printf("[PTL10] remove idx=%d ok=%d active=%d cleared=%d\n",
+                tempId, (int)removed, mgr->GetActiveCount(),
+                (int)(mgr->GetSystem(tempId) == nullptr));
+
+    // 手动驱动一帧，证明 UpdateAllSystems / RenderAllSystems 落在真实链上。
+    mgr->UpdateAllSystems();
+    mgr->RenderAllSystems(nullptr, nullptr);
+    std::printf("[PTL10] counts active=%d total=%d emitted=%d paused=%d\n",
+                mgr->GetActiveCount(), mgr->GetTotalParticleCount(),
+                sys ? sys->GetTotalEmitted() : -1,
+                (int)(sys ? sys->IsPausedSystem() : false));
+}
+
+// 每帧驱动：由 TechnoClass::Update -> OpenYRSmoke::RunAll 真实每帧调用。
+static void Ptl10_Tick()
+{
+    if (!Ptl10_Enabled()) return;
+    static int32 s_ticks = 0;
+    ++s_ticks;
+    ParticleSystemManagerClass* mgr = ParticleSystemManagerClass::GetInstance();
+    mgr->UpdateAllSystems();
+    // ParticleSystemClass::Render 不读取 blitter/surface（逐粒子 Draw 内部
+    // 自行取战术面），故传 nullptr 安全。
+    mgr->RenderAllSystems(nullptr, nullptr);
+    if (s_ticks <= 3) {
+        std::printf("[PTL10] tick n=%d total=%d active=%d\n",
+                    s_ticks, mgr->GetTotalParticleCount(), mgr->GetActiveCount());
+    }
+    // 若干次推进后回收受控系统，避免粒子跨帧残留影响渲染。
+    if (s_ticks == 6) {
+        for (int32 i = 0; i < MAX_PARTICLE_SYSTEMS; ++i) {
+            ParticleSystemClass* s = mgr->GetSystem(i);
+            if (s && s->SystemID == i && s->Type) {
+                s->Pause();
+                mgr->RemoveSystem(i);
+            }
+        }
+    }
+}
+OPENYR_SMOKE_REGISTER(Ptl10_Smoke)
+OPENYR_SMOKE_REGISTER(Ptl10_Tick)

@@ -278,3 +278,30 @@ private:
     EventClass(const EventClass&) = delete;
     EventClass& operator=(const EventClass&) = delete;
 };
+
+// asm 原名自由函数（pure_gap: EventClass_HasOccured）——事件系统/触发器的
+// 真实入口。保持 asm 的七参数形态，内部转发到 EventClass::HasOccurred 的
+// 逐分支实现，供 TEventClass::Evaluate / TriggerClass 链直接调用。
+bool EventClass_HasOccured(TEventClass* pEvent, int32 eventKind,
+                           HouseClass* pHouse, AbstractClass* pObject,
+                           TriggerClass* pTrigger, AbstractClass* pSource,
+                           bool* isRepeating);
+
+// ============================================================================
+// wp7/event9 —— 事件系统接回真实运行链路（仅 OPENYR_EVENT9_SMOKE=1 生效）
+//
+// 这些是自由函数，不碰 EventClass 的成员布局 / vtable。每个入口都在内部
+// 先查静态门：默认路径直接返回，不读全局表、不打印、不分配。
+//   Event9_Active              门状态查询
+//   Event9_RunSmokeScenario    受控场景：登记 → 查询/控制 → 通知 → 触发
+//   Event9_Notify_Object_Created  挂在真实 Unlimbo 落位后的生产者调用点
+//   Event9_Notify_Credits_Changed 挂在真实积分写入的生产者调用点
+//   Event9_Sweep_Destroyed     挂在帧尾 VisibleObjects_DeleteDead 之前
+//   Event9_Tick                挂在 Main_Loop 每帧逻辑之后（Update + 状态差分）
+// ============================================================================
+bool Event9_Active();
+void Event9_RunSmokeScenario();
+void Event9_Notify_Object_Created(AbstractClass* pObject);
+void Event9_Notify_Credits_Changed(HouseClass* pHouse, int32 credits);
+void Event9_Sweep_Destroyed();
+void Event9_Tick();

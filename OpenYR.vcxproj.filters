@@ -1,0 +1,1878 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="AI">
+      <UniqueIdentifier>{6E6BE8F2-E359-28F7-4302-88A749974DAA}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Abstract">
+      <UniqueIdentifier>{2DD76271-E15E-81FA-B5A9-29D42AF4CAEF}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Animations">
+      <UniqueIdentifier>{3DD72C03-2578-64B8-6826-25F5E352ED01}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Audio">
+      <UniqueIdentifier>{DE407040-E6CD-7645-8FA3-8F0F8772A18E}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="COM">
+      <UniqueIdentifier>{8DDBEC71-8CDD-1C5D-6166-0A623645BCA3}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Combat">
+      <UniqueIdentifier>{3EFDF67C-48F5-9A54-A92D-7E96E26F8D2D}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Containers">
+      <UniqueIdentifier>{C4E964CD-B31B-7511-2EA9-3164C6CDAF5B}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Core">
+      <UniqueIdentifier>{46800386-74A1-4C2F-48F8-DC3EB2F1A776}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="FileFormats">
+      <UniqueIdentifier>{969843A3-FBE1-C7AA-4DED-4B5C290F1BF5}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Game">
+      <UniqueIdentifier>{20D9B4B5-D22B-D2FB-7672-AF5118ED85E6}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Graphics">
+      <UniqueIdentifier>{D5C92F88-3B5D-1831-3599-C0B6D9CCD08F}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Helpers">
+      <UniqueIdentifier>{8C58CC00-BA18-9F55-406A-E6D316DFFD4D}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Houses">
+      <UniqueIdentifier>{D2E4B29A-5A02-EC5A-B1A6-37407A3CBB16}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="INI">
+      <UniqueIdentifier>{1F119847-B873-A1A5-0EA5-285B2DFAEFBF}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="IO">
+      <UniqueIdentifier>{731B3920-826E-12D9-D794-EF88481D860D}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Locomotion">
+      <UniqueIdentifier>{3AD29469-4B37-8828-0760-D55324F1D274}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Map">
+      <UniqueIdentifier>{8564CFB5-ADEB-5F72-5A83-3B93F95720C8}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Math">
+      <UniqueIdentifier>{B8AB596A-F5A9-411A-8F9A-DBBD6964F694}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Network">
+      <UniqueIdentifier>{3069DA5E-8BAB-35F6-9854-DBB4CD06B182}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Networking">
+      <UniqueIdentifier>{A238729A-8EDC-C304-9B86-66C59F96C98D}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Objects">
+      <UniqueIdentifier>{04F63F0B-0A75-CA87-C24D-A8B07EADB8E7}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Particles">
+      <UniqueIdentifier>{2DE94615-4793-0D3E-6740-6A6662A2338E}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering">
+      <UniqueIdentifier>{ABB278EF-A240-638F-2A4C-5944200D30C8}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rules">
+      <UniqueIdentifier>{6E385B92-E294-A487-4BFB-F1AC1194FBD5}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="SW">
+      <UniqueIdentifier>{95066927-AC0D-8AF7-7C6A-447C727C4809}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Scenario">
+      <UniqueIdentifier>{F1618A19-F857-126A-6A5B-285707BE2EE3}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Special">
+      <UniqueIdentifier>{19B80AAD-000A-B1D5-D741-593608665E42}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Terrain">
+      <UniqueIdentifier>{314E3B77-14A0-A283-16DE-1FAB90C21E0D}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="UI">
+      <UniqueIdentifier>{272BADE3-3B6D-674B-1277-6E23A14D49CC}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="AI/AI11Smoke.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/AITeamClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/AITeamTypeClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/AITriggerClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/AITriggerTypeClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/Script14Smoke.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/ScriptClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/ScriptTypeClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TActionClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TEventClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TagClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TagTypeClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TaskForceClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TaskForceTypeClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TeamClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TeamTypeClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TriggerClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/TriggerTypeClass.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="AI/WP23AIWarheadSmoke.cpp">
+      <Filter>AI</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/AbstractClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/AbstractTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/Air14Smoke.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/AircraftClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/AircraftTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/BuildingClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/BuildingLightClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/BuildingTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/FootClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/InfantryClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/InfantryTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/MissionClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/ObjectClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/ObjectTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/OverlayClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/OverlayTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/RadioClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/SmudgeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/SmudgeTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/Struct43C.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/TechnoClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/TechnoTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/TerrainClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/TerrainTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/UnitClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/UnitTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/VoxelAnimClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/VoxelAnimTypeClass.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/WP21BlankSmoke.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Abstract/WP25BuildingSmoke.cpp">
+      <Filter>Abstract</Filter>
+    </ClCompile>
+    <ClCompile Include="Animations/AnimClass.cpp">
+      <Filter>Animations</Filter>
+    </ClCompile>
+    <ClCompile Include="Animations/AnimTypeClass.cpp">
+      <Filter>Animations</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/Au11Smoke.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/AudFile.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/Audio.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/Audio16Smoke.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/AudioEngineExtras.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/AudioMixer.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/AudioOutput.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/AudioSampleBank.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/SampleQuery.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/Theme17Smoke.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/ThemeClass.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/VocClass.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio/VoxClass.cpp">
+      <Filter>Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="COM/CStreamClass.cpp">
+      <Filter>COM</Filter>
+    </ClCompile>
+    <ClCompile Include="COM/TClassFactory.cpp">
+      <Filter>COM</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/BombClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/Bullet13Smoke.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/BulletClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/BulletTypeClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/CaptureManagerClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/DamageArea.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/DamageFormula.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/GlobalFiring.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/ParasiteClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/RadBeamClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/TurretControl.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/Warhead14Smoke.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/WarheadTypeClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/WeaponTypeClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Combat/WeaponWaveClass.cpp">
+      <Filter>Combat</Filter>
+    </ClCompile>
+    <ClCompile Include="Containers/DiscreteDistributionClass.cpp">
+      <Filter>Containers</Filter>
+    </ClCompile>
+    <ClCompile Include="Containers/WP25CoreSmoke.cpp">
+      <Filter>Containers</Filter>
+    </ClCompile>
+    <ClCompile Include="Core/ExceptionHandler.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="Core/Memory.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="Core/Random2Class.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="Core/SwizzleManagerClass.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="Core/TimerClass.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="Core/VecOps.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/BitText.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/HVA.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/LCW.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/PCX.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/PCXLoader.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/SHP.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/StringTable.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/TMP.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="FileFormats/VXL.cpp">
+      <Filter>FileFormats</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/CD.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/ChainDebug.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/CopyProtection.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/CountClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/EngineGlobals.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/EventClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/FrameTimerClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/GM11Smoke.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/Game.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/GameCompletionRecord.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/GameInit.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/GameInput.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/GameOptionsClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/Globals.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/IPB.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/InitHooks.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/InitList.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/LoadGame.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/LoadOptionsClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/LoadProgressMgr.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/LogicClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/MPTeams.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/MainLoop.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/PKTNodeClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/SaveGameClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/SaveHelpers.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/ScoreScreenClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/Shell.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/TutorialClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/UIHelpers.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/VersionClass.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/Veterancy.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/WP21BlankSmoke.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/WP21GameSmoke.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/WP22Orphan2Smoke.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/WP23EventSmoke.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Game/WinMain.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="Graphics/GraphicMenuImageItem.cpp">
+      <Filter>Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="Graphics/GraphicMenuItem.cpp">
+      <Filter>Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="Graphics/MapSelectClass.cpp">
+      <Filter>Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="Helpers/AsmGameHelpers.cpp">
+      <Filter>Helpers</Filter>
+    </ClCompile>
+    <ClCompile Include="Helpers/AsmMath.cpp">
+      <Filter>Helpers</Filter>
+    </ClCompile>
+    <ClCompile Include="Helpers/AsmPalZero.cpp">
+      <Filter>Helpers</Filter>
+    </ClCompile>
+    <ClCompile Include="Helpers/AsmUIHelpers.cpp">
+      <Filter>Helpers</Filter>
+    </ClCompile>
+    <ClCompile Include="Helpers/CounterClass.cpp">
+      <Filter>Helpers</Filter>
+    </ClCompile>
+    <ClCompile Include="Helpers/Unicode.cpp">
+      <Filter>Helpers</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/BaseClass.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/FactoryClass.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/HitSound17Smoke.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/HouseClass.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/HouseTypeClass.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/Houses12Smoke.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/SideClass.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/WP21HousesSmoke.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="Houses/WP23FactorySmoke.cpp">
+      <Filter>Houses</Filter>
+    </ClCompile>
+    <ClCompile Include="INI/INIClass.cpp">
+      <Filter>INI</Filter>
+    </ClCompile>
+    <ClCompile Include="INI/PKeyClass.cpp">
+      <Filter>INI</Filter>
+    </ClCompile>
+    <ClCompile Include="IO/CCFileClass.cpp">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="IO/FileSystem.cpp">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="IO/Io13Smoke.cpp">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="IO/MixFileClass.cpp">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="IO/MovieClass.cpp">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="IO/Storage.cpp">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="IO/WP21BlankSmoke.cpp">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/DriveLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/DropPodLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/FlyLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/HoverLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/JumpjetLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/LocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/RocketLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/ShipLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/TeleportLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/TunnelLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/Walk13Smoke.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Locomotion/WalkLocomotionClass.cpp">
+      <Filter>Locomotion</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/CellClass.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/CrateClass.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/LightFlashClass.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/Map10Smoke.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/MapClass.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/MapDamageAtCell.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/MapOverlaySmoke.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/MapSeedClass.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/MapSelection.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/Pathfinding.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/TubeClass.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map/WaypointPathClass.cpp">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Math/FacingStruct.cpp">
+      <Filter>Math</Filter>
+    </ClCompile>
+    <ClCompile Include="Math/FloatMath.cpp">
+      <Filter>Math</Filter>
+    </ClCompile>
+    <ClCompile Include="Math/Timer.cpp">
+      <Filter>Math</Filter>
+    </ClCompile>
+    <ClCompile Include="Math/Vector3D.cpp">
+      <Filter>Math</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/ConnectionClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/GameModeClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/GameTypePrefsClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/IPXGlobalConnClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/IPXManagerClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/MPCoopClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/MPCtors.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/MPGameModeClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/MPModes.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/MPObserverTeam.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/ModemClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/Net13Smoke.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/Net16Smoke.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/NetConnSmoke.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/Networking.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/SessionClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/WOLProfileClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Network/WOnlineClass.cpp">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="Networking/ModemHostClass.cpp">
+      <Filter>Networking</Filter>
+    </ClCompile>
+    <ClCompile Include="Networking/MultiplaySync.cpp">
+      <Filter>Networking</Filter>
+    </ClCompile>
+    <ClCompile Include="Networking/ScenarioTransfer.cpp">
+      <Filter>Networking</Filter>
+    </ClCompile>
+    <ClCompile Include="Objects/BombListClass.cpp">
+      <Filter>Objects</Filter>
+    </ClCompile>
+    <ClCompile Include="Objects/HeightMap.cpp">
+      <Filter>Objects</Filter>
+    </ClCompile>
+    <ClCompile Include="Objects/IsometricTile.cpp">
+      <Filter>Objects</Filter>
+    </ClCompile>
+    <ClCompile Include="Objects/IsometricTileGlobals.cpp">
+      <Filter>Objects</Filter>
+    </ClCompile>
+    <ClCompile Include="Objects/LineTrailClass.cpp">
+      <Filter>Objects</Filter>
+    </ClCompile>
+    <ClCompile Include="Objects/PassengersClass.cpp">
+      <Filter>Objects</Filter>
+    </ClCompile>
+    <ClCompile Include="Particles/Particle16Smoke.cpp">
+      <Filter>Particles</Filter>
+    </ClCompile>
+    <ClCompile Include="Particles/ParticleClass.cpp">
+      <Filter>Particles</Filter>
+    </ClCompile>
+    <ClCompile Include="Particles/ParticleSystemClass.cpp">
+      <Filter>Particles</Filter>
+    </ClCompile>
+    <ClCompile Include="Particles/ParticleSystemTypeClass.cpp">
+      <Filter>Particles</Filter>
+    </ClCompile>
+    <ClCompile Include="Particles/ParticleTypeClass.cpp">
+      <Filter>Particles</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/ConvertClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/DDrawClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/DisplayClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/FontClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/GScreenClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/GameScreenClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/LaserDrawClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/MouseClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/MovieHandleClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/ObjectUI.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/PaletteClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/RadarClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/RadarEventClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/Render15Smoke.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/Render9Smoke.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/RenderSmoke.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/Rn11Smoke.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/ScreenOutput.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/SidebarClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/Surface.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/TabSound19Smoke.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/TacticalClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/TileArt.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/UnitArt.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/VoxelRaster.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/WP24RenderSmoke.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/WP25RenderSmoke.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rendering/WWMouseClass.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="Rules/Rules15Smoke.cpp">
+      <Filter>Rules</Filter>
+    </ClCompile>
+    <ClCompile Include="Rules/RulesClass.cpp">
+      <Filter>Rules</Filter>
+    </ClCompile>
+    <ClCompile Include="Rules/WP22VectorsSmoke.cpp">
+      <Filter>Rules</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/ActionClass.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/AirstrikeClass.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/Chrono15Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/ElectricBoltClass.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/FireSound18Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/IonBlastClass.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/LightningStormClass.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/Nuke15Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/SpecialSound18Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/Super13Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/Super14Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/SuperClass.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/SuperWeaponTypeClass.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/Sw10Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/Sw12Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="SW/SwSound17Smoke.cpp">
+      <Filter>SW</Filter>
+    </ClCompile>
+    <ClCompile Include="Scenario/CampaignClass.cpp">
+      <Filter>Scenario</Filter>
+    </ClCompile>
+    <ClCompile Include="Scenario/CoopCampaignClass.cpp">
+      <Filter>Scenario</Filter>
+    </ClCompile>
+    <ClCompile Include="Scenario/Sc13Smoke.cpp">
+      <Filter>Scenario</Filter>
+    </ClCompile>
+    <ClCompile Include="Scenario/ScenarioClass.cpp">
+      <Filter>Scenario</Filter>
+    </ClCompile>
+    <ClCompile Include="Scenario/WDTCampaignStats.cpp">
+      <Filter>Scenario</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/Alpha9Smoke.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/AlphaShapeClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/DiskLaserClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/EMPulseClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/LightSourceClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/PixelFXClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/RadSiteClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/SP11Smoke.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/SlaveManagerClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/SpawnManagerClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/SpecialEffects.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/TemporalClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/TiberiumClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/VeinholeMonsterClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Special/WaveClass.cpp">
+      <Filter>Special</Filter>
+    </ClCompile>
+    <ClCompile Include="Terrain/CellTypeClass.cpp">
+      <Filter>Terrain</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/DropshipLoadoutClass.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/Gadget.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/HotkeyCommands.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/INIViewState.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/KeyboardClass.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/MessageBox.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/MonoScreenClass.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/ProgressBar.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/ShapeButtonClass.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/Slider.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/StartSpotClass.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/TabClass.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/TextButton.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/UI25Smoke.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="UI/UI9Smoke.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="AI/AITeamClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/AITeamTypeClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/AITriggerClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/AITriggerTypeClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/ScriptClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/ScriptTypeClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TActionClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TEventClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TagClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TagTypeClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TaskForceClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TaskForceTypeClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TeamClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TeamTypeClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TriggerClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="AI/TriggerTypeClass.h">
+      <Filter>AI</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/AbstractClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/AbstractTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/AircraftClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/AircraftTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/BuildingClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/BuildingLightClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/BuildingTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/FootClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/InfantryClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/InfantryTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/MissionClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/ObjectClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/ObjectTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/OverlayClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/OverlayTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/RadioClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/SmudgeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/SmudgeTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/Struct43C.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/SuperWeaponTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/TechnoClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/TechnoTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/TerrainClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/TerrainTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/UnitClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/UnitTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/VoxelAnimClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Abstract/VoxelAnimTypeClass.h">
+      <Filter>Abstract</Filter>
+    </ClInclude>
+    <ClInclude Include="Animations/AnimClass.h">
+      <Filter>Animations</Filter>
+    </ClInclude>
+    <ClInclude Include="Animations/AnimTypeClass.h">
+      <Filter>Animations</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/AudFile.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/Audio.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/Audio9Smoke.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/AudioEngineExtras.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/AudioMixer.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/AudioOutput.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/AudioSampleBank.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/SampleQuery.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/ThemeClass.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/VocClass.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio/VoxClass.h">
+      <Filter>Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="COM/CStreamClass.h">
+      <Filter>COM</Filter>
+    </ClInclude>
+    <ClInclude Include="COM/IUnknown.h">
+      <Filter>COM</Filter>
+    </ClInclude>
+    <ClInclude Include="COM/TClassFactory.h">
+      <Filter>COM</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/AnimTypeClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/BombClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/BulletClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/BulletTypeClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/CaptureManagerClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/DamageArea.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/DamageFormula.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/GlobalFiring.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/ParasiteClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/ParticleTypeClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/RadBeamClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/TurretControl.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/WarheadTypeClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/WeaponTypeClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Combat/WeaponWaveClass.h">
+      <Filter>Combat</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers/DiscreteDistributionClass.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers/DynamicVectorClass.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers/ListClass.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers/PriorityQueue.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers/VectorClass.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/Definitions.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/ExceptionHandler.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/GUID.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/Macros.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/Memory.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/Node.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/Random2Class.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/SmokeRegistry.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/SwizzleManagerClass.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/TimerClass.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core/VecOps.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/BitText.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/HVA.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/LCW.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/PCX.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/PCXLoader.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/SHP.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/StringTable.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/TMP.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="FileFormats/VXL.h">
+      <Filter>FileFormats</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/CD.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/ChainDebug.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/CopyProtection.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/CountClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/EngineGlobals.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/EventClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/Externs.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/FrameTimerClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/Game.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/GameCompletionRecord.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/GameInit.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/GameInput.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/GameOptionsClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/IPB.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/InitHooks.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/InitList.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/LoadGame.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/LoadOptionsClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/LoadProgressMgr.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/LogicClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/MPTeams.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/MainLoop.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/PKTNodeClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/SaveGameClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/SaveHelpers.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/ScoreScreenClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/Shell.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/TutorialClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/UIHelpers.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/VersionClass.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Game/Veterancy.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Graphics/GraphicMenuImageItem.h">
+      <Filter>Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="Graphics/GraphicMenuItem.h">
+      <Filter>Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="Graphics/MapSelectClass.h">
+      <Filter>Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/AsmGameHelpers.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/AsmMath.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/AsmPalZero.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/AsmUIHelpers.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/CounterClass.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/Hashing.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/MathHelpers.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/OTimer.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/StringHelpers.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/TimerHelpers.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Helpers/Unicode.h">
+      <Filter>Helpers</Filter>
+    </ClInclude>
+    <ClInclude Include="Houses/BaseClass.h">
+      <Filter>Houses</Filter>
+    </ClInclude>
+    <ClInclude Include="Houses/FactoryClass.h">
+      <Filter>Houses</Filter>
+    </ClInclude>
+    <ClInclude Include="Houses/HouseClass.h">
+      <Filter>Houses</Filter>
+    </ClInclude>
+    <ClInclude Include="Houses/HouseTypeClass.h">
+      <Filter>Houses</Filter>
+    </ClInclude>
+    <ClInclude Include="Houses/SideClass.h">
+      <Filter>Houses</Filter>
+    </ClInclude>
+    <ClInclude Include="INI/INIClass.h">
+      <Filter>INI</Filter>
+    </ClInclude>
+    <ClInclude Include="INI/PKeyClass.h">
+      <Filter>INI</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/CCFileClass.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/CRC.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/FileSystem.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/MixFileClass.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/MovieClass.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/Pipes.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/Storage.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="IO/Straws.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/DriveLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/DropPodLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/FlyLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/HoverLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/JumpjetLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/LocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/RocketLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/ShipLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/TeleportLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/TunnelLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Locomotion/WalkLocomotionClass.h">
+      <Filter>Locomotion</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/CellClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/CrateClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/DoorClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/LightFlashClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/MapClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/MapSeedClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/MapSelection.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/Pathfinding.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/RadSiteClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/TubeClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map/WaypointPathClass.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/CoordStruct.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/Facing.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/FacingStruct.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/FloatMath.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/Matrix3D.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/Point3D.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/Rectangle.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/Timer.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/Vector3D.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Math/VectorMath.h">
+      <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/ConnectionClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/EnumConnectionsClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/GameModeClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/GameTypePrefsClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/IPXGlobalConnClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/IPXManagerClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/MPCoopClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/MPCtors.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/MPGameModeClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/MPModes.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/MPObserverTeam.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/ModemClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/Networking.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/SessionClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/WOLProfileClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Network/WOnlineClass.h">
+      <Filter>Network</Filter>
+    </ClInclude>
+    <ClInclude Include="Networking/ModemHostClass.h">
+      <Filter>Networking</Filter>
+    </ClInclude>
+    <ClInclude Include="Networking/MultiplaySync.h">
+      <Filter>Networking</Filter>
+    </ClInclude>
+    <ClInclude Include="Networking/ScenarioTransfer.h">
+      <Filter>Networking</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/BombListClass.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/HeightMap.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/IsometricTile.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/IsometricTileGlobals.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/LineTrailClass.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/PassengersClass.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/StorageClass.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Objects/TiberiumClass.h">
+      <Filter>Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="Particles/ParticleClass.h">
+      <Filter>Particles</Filter>
+    </ClInclude>
+    <ClInclude Include="Particles/ParticleSystemClass.h">
+      <Filter>Particles</Filter>
+    </ClInclude>
+    <ClInclude Include="Particles/ParticleSystemTypeClass.h">
+      <Filter>Particles</Filter>
+    </ClInclude>
+    <ClInclude Include="Particles/ParticleTypeClass.h">
+      <Filter>Particles</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/Blitter.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/BlitterSlot.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/ConvertClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/DDrawClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/DisplayClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/FontClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/GScreenClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/GameScreenClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/LaserDrawClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/MouseClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/MovieHandleClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/ObjectUI.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/PaletteClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/RadarClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/RadarEventClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/Render9Smoke.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/RenderSmoke.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/ScreenOutput.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/SidebarClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/Surface.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/TacticalClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/TileArt.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/UnitArt.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/VoxelRaster.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rendering/WWMouseClass.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="Rules/RulesClass.h">
+      <Filter>Rules</Filter>
+    </ClInclude>
+    <ClInclude Include="SW/ActionClass.h">
+      <Filter>SW</Filter>
+    </ClInclude>
+    <ClInclude Include="SW/AirstrikeClass.h">
+      <Filter>SW</Filter>
+    </ClInclude>
+    <ClInclude Include="SW/ElectricBoltClass.h">
+      <Filter>SW</Filter>
+    </ClInclude>
+    <ClInclude Include="SW/IonBlastClass.h">
+      <Filter>SW</Filter>
+    </ClInclude>
+    <ClInclude Include="SW/LightningStormClass.h">
+      <Filter>SW</Filter>
+    </ClInclude>
+    <ClInclude Include="SW/SuperClass.h">
+      <Filter>SW</Filter>
+    </ClInclude>
+    <ClInclude Include="SW/SuperWeaponTypeClass.h">
+      <Filter>SW</Filter>
+    </ClInclude>
+    <ClInclude Include="Scenario/CampaignClass.h">
+      <Filter>Scenario</Filter>
+    </ClInclude>
+    <ClInclude Include="Scenario/CoopCampaignClass.h">
+      <Filter>Scenario</Filter>
+    </ClInclude>
+    <ClInclude Include="Scenario/ScenarioClass.h">
+      <Filter>Scenario</Filter>
+    </ClInclude>
+    <ClInclude Include="Scenario/WDTCampaignStats.h">
+      <Filter>Scenario</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/Alpha9Smoke.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/AlphaShapeClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/DiskLaserClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/EMPulseClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/LightSourceClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/PixelFXClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/RadSiteClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/SP11Smoke.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/SlaveManagerClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/SpawnManagerClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/SpecialEffects.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/TemporalClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/TiberiumClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/VeinholeMonsterClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Special/WaveClass.h">
+      <Filter>Special</Filter>
+    </ClInclude>
+    <ClInclude Include="Terrain/CellTypeClass.h">
+      <Filter>Terrain</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/DropshipLoadoutClass.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/Gadget.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/HotkeyCommands.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/INIViewState.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/KeyboardClass.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/MessageBox.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/MonoScreenClass.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/ProgressBar.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/ShapeButtonClass.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/Slider.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/StartSpotClass.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/TabClass.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="UI/TextButton.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>

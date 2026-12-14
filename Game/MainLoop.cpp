@@ -4,6 +4,13 @@
 #include <chrono>
 
 #include "Game/MainLoop.h"
+#include "Game/EventClass.h"
+
+// OPENYR_GAME10_SMOKE：真实每帧入口消费 GetGameState / IsGameState /
+// Random_Int / Notify_House_Defeated / Notify_Objective_Complete。
+// 实现在 Game/Game.cpp，门控在函数内部。
+extern bool Game10_Active();
+extern void Game10_OnFrame();
 
 // ═══════════════════════════════════════════════════════════════════════════
 // FrameTimestep —— 定步长累加器
@@ -117,6 +124,7 @@ FrameTimestep::PlanIteration(long long* pAccumUs,
 #include "Audio/AudioOutput.h"
 #include "Audio/AudioMixer.h"
 #include "Audio/VocClass.h"
+#include "Audio/ThemeClass.h"
 
 #include "Core/Definitions.h"
 #include "Core/Macros.h"
@@ -308,6 +316,10 @@ void Main_Loop()
     // ── 帧前：输入面（asm L756694-756796 DisplayClass::Scroll_Map 等）────
     Update_Input();
 
+    // wp10/game10：真实每帧入口（状态查询 / 随机数 / 房间失败事件生产者）。
+    if (Game10_Active())
+        Game10_OnFrame();
+
     // ── ★ 每帧逻辑总入口（asm L756686-756687：ecx = &vec_Logics）─────────
     LogicClass_Update();
 
@@ -325,6 +337,12 @@ void Main_Loop()
     // 位移/开火/寿命会按帧翻倍，弹体还会被二次删除。
     Update_Combat();
     Update_Locomotion();
+
+    // wp7/event9：事件系统的每帧真实驱动点（门控在 Event9_Tick 内部）。
+    // 紧跟 Update_Locomotion，读到的就是本帧落格结果；Update() 在此评估
+    // TimeElapsed，落格/积分差分在此转成 Notify_*。
+    if (Event9_Active())
+        Event9_Tick();
 
     Update_Animations();
     Update_Particles();
@@ -357,6 +375,11 @@ void Main_Loop()
 
     // asm L756888：帧号在帧尾自增。
     Game::AdvanceFrame();
+
+    // wp7/event9：在真实死亡回收之前扫一遍 IsDead() 对象，把
+    // Notify_Unit_Destroyed / Notify_Building_Destroyed 接到生产者的析构边界。
+    if (Event9_Active())
+        Event9_Sweep_Destroyed();
 
     // asm L756905：扫 vec_VisibleObjects，把 IsDead() 的对象摘表并清理显示层记录。
     ObjectClass::VisibleObjects_DeleteDead();
@@ -1010,9 +1033,15 @@ void Update_Audio()
     if (VocManagerClass* pManager = VocManagerClass::GetInstance())
         pManager->UpdateAll();
 
-    // ── 4. 主题音乐：ThemeClass 目前只维护播放列表与曲目状态，没有流
-    //       后端（原版走 AudioStream + 独立的流线程）。此处不伪造播放，
-    //       待音乐流接入后在此驱动曲目切换。
+    // ── 4. 主题音乐 AI 切歌（wp17/theme）─────────────────────────────────
+    //   ThemeClass::Update 消费 Queue_Song 的排队请求，并在已开播的曲目
+    //   播完（Still_Playing() 假）时经 Next() 推进到下一首。它内部以
+    //   ThemeStreamEnabled()（音频后端已启用或音频冒烟）为门控：默认路径
+    //   立即返回，零状态变化、零输出，画面 CRC 不受影响。
+    //   菜单/战斗/胜负的自动状态切歌属于原版 ThemeClass::Process AI，
+    //   asm_export 未提供其反汇编（仅有调用点），故不在此臆造状态机。
+    if (ThemeClass* pTheme = ThemeClass::GetInstance())
+        pTheme->Update();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

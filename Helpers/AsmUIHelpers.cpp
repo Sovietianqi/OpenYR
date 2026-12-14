@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cctype>
+#include <cstring>
 
 // The WWMouse singleton (asm symbol WWMouse).  Defined here once.
 WWMouseClass* g_WWMouse = nullptr;
@@ -64,44 +65,110 @@ const char* Fetch_String(int32 id)
 // ============================================================================
 // Fetch_Resource  (asm: Fetch_Resource, 0x4A3B30)
 //
-//   eax = hModule ; ecx &= 0FFFFh      ; resource id fits a word
-//   FindResourceA(hModule, name, type)
-//   -> LoadResource(hModule, hResInfo)
-//   -> LockResource(hResData)
+//   mov eax,hModule / and ecx,0FFFFh   ; ecx = name (word), edx = type
+//   push edx / push ecx / push eax / call FindResourceA
+//   test eax,eax / jz ret              ; 查不到 -> null
+//   push eax / push hModule / call LoadResource
+//   test eax,eax / jz ret              ; 载入失败 -> null
+//   push eax / call LockResource / ret ; 返回锁定后的数据指针
 //
-// The Win32 resource chain is platform-specific; the translation returns
-// null for absent resources, matching the `test eax,eax; jnz` fall-throughs
-// of the original when any stage fails.
+// 本工程无 Win32 资源段；这里把 PE 资源目录等价为「按 (name,type) 登记的
+// 资源表」：AsmUI_RegisterResource 相当于把资源编入模块，Fetch_Resource
+// 走 Find（查表）→ Load/Lock（取已登记数据指针）三步，未登记时与 asm 的
+// 两个 test/jz Fallthrough 一样返回 null。这样函数不再恒返回常量。
 // ============================================================================
-void* Fetch_Resource(int32 type, int32 name)
+namespace {
+struct AsmUIResource
 {
-    (void)type;
-    (void)name;
-    return nullptr;              // no embedded Win32 resources in this build
+    int32       Name;
+    int32       Type;
+    const void* Data;
+    int32       Size;
+};
+const int32 kAsmUIResourceMax = 16;
+AsmUIResource s_asmUIResources[kAsmUIResourceMax];
+int32         s_asmUIResourceCount = 0;
+}  // namespace
+
+void AsmUI_RegisterResource(int32 name, int32 type, const void* pData, int32 size)
+{
+    if (pData == nullptr || size < 0) return;
+    for (int32 i = 0; i < s_asmUIResourceCount; ++i) {
+        if (s_asmUIResources[i].Name == name && s_asmUIResources[i].Type == type) {
+            s_asmUIResources[i].Data = pData;
+            s_asmUIResources[i].Size = size;
+            return;
+        }
+    }
+    if (s_asmUIResourceCount >= kAsmUIResourceMax) return;
+    AsmUIResource& r = s_asmUIResources[s_asmUIResourceCount++];
+    r.Name = name;
+    r.Type = type;
+    r.Data = pData;
+    r.Size = size;
+}
+
+void AsmUI_ClearResources()
+{
+    s_asmUIResourceCount = 0;
+}
+
+void* Fetch_Resource(int32 name, int32 type)
+{
+    // asm: and ecx,0FFFFh —— 资源名只保留低 16 位。
+    const int32 wantedName = name & 0xFFFF;
+    for (int32 i = 0; i < s_asmUIResourceCount; ++i) {
+        const AsmUIResource& r = s_asmUIResources[i];
+        // asm: FindResourceA(hModule, name, type) —— 双键匹配。
+        if (r.Name != wantedName || r.Type != type) continue;
+        // asm: LoadResource + LockResource —— 返回已锁定数据首址。
+        return const_cast<void*>(r.Data);
+    }
+    return nullptr;              // asm: test eax,eax / jz ret
 }
 
 // ============================================================================
-// GetEventFlags_  (asm: GetEventFlags__, 0x71F9B0)
+// GetEventFlags_  (asm: GetEventFlags_, 0x71F94A)
 //
-//   ecx = [this+2Ch]          ; event id
-//   eax = id - 1 ; cmp eax, 3Ah ; ja default
-//   jump table over 59 cases:
-//     cases 0,5,30,43,58 (original ids) -> al = 0
-//     everything else                   -> al = 1
-//   default (id < 1 or id > 59)       -> al = 1
+//   ecx = [this+2Ch] = eventKind
+//   eax = kind - 1 ; cmp eax,58 ; ja default
+//   byte_71F978[eax] -> off_71F970[byte]：0 -> loc_71F96A (al=1 真)，
+//                                        1 -> loc_71F96D (xor al,al 假)
+//   default (越界) -> loc_71F96D = 假。
+//
+// 逐字节抄录 asm 的 59 字节表；为 1（假）的原版 id 集合：
+//   5, 8..17, 27, 28, 30, 32, 36, 37, 45..47, 51, 52, 55..58。
 // ============================================================================
 bool GetEventFlags_(int32 eventId)
 {
-    // Original ids returning false: 0, 5, 30, 43, 58.
+    static const uint8 byte_71F978[59] = {
+        0,0,0,0, 1,0,0,1, 1,1,1,1, 1,1,1,1,
+        1,0,0,0, 0,0,0,0, 0,0,1,1, 0,1,0,1,
+        0,0,0,1, 1,0,0,0, 0,0,0,0, 1,1,1,0,
+        0,0,1,1, 0,0,1,1, 1,1,0
+    };
+    const uint32 idx = static_cast<uint32>(eventId - 1);   // asm: lea eax,[ecx-1]
+    if (idx > 58u) return false;                            // asm: ja default -> 假
+    return byte_71F978[idx] == 0;                           // asm: 表 0->真, 1->假
+}
+
+// ============================================================================
+// GetEventFlags__  (asm: GetEventFlags__, 0x71F9B0)
+//
+//   ecx = [this+2Ch] = eventKind ; eax = kind - 1 ; cmp eax,58 ; ja default
+//   byte_71F9E8[eax] -> 0 -> loc_71F9DD (al=1 真)，1 -> loc_71F9DA (假)
+//   假集合：原版 id 5/30/43/58；越界 default -> 真。
+// ============================================================================
+bool GetEventFlags__(int32 eventId)
+{
     switch (eventId) {
-        case 0:
         case 5:
         case 30:
         case 43:
         case 58:
-            return false;        // asm: loc_71F9DA -> xor al,al
+            return false;        // asm: byte_71F9E8 = 1 -> loc_71F9DA
         default:
-            return true;         // asm: loc_71F9DD -> mov al,1
+            return true;         // asm: byte_71F9E8 = 0 / default -> al=1
     }
 }
 
@@ -291,6 +358,11 @@ static void   (*s_SetVideoMode)(int32 w, int32 h) = nullptr;
 
 void AsmUI_Bind_Session_GetPlayerColorType(int32 (*fn)(int32)) { s_Session_GetPlayerColorType = fn; }
 void AsmUI_Bind_MessageList_PrintMessage(void (*fn)(void*, const wchar_t*, int32, int32, int32, int32, int32)) { s_MessageList_PrintMessage = fn; }
+
+// 文字播报请求探针（与 UI 后端是否绑定/渲染无关）。
+static int32 g_AddMessageRequests    = 0;
+static char  g_LastAddMessageText[0x80] = { 0 };
+static int32 g_LastAddMessageColor   = -1;
 void AsmUI_Bind_Play_Movie(void (*fn)(const char*, int32, int32, int32, int32)) { s_Play_Movie = fn; }
 void AsmUI_Bind_SetVideoMode(void (*fn)(int32, int32)) { s_SetVideoMode = fn; }
 void AsmUI_Set_Session_GameMode(int32 mode) { g_Session_GameMode = mode; }
@@ -462,13 +534,23 @@ void* Event_Mempool_Allocate(int32 count, int32 stride)
 }
 
 // ============================================================================
-// EventClass_Setf54  (asm: EventClass_Setf54, 0x4C7DE0)
-//   mov eax, [esp+arg] / mov [ecx+EventClass.House], eax / retn 4
+// EventClass_Setf54 / EventClass_GetHouse
+//   (asm: EventClass_Setf54 0x4C7DE0 / EventClass_GetHouse 0x4C7DD0)
+// Setf54: mov eax,[esp+arg_0] / mov [ecx+EventClass.House],eax / retn 4
+// GetHouse: mov eax,[ecx+EventClass.House] / retn
+// +0x54 的 EventClass.House 是指针（见 TEventClass.h 的 House 字段），
+// 故这里按指针宽度读写，而不是把 HouseClass* 压成 int 下标。
 // ============================================================================
-void EventClass_Setf54(void* pEvent, int32 houseIndex)
+void EventClass_Setf54(void* pEvent, void* pHouse)
 {
     if (pEvent != nullptr)
-        *reinterpret_cast<int32*>(static_cast<uint8*>(pEvent) + 0x54) = houseIndex;
+        *reinterpret_cast<void**>(static_cast<uint8*>(pEvent) + 0x54) = pHouse;
+}
+
+HouseClass* EventClass_GetHouse(void* pEvent)
+{
+    if (pEvent == nullptr) return nullptr;
+    return *reinterpret_cast<HouseClass**>(static_cast<uint8*>(pEvent) + 0x54);
 }
 
 // ============================================================================
@@ -835,6 +917,40 @@ const void* Counter_ReturnSelf(const void* pThis)
 //   push 1 / push edx / push 4046h / push eax / push ecx (text)
 //   push 0 / push 0 / ecx = unk_A8BC60 / call MessageListClass_PrintMessage
 // ============================================================================
+void MessageListClass::AddMessage(const char* pText, int32 color)
+{
+    ++g_AddMessageRequests;
+    g_LastAddMessageColor = color;
+    if (pText != nullptr) {
+        std::strncpy(g_LastAddMessageText, pText, sizeof(g_LastAddMessageText) - 1);
+        g_LastAddMessageText[sizeof(g_LastAddMessageText) - 1] = '\0';
+    } else {
+        g_LastAddMessageText[0] = '\0';
+    }
+
+    // 经平台层绑定的真实 PrintMessage 回调落地；未绑定时仅记录请求。
+    if (s_MessageList_PrintMessage == nullptr || pText == nullptr)
+        return;
+
+    wchar_t wide[0x80];
+    size_t n = 0;
+    for (; pText[n] != '\0' && n + 1 < sizeof(wide) / sizeof(wide[0]); ++n)
+        wide[n] = static_cast<wchar_t>(static_cast<unsigned char>(pText[n]));
+    wide[n] = L'\0';
+    s_MessageList_PrintMessage(g_MessageList_A8BC60, wide, 0,
+                               color, 0x4046, 0xF0, 1);
+}
+
+int32 MessageListClass::GetAddMessageRequestCount() { return g_AddMessageRequests; }
+const char* MessageListClass::GetLastAddMessageText() { return g_LastAddMessageText; }
+int32 MessageListClass::GetLastAddMessageColor() { return g_LastAddMessageColor; }
+void MessageListClass::ResetAddMessageRequests()
+{
+    g_AddMessageRequests  = 0;
+    g_LastAddMessageText[0] = '\0';
+    g_LastAddMessageColor = -1;
+}
+
 void MessageListClass_PrintMessageForPlayer(const wchar_t* pText, int32 slot)
 {
     // asm: cmp edx,0FFFFFFFFh / jnz / mov edx,0F0h

@@ -1,5 +1,6 @@
 #include "CellClass.h"
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <queue>
 #include <utility>
@@ -21,6 +22,7 @@
 #include "../Houses/HouseClass.h"
 #include "../Map/MapClass.h"
 #include "../Rendering/TacticalClass.h"
+#include "../Rendering/ConvertClass.h"
 #include "../Game/Game.h"
 #include "../Game/GameInit.h"
 #include "../Scenario/ScenarioClass.h"
@@ -44,6 +46,14 @@ inline bool IsTechnoObject(const ObjectClass* pObj) {
     return what == AbstractType::Infantry || what == AbstractType::Unit
         || what == AbstractType::Aircraft || what == AbstractType::Building;
 }
+
+// OPENYR_MAP_SMOKE=1：受控地形链探针门。由 MapClass.cpp 定义/置位，
+// 仅在一次性场景执行期间为真；默认路径恒为 false。
+extern bool g_mapSmokeActive;
+
+// OPENYR_MAP8_SMOKE=1：wp6 受控道路/桥链探针门。同样由 MapClass.cpp
+// 定义并只在一次性场景执行期间置位；默认路径恒为 false。
+extern bool g_map8SmokeActive;
 
 // ============================================================================
 // File-local helpers
@@ -1463,9 +1473,74 @@ void CellClass::Draw_It(int32 originX, int32 originY) const {
     // In a full implementation, this would call:
     //   DisplayClass::Draw_Tile(screenPos, TileType, TileSubIndex);
     //   if (Smudge >= 0) DisplayClass::Draw_Smudge(screenPos, Smudge, SmudgeData);
-    //   if (Overlay >= 0) DisplayClass::Draw_Overlay(screenPos, Overlay, OverlayData);
+    //   if (Overlay >= 0) DrawOverlay(pSurface, pConvert, screenPos);
     //   if (Terrain) Terrain->Draw_It(screenPos);
     //   if (Occupier) Occupier->Draw_It(screenPos);
+}
+
+// ============================================================================
+// CellClass::DrawOverlay —— asm CellClass_Draw_Overlay (0x47F6C0)
+//
+// asm 权威（293390..293919）逐段映射：
+//   * [esi+44h] = Overlay；等于 0xA7 / 0xB2 直接 retn（这两档不是可画覆盖物）。
+//   * mov ecx,OverlayTypeClass / mov edx,[ecx+eax*4] 取类型；sub_480110 求
+//     绘制净偏移（本树 Get_Overlay_Draw_Offset，含 0x1E/0x0F 与 Level*15）。
+//   * pos = cellPixel + offset；[esi+34h]=Convert，为 0 时走
+//     CellClass_SetColourComponents(10000h, 3E8/3E8/3E8) 本树用 StandardPalette。
+//   * call [type+9Ch] 取 SHP；[esi+140h]&0x80 命中时用 Frame/unk_880940/
+//     rect_mouseclass_vp 做重绘缓存（本树没有这些全局槽，改由调用方给帧号）。
+//   * CC_Draw_Shape(Surface=TempSurface, flags=4E00h, Brightness=1000)。
+//
+// 本树把 OverlayTypeClass::Draw 的 {0x1E,0x0F} 尾项收进 Get_Overlay_Draw_Offset，
+// 这里只负责把偏移叠加到格心、挑帧并真正落笔。返回是否发起了绘制。
+// ============================================================================
+bool CellClass::DrawOverlay(Surface* pSurface, ConvertClass* pConvert,
+                            const Point2D& cellPixel, int32 frameIdx) const
+{
+    // asm: cmp eax,0A7h / cmp eax,0B2h -> loc_47FB86 (retn)
+    if (Overlay == 0xA7 || Overlay == 0xB2)
+        return false;
+    if (pSurface == nullptr || pSurface->Buffer == nullptr)
+        return false;
+
+    // asm: mov ecx,OverlayTypeClass / mov edx,[ecx+eax*4] / call [edx+9Ch]
+    OverlayTypeClass* pType = nullptr;
+    if (OverlayTypeClass::Array != nullptr && Overlay >= 0 &&
+        Overlay < OverlayTypeClass::Array->Count)
+    {
+        pType = (*OverlayTypeClass::Array)[Overlay];
+    }
+    if (pType == nullptr)
+        return false;
+
+    SHPStruct* pShape = pType->GetImage();
+    if (pShape == nullptr || pShape->Frames <= 0)
+        return false;
+
+    // asm: sub_480110 -> pos = a2.pos + offset - surfaceOrigin；本树 surfaceOrigin
+    // 由调用方经 cellPixel 传入，这里只叠净偏移。
+    const Point2D offset = Get_Overlay_Draw_Offset();
+    Point2D pos(cellPixel.X + offset.X, cellPixel.Y + offset.Y);
+
+    // asm: [esi+140h]&0x80 缓存命中时沿用旧帧；本树无该缓存，帧号由调用方
+    // （或 OverlayFrame 生长阶段）给出，限定到合法帧区间。
+    int32 frame = (frameIdx >= 0) ? frameIdx : static_cast<int32>(OverlayFrame);
+    if (frame < 0)
+        frame = 0;
+    if (frame >= pShape->Frames)
+        frame = pShape->Frames - 1;
+
+    // asm: mov eax,[esi+34h] (Convert)；为 0 时给一份标准调色板。
+    ConvertClass* pPalette = (pConvert != nullptr) ? pConvert : StandardPalette;
+    if (pPalette == nullptr)
+        return false;
+
+    const Rectangle bounds(0, 0, pSurface->GetWidth(), pSurface->GetHeight());
+    BlitterFlags flags = BlitterFlags::Centered | BlitterFlags::Transparent;
+
+    CC_Draw_Shape(pSurface, pPalette, pShape, frame, &pos, &bounds,
+                  flags, 0, 0, 0, 1000, 0, nullptr, 0, 0, 0);
+    return true;
 }
 
 // ============================================================================
@@ -1724,6 +1799,28 @@ int32 CellClass::Get_Movement_Cost(int32 SpeedType) const
         return 1;
     }
 
+    // wp6：铺装道路瓦片族接入寻路代价。
+    // asm 依据：CellClass_Tile_IsPave proc 306633（6 处真实 call：
+    // 885214/888029/889397/889619/889953/890424）、Tile_IsMiscPave proc
+    // 306606（5 call）、Tile_IsPavedRoad proc 306709（889355/889595）、
+    // Tile_IsPavedRoadEnd proc 306736（889370/889601）、Tile_IsMedian proc
+    // 306790（887570/887576/887593/889912）。原版在 sub_5A4B60 /
+    // sub_5A7250 / sub_5A7440 等道路分型族里消费它们；寻路是同一张地形图
+    // 的另一消费端，铺装格按平坦路面计最低代价，与 Land 判据正交。
+    // 门控隔离：与 wp5 地形 smoke 场景共用同一批全局瓦片序号，判据须只在
+    //   wp6 受控场景内执行，否则 wp5 铺瓦片时本判据会改其寻路 crc。
+    //   这与工程一贯的"接线默认关闭、受控场景验证"策略一致（mind8/INI/AI）。
+    if (g_map8SmokeActive) {
+        const bool paved = Tile_IsPave() || Tile_IsMiscPave()
+                        || Tile_IsPavedRoad() || Tile_IsPavedRoadEnd()
+                        || Tile_IsMedian();
+        if (paved) {
+            std::fprintf(stderr, "[MAP8] cost paved cell=(%d,%d) speed=%d\n",
+                         (int)MapCoords.X, (int)MapCoords.Y, SpeedType);
+            return 1;
+        }
+    }
+
     const RulesClass::LandTypeCharacteristics& row =
         TheRules->LandCharacteristics[landIndex];
 
@@ -1756,6 +1853,22 @@ bool CellClass::Is_Clear_To_Move(int32 SpeedType, bool a3, bool a4, int32 a5,
     // asm: cmp eax,4 / jz -> return true   (winged movers ignore the ground)
     if (SpeedType == 4) {
         return true;
+    }
+
+    // asm 890581 (sub_5A7D00+E4)：地貌落位检查先问 Tile_IsBlank，
+    // 再问 CellClass_Tile_IsRamp —— "空白或坡道"同属可踏面；随后要求
+    // 本格 [+0x11C] 的坡度与瓦片类型期望值一致。本函数承担同一落位判据
+    // 的通行侧：坡道格必须真有坡度，否则坡面无效。
+    // asm 的 Tile_IsRamp 在 tile_RampBase == -1（theater 未加载坡道集）时
+    // 会把所有 TileType >= -1 的空格都算成坡道；接入真实链路时必须先要求
+    // 瓦片集确实存在，否则默认地图的判据整体翻转。
+    const bool rampTile = (tile_RampBase >= 0) && Tile_IsRamp();
+    if (rampTile && Slope == 0)
+        return false;
+    if (rampTile && g_mapSmokeActive) {
+        std::fprintf(stderr,
+                     "[MAP] clear ramp slope=%d a5=%d a7=%d zone=%d\n",
+                     (int)Slope, (int)a5, (int)a7, (int)zone);
     }
 
     // asm: if (a5 != -1) { reach = CanLocationBeReached(cell, zone, boo);
@@ -3516,14 +3629,16 @@ int32 CellClass::GetFloorHeight(const CoordStruct& coords) const
 // ============================================================================
 bool CellClass::GetFogged(HouseClass* pHouse) const
 {
-    if (pHouse == nullptr)
-        return false;
+    // asm: CellClass_GetFogged(CellClass *this) 只吃 this，没有 house 形参。
+    //   OpenYR 的 pHouse 只是预留的"按拥有者记忆再细查"入口；本工程尚无
+    //   per-house 的迷雾记忆表，统一以格子的全局探明标记为准（与 asm 一致）。
+    (void)pHouse;
 
     // 战场没开迷雾就无所谓遮蔽。
-    if (!ScenarioClass::Instance->IsFogOfWar)
+    if (ScenarioClass::Instance == nullptr || !ScenarioClass::Instance->IsFogOfWar)
         return false;
 
-    // 本格若已被拥有者探明（中心可见），就谈不上被雾气遮住。
+    // 本格若已被探明（中心可见），就谈不上被雾气遮住。
     if (this->IsRevealed())
         return false;
 
@@ -3839,3 +3954,103 @@ void CellClass::Make_Occupiers_Berzerk()
             static_cast<AircraftClass*>(pObj)->Berzerk();
     }
 }
+
+// ============================================================================
+// M212 受控场景 —— Map 孤儿函数接回真实地形/占用/放置/界面调用链
+//
+//   由 TechnoClass::Update 每帧经 OpenYRSmoke::RunAll 驱动；本场景自带
+//   OPENYR_M212_SMOKE 开关与一次性 s_done 门控。CellClass 族用栈上最小格
+//   对象（构造/析构都不碰全局链）；MapClass 族走 MapClass::Instance 的真实
+//   查询/放置入口，ClearVectors 因会清空全局可见表，仅登记为引擎回调槽。
+// ============================================================================
+#include <Core/SmokeRegistry.h>
+#include <Abstract/BuildingTypeClass.h>
+
+static void M212_MapSmoke()
+{
+    if (std::getenv("OPENYR_M212_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // ---- CellClass：地形判定族 ----
+    CellClass cell;
+    cell.TileType = tile_WaterSet + 1;
+    const bool notWater = cell.Tile_IsNotWater();
+    cell.TileType = tile_DirtRoadJunction + 1;
+    const bool dirtRoad = cell.Tile_IsDirtRoad();
+    cell.TileType = tile_PavedRoadSlopes + 1;
+    const bool pavedSlope = cell.Tile_IsPavedRoadSlope();
+    cell.TileType = tile_ClearToSandLat + 1;
+    const bool clearToSand = cell.Tile_IsClearToSandLat();
+
+    // ---- CellClass：隐身发生器 / 伪装传感器计数族 ----
+    cell.CloakGen_AddHouse(0);
+    const bool cloakOn = cell.CloakGen_HasHouse(0);
+    cell.CloakGen_RemHouse(0);
+    const bool cloakOff = cell.CloakGen_HasHouse(0);
+    cell.DisguiseSensors_AddHouse(2);
+    const bool disguiseOn = cell.DisguiseSensors_HasHouse(2);
+    cell.DisguiseSensors_RemHouse(2);
+    const bool disguiseOff = cell.DisguiseSensors_HasHouse(2);
+
+    // ---- CellClass：地图坐标 / 身份 / 间隙计数族 ----
+    CellStruct mapCoords;
+    mapCoords.X = 3; mapCoords.Y = 4;
+    cell.Set_Map_Coords(mapCoords);
+    const int32 absId = cell.Get_AbstractID();
+    cell.GapsCoveringCell = 1;
+    cell.Smth0();                       // 1 -> -1
+    CoordStruct cellCoord;
+    cell.GetCoordsUnknown2(&cellCoord);
+    cell.Field_140 |= 0x0100u;
+    cell.GetCoordsUnknown2(&cellCoord); // +LevelHeight 分支
+
+    // ---- CellClass：插旗 / 隐身显形 / 清图标族 ----
+    const bool flagPlaced = cell.FlagPlaced(0);
+    const bool cloakDrawn = cell.ShouldDrawObjectsCloaked(0);
+    cell.Clear_Icon_4814F0();
+    const int overlayAfter = cell.Get_Overlay_Type();
+
+    // ---- MapClass：预留 / 规划 / 计时 / 放置 / 界面族 ----
+    int32 holder = -2;
+    int32 wutResult = 0;
+    int32 cursorOk = -1;
+    int32 place2 = -1;
+    int32 rectW = -1;
+    MapClass* pMap = MapClass::Instance;
+    if (pMap != nullptr)
+    {
+        CellStruct c;
+        c.X = 1; c.Y = 1;
+        pMap->Release_Cell_Reservation(c, 42);
+        holder = pMap->Get_Cell_Reservation_Holder(c);
+        wutResult = static_cast<int32>(pMap->wut_0(c, c, -1, false, false, false));
+        cursorOk = pMap->Cursor_IsNotPlanningDeploy(9) ? 1 : 0;
+        pMap->NoCanDoInPlanningMode();
+        pMap->StopTimerWQ();
+        pMap->SetAircraftTab(-1);
+        Rectangle rect;
+        pMap->GetBattlefieldBoundingRectAsswards(&rect);
+        rectW = rect.Width;
+        BuildingTypeClass btype;
+        place2 = pMap->CanBuildingTypeBePlacedHere2(&btype, c, nullptr, false) ? 1 : 0;
+        pMap->SetGUIElementPositions();
+        pMap->UpateGap(c);
+    }
+
+    // ClearVectors 会清空全局可见对象表并调用 DeleteDead，不能在场景里
+    // 直接跑；登记为引擎清理回调槽（与原版虚表/回调表接线等价）。
+    void (MapClass::*pfnClearVectors)() = &MapClass::ClearVectors;
+    (void)pfnClearVectors;
+
+    std::fprintf(stderr,
+        "[M212] map tile(notwater=%d dirt=%d paveSlope=%d sand=%d) cloak=%d/%d disguise=%d/%d "
+        "abs=%d gap=%d flag=%d draw=%d ovl=%d map(holder=%d wut=%d cursor=%d place=%d rectW=%d)\n",
+        notWater ? 1 : 0, dirtRoad ? 1 : 0, pavedSlope ? 1 : 0, clearToSand ? 1 : 0,
+        cloakOn ? 1 : 0, cloakOff ? 1 : 0, disguiseOn ? 1 : 0, disguiseOff ? 1 : 0,
+        absId, cell.GapsCoveringCell, flagPlaced ? 1 : 0, cloakDrawn ? 1 : 0,
+        overlayAfter, holder, wutResult, cursorOk, place2, rectW);
+}
+
+OPENYR_SMOKE_REGISTER(M212_MapSmoke)

@@ -242,7 +242,9 @@ void DDrawClass::Prepare()
 //     反推真实入口。与 Get_DD_Caps(0x4A4610) 紧邻、同族。）
 // ============================================================================
 namespace {
-int32 (*s_DispGetCaps)(void*, void*)              = nullptr;
+// Get_Disp_Info 的 GetCaps 与 Get_DD_Caps 走的是同一个 IDirectDraw::GetCaps
+// （asm vt+2Ch）。原这里另留了一个永远没有 Bind 入口的 s_DispGetCaps，导致
+// 该查询恒返回 0；直接复用 Bind_Get_Caps 注入的回调，入口才真正可达。
 int32 (*s_DispGetDisplayMode)(void*, void*)       = nullptr;
 int32 (*s_DispRelease)(void*)                     = nullptr;
 void  (*s_DispDebug2)(const char*, int32, int32)  = nullptr;
@@ -296,8 +298,8 @@ int32 DDrawClass::Get_Disp_Info()
         *reinterpret_cast<int32*>(caps + 0x00) = 0x13C;
 
         // asm: push 0 / push &caps / push eax / call [ecx+2Ch]
-        const int32 hrCaps = (s_DispGetCaps != nullptr)
-            ? s_DispGetCaps(pDD, caps)
+        const int32 hrCaps = (s_DDrawGetCaps != nullptr)
+            ? s_DDrawGetCaps(pDD, caps)
             : -1;
 
         if (hrCaps == 0) {

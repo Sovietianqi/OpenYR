@@ -8,10 +8,16 @@
 #include "../Map/CellClass.h"
 #include "../Map/MapClass.h"
 #include "../SW/SuperClass.h"
+#include "../Houses/HouseClass.h"
+#include "../Game/Game.h"
 #include "EMPulseClass.h"
 #include "LightSourceClass.h"
 #include "VeinholeMonsterClass.h"
 #include "DiskLaserClass.h"
+#include "Alpha9Smoke.h"
+#include "SP11Smoke.h"
+#include "SlaveManagerClass.h"
+#include "RadSiteClass.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -155,6 +161,103 @@ bool PumpTraceEnabled()
     return enabled;
 }
 
+bool SpecialSmokeEnabled()
+{
+    static const bool enabled = (std::getenv("OPENYR_SPECIAL_SMOKE") != nullptr);
+    return enabled;
+}
+
+// ============================================================================
+// RunSpecialSmokeScenario —— OPENYR_SPECIAL_SMOKE=1 的受控场景。
+//
+// 就地构造对象，走与真实运行完全相同的入口（逐帧泵 / 各管理器 Update），
+// 断言来自 [SPECIAL] 探针；场景结束即 delete，不把测试对象留在全局表里。
+// 默认路径（无该环境变量）一次都不进入，不产生对象与输出。
+//
+// 三条链：
+//   1) 奴隶矿   SlaveManager::Update -> ShouldWakeUp -> AI
+//   2) 蔓藤怪   Veinhole::Update -> FindInCell / UpdateTactiles -> FindWhat
+//   3) 辐射区   RadSite::Update -> GetCurrentLevel -> 光源节拍
+// ============================================================================
+void RunSpecialSmokeScenario()
+{
+    static bool s_done = false;
+    if (s_done || !SpecialSmokeEnabled())
+        return;
+    s_done = true;
+
+    // ── 1) 奴隶矿：idle 态的 ShouldWakeUp 唤醒门 ─────────────────────────
+    HouseClass* pHouse = (HouseClass::ArrayCount > 1) ? HouseClass::Array[1] : nullptr;
+    TechnoClass* pOwner = new TechnoClass();
+    if (pOwner != nullptr) {
+        pOwner->Owner = pHouse;
+        // num=0：不生成奴隶本体，避免把测试对象写进全局单位表而改变像素。
+        SlaveManagerClass* pMgr = new SlaveManagerClass(pOwner, nullptr, 0, 10, 10);
+        if (pMgr != nullptr) {
+            const bool wake = pMgr->ShouldWakeUp();
+            pMgr->TimerStart = Game::CurrentFrame - 100;   // 让 Update 立即过门
+            pMgr->Update();                                // 真实逐帧入口
+            pMgr->AI();                                    // asm: 6B0CC0 唤醒全队
+            const int32 aiState = pMgr->GetState();
+            std::fprintf(stderr,
+                "[SPECIAL] smoke slave wake=%d aiState=%d expectAi=%d ok=%d\n",
+                wake ? 1 : 0, static_cast<int>(aiState),
+                static_cast<int>(SlaveManagerClass::Manager_Standby),
+                (wake && aiState == SlaveManagerClass::Manager_Standby) ? 1 : 0);
+            delete pMgr;
+        }
+        delete pOwner;
+    }
+
+    // ── 2) 蔓藤怪：FindInCell / FindWhat 占位查询 ────────────────────────
+    VeinholeMonsterClass* pA = new VeinholeMonsterClass();
+    VeinholeMonsterClass* pB = new VeinholeMonsterClass();
+    if (pA != nullptr && pB != nullptr) {
+        const CellStruct cellA(static_cast<int16>(5), static_cast<int16>(5));
+        const CellStruct cellB(static_cast<int16>(9), static_cast<int16>(9));
+        // 用完整的 Initialize（分配触须数组），并把 CellX/CellY 落到要查的格。
+        // MaxGrowthRadius=0 使 GrowVeins 不铺矿，保证冒烟场景不改任何地图像素。
+        pA->Initialize(CellClass::Cell2Coord(cellA), 0, 1000);
+        pB->Initialize(CellClass::Cell2Coord(cellB), 0, 1000);
+        pA->CellX = cellA.X; pA->CellY = cellA.Y;
+        pB->CellX = cellB.X; pB->CellY = cellB.Y;
+        const VeinholeMonsterClass* const inCell = VeinholeMonsterClass::FindInCell(cellB);
+        const VeinholeMonsterClass* const what   = VeinholeMonsterClass::FindWhat(cellB);
+        std::fprintf(stderr,
+            "[SPECIAL] smoke vein inCell=%p what=%p expect=%p ok=%d\n",
+            static_cast<const void*>(inCell), static_cast<const void*>(what),
+            static_cast<const void*>(pB), (inCell == pB && what == pB) ? 1 : 0);
+        // 真实逐帧入口：触发 Update 的 FindInCell 门与 UpdateTactiles 的 FindWhat 门。
+        if (VeinholeMonsterManagerClass* pVeins = VeinholeMonsterManagerClass::GetInstance())
+            pVeins->UpdateAllMonsters();
+    }
+    delete pA;
+    delete pB;
+
+    // ── 3) 辐射区：GetCurrentLevel 逐帧等级 ──────────────────────────────
+    RadSiteClass* pRad = new RadSiteClass();
+    if (pRad != nullptr) {
+        pRad->RadLevel = 10;
+        pRad->StartRadLevel = 100;
+        pRad->CurrentRadLevel = 100;
+        pRad->RadLevelDelay = 9999;                 // 不让 DecreaseLevel 改地图
+        pRad->RadLevelStartTime = Game::CurrentFrame;
+        pRad->RadLightDelay = 0;                    // 光源节拍立即触发
+        pRad->RadLightStartTime = -1;
+        pRad->CurrentTint.R = 100;
+        pRad->CurrentTint.G = 100;
+        pRad->CurrentTint.B = 100;
+        const int32 lv0 = pRad->GetCurrentLevel();  // 10
+        pRad->Update();                             // 真实逐帧入口，消费 GetCurrentLevel
+        const int32 lv1 = pRad->GetCurrentLevel();  // 9
+        std::fprintf(stderr,
+            "[SPECIAL] smoke rad level0=%d level1=%d ok=%d\n",
+            static_cast<int>(lv0), static_cast<int>(lv1),
+            (lv0 > lv1 && lv1 > 0) ? 1 : 0);
+        delete pRad;
+    }
+}
+
 } // namespace
 
 void SpecialEffects_PerFrameTick()
@@ -189,6 +292,35 @@ void SpecialEffects_PerFrameTick()
         pVeins->UpdateAllMonsters();
         ++g_pumpTrace.veinTicks;
     }
+
+    // ── 4) asm: vec_SlaveManagers 逐个 [vt+Update] ──────────────────────────
+    //   奴隶矿车的 ShouldWakeUp → AI → TickSlaves/TickHarvest 链此前没有
+    //   任何逐帧入口（vec_SlaveManagers 只被构造与存档代码引用）。
+    //   SlaveManagerClass_Update 本身见 asm:1406211，倒序遍历与其余子系统同构。
+    if (SlaveManagerClass::Array != nullptr)
+    {
+        for (int32 i = SlaveManagerClass::Array->Count - 1; i >= 0; --i)
+        {
+            SlaveManagerClass* pMgr = (*SlaveManagerClass::Array)[i];
+            if (pMgr != nullptr)
+                pMgr->Update();
+        }
+    }
+
+    if (SpecialSmokeEnabled())
+        RunSpecialSmokeScenario();
+
+    // ── OPENYR_ALPHA9_SMOKE=1：AlphaShape 半透明图形 / DiskLaser 磁盘激光 ──
+    //   夹具挂在已有的 LogicClass 帧泵上，走与本树其它 Special/ 子系统相同
+    //   的真实入口；RunOnce/Observe 内部自带开关门，默认路径只是一次空调用。
+    Alpha9Smoke::RunOnce();
+    Alpha9Smoke::Observe();
+
+    // ── OPENYR_SP11_SMOKE=1：第十一轮 Special/ 孤儿函数接线 ──────────────
+    //   同一条 LogicClass 帧泵；RunOnce/Observe 内部自带开关门，
+    //   默认路径只是一次空调用，不改变任何状态或像素。
+    SP11Smoke::RunOnce();
+    SP11Smoke::Observe();
 
     if (PumpTraceEnabled() && (g_pumpTrace.ticks % 100) == 0)
     {

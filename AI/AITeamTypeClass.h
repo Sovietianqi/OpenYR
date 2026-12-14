@@ -96,6 +96,10 @@ public:
     // asm: AITeamTypeClass_ProcessAllTaskforces (0x6F2030)
     static void ProcessAllTaskforces();
 
+    // OPENYR_AI_SMOKE=1 的受控任务力刷新场景（默认完全不进入）。
+    // 只在真实装载入口 CreateFromINIList 末尾调用一次，不占对象布局。
+    static void RunAITeamTypeSmokeScenario();
+
     // ------------------------------------------------------------------------
     // 字段（偏移严格对齐 asm struc AITeamTypeClass）
     // ------------------------------------------------------------------------

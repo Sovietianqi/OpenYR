@@ -4,6 +4,13 @@
 
 #include "HoverLocomotionClass.h"
 #include "../Abstract/FootClass.h"
+#include <Core/SmokeRegistry.h>
+
+#include <cstdio>
+#include <cstdlib>
+
+// OPENYR_LOCO10_SMOKE=1：Loco10 受控接线场景的进程级门控；默认路径恒 false。
+static bool s_loco10Smoke = (std::getenv("OPENYR_LOCO10_SMOKE") != nullptr);
 
 CoordStruct HoverLocomotionClass::Default_Pos(0, 0, 0);
 
@@ -43,6 +50,12 @@ bool HoverLocomotionClass::Is_Moving()
 
 CoordStruct HoverLocomotionClass::Destination()
 {
+    // 接回 ILocomotion_GetCoords：坐标查询统一经取坐标槽位入口。
+    if (s_loco10Smoke) {
+        CoordStruct out(0, 0, 0);
+        ILocomotion_GetCoords(&out);
+        return out;
+    }
     return Position;
 }
 
@@ -107,4 +120,47 @@ void HoverLocomotionClass::ILocomotion_GetCoords(CoordStruct* pOut) const
         LinkedTo->GetCoords(pOut);
     else
         *pOut = CoordStruct(0, 0, 0);
+
+    if (s_loco10Smoke) {
+        std::fprintf(stderr, "[LOCO10] hover ILocomotion_GetCoords out=(%d,%d,%d)\n",
+                     pOut->X, pOut->Y, pOut->Z);
+    }
 }
+
+// ============================================================================
+// Loco10_Smoke - 悬浮移动器受控接线场景。
+//   走真实入口 Move_To → Destination → ILocomotion_GetCoords。
+// ============================================================================
+static void Loco10_Smoke()
+{
+    if (std::getenv("OPENYR_LOCO10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    FootClass* pFoot = new FootClass();
+    // CreateInstance 对 Hover 尚未落地（返回 nullptr），直接构造本类对象。
+    HoverLocomotionClass* pLoco = new HoverLocomotionClass();
+    if (!pFoot || !pLoco) {
+        std::fprintf(stderr, "[LOCO10] hover smoke skip alloc foot=%p loco=%p\n",
+                     static_cast<void*>(pFoot), static_cast<void*>(pLoco));
+        delete pLoco;
+        delete pFoot;
+        return;
+    }
+    pLoco->Link_To_Object(pFoot);
+    std::fprintf(stderr, "[LOCO10] hover setup loco=%p foot=%p\n",
+                 static_cast<void*>(pLoco), static_cast<void*>(pFoot));
+
+    pLoco->Move_To(CoordStruct(1600, 1600, 0));
+    CoordStruct got = pLoco->Destination();
+    std::fprintf(stderr, "[LOCO10] hover verify got=(%d,%d,%d) expect=(%d,%d,%d)\n",
+                 got.X, got.Y, got.Z,
+                 pLoco->Position.X, pLoco->Position.Y, pLoco->Position.Z);
+
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pLoco;
+    delete pFoot;
+}
+OPENYR_SMOKE_REGISTER(Loco10_Smoke)

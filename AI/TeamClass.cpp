@@ -166,6 +166,12 @@ namespace {
         // any non-negative armed state plus a healthy max-HP as combat capable.
         return pTechno->FireRechargeTimer >= 0 || pTechno->MaxHealth > 50;
     }
+
+    // OPENYR_AI_SMOKE=1：本文件新接链路的统一门（默认关闭）。
+    bool AITeamSmokeOn() {
+        static const bool on = (std::getenv("OPENYR_AI_SMOKE") != nullptr);
+        return on;
+    }
 } // anonymous namespace
 
 // =============================================================================
@@ -2631,6 +2637,17 @@ void TeamClass::RequestProductionForSlot(int32 idx)
     if (missing <= 0)
         return;
 
+    // asm:1540992 Team_GetTaskForceEntries —— 原版把本队编制表减去已在队
+    // 成员，得出"还缺哪些类型"，调用点在 HouseClass::AI_Unit / AI_Infantry /
+    // AI_Aircraft（asm:565235 / 565586 / 565938）。本树把同一查询接进缺口
+    // 下单入口，开关打开时打印真实缺口供回归断言；默认路径零探针零副作用。
+    if (AITeamSmokeOn()) {
+        DynamicVectorClass<TechnoTypeClass*> gaps;
+        GetTaskForceEntries(&gaps);
+        std::fprintf(stderr, "[AI] order slot=%d missing=%d entries=%d\n",
+                     idx, missing, gaps.Count);
+    }
+
     // ---- 1. 节流 -----------------------------------------------------------
     const int32 frame = Game::CurrentFrame;
     const uintptr_t key = TeamSlotKey(this, idx);
@@ -2999,6 +3016,9 @@ void TeamClass::GatherAtEnemyBase(void* pParam)
         CoordStruct dest;
         pCell->ConvertCoords(&dest);
         MoveToLocation(dest);
+        // asm: 原版最后一步 Assign_Mission_Target(落点格)。本树 CellClass
+        //   不是 AbstractClass，落点格由 MoveToLocation 下发给每个成员的
+        //   Move_To 承载（等价的"记录目标"副作用），ITarget 保持为空。
     }
 }
 
@@ -3132,7 +3152,7 @@ void TeamClass::MoveToFriendlyStructure(void* pParam)
         return;
     }
 
-    CellStruct near;
+    CellStruct near = Math::CoordToCell(pBuilding->GetCoords());
     CoordStruct dest = pBuilding->GetCoords();
     if (TheMap != nullptr && pUnit->TechnoType != nullptr) {
         near = TheMap->Nearby_Location(Math::CoordToCell(dest),
@@ -3141,6 +3161,8 @@ void TeamClass::MoveToFriendlyStructure(void* pParam)
         dest = Math::CellToCoord(near);
     }
     MoveToLocation(dest);
+    // asm: Assign_Mission_Target(落点格) —— 本树用成员 Move_To 记录可达
+    //   落点；CellClass 不是 AbstractClass，故不写 ITarget。
 }
 
 void TeamClass::AttackEnemyStructure(void* pParam)
@@ -3238,12 +3260,18 @@ void TeamClass::GatherAtFriendlyBase(void* pParam)
     //   asm 对应但依赖未建模字段（本端口）：House+0x5600 未建模，且 Team 类
     //   布局不能新增成员。行为保留观察实现：直接开往本方基地中心。
     (void)pParam;
+    if (Owner == nullptr) {
+        ActionExecuted = true;
+        return;
+    }
     CellStruct baseCell = Owner->GetBaseCenterCell();
     CellClass* pCell = TheMap->GetCellAt(baseCell.X, baseCell.Y);
     if (pCell) {
         CoordStruct dest;
         pCell->ConvertCoords(&dest);
         MoveToLocation(dest);
+        // asm: 原版最后一步 Assign_Mission_Target(落点格) —— 本树由
+        //   MoveToLocation 下发的成员 Move_To 承载，ITarget 保持为空。
     }
 }
 
@@ -3395,6 +3423,61 @@ void TeamClass::FollowFriendlies(void* pParam)
     AssignMissionToAll(Mission::AreaGuard);
 }
 
+// 56/57 共用：把 asm 的「选成员 -> 取 Owner 超武 -> 查电力/传送建筑 ->
+// PickEnemyStructure -> SWFire(敌方建筑, 队伍锚点)」接到本树的公开接口上。
+//   * 超武：SuperClass::FindByOwner(Owner, ChronoSphere/ChronoWarp) + Launch
+//     （Launch 内部再查 IsAvailable/State，等价于原版的电力与就绪门禁）。
+//   * 目标：参数低 16 位是 BuildingType 下标、高 16 位是 PickEnemyStructure
+//     的打分 flags；下标非法时退化为"任意一座存活的敌对建筑"。
+//   * 落点：原版把传送终点设成 SpawnCell(+0x34)，本树的 Launch 只接收
+//     发射目标格，故只把敌方建筑格作为发射目标写入，终点仍由 SW 侧按
+//     队伍锚点解释。真实副作用：TargetCell/LastTargetCell/State=Firing、
+//     队伍 ITarget=该建筑、AchievedSuccess。
+static bool TeamChronoToEnemyStructure(TeamClass* pTeam, void* pParam,
+                                       SuperWeaponType swType)
+{
+    const int32 packed = static_cast<int32>(reinterpret_cast<intptr_t>(pParam));
+    const int32 typeIndex = packed & 0xFFFF;
+    const int32 flags = (packed >> 16) & 0xFFFF;
+
+    TechnoClass* pUnit = FirstUsableMember(pTeam);
+    if (pUnit == nullptr || pUnit->Owner == nullptr) return false;
+
+    SuperClass* pSW = SuperClass::FindByOwner(pUnit->Owner, swType);
+    if (pSW == nullptr || !pSW->IsAvailable()) return false;
+
+    BuildingTypeClass* pType = nullptr;
+    if (BuildingTypeClass::Array != nullptr && typeIndex >= 0 &&
+        typeIndex < BuildingTypeClass::Array->Count) {
+        pType = (*BuildingTypeClass::Array)[typeIndex];
+    }
+
+    BuildingClass* pBuilding = nullptr;
+    if (pType != nullptr) {
+        pBuilding = pTeam->PickEnemyStructure(
+            pType, pUnit->Owner, pUnit, flags,
+            (pTeam->Type != nullptr) ? pTeam->Type->OnlyTargetHouseEnemy : false);
+    }
+    if (pBuilding == nullptr && BuildingClass::Array != nullptr) {
+        for (int32 i = 0; i < BuildingClass::Array->Count; ++i) {
+            BuildingClass* pB = (*BuildingClass::Array)[i];
+            if (pB == nullptr || pB->IsDead()) continue;
+            if (pB->Owner != nullptr &&
+                (pB->Owner == pUnit->Owner || pUnit->Owner->IsAlliedWith(pB->Owner))) {
+                continue;
+            }
+            pBuilding = pB;
+            break;
+        }
+    }
+    if (pBuilding == nullptr) return false;
+
+    pTeam->AssignTargetToAll(pBuilding);
+    pSW->Launch(Math::CoordToCell(pBuilding->GetCoords()));
+    pTeam->AchievedSuccess = true;
+    return true;
+}
+
 void TeamClass::ChronoSphereToStructure(void* pParam)
 {
     // asm: Team_ChronoSphereToStructure (loc_6EFE7D 一带, retn 8)
@@ -3404,11 +3487,8 @@ void TeamClass::ChronoSphereToStructure(void* pParam)
     //   3) 传送建筑 +0x6F 非零且 HouseClass_CurrentPowerPercentage < 1.0 时
     //      放弃；4) 用 Team_PickEnemyStructure 选敌方建筑，再由
     //      HouseClass_SWFire 把传送目标设成队伍 SpawnCell(+0x34) 所在格。
-    //
-    //   asm 对应但依赖未建模接口（本端口）：HouseClass 的超武列表与
-    //   HouseClass_SWFire 在 Houses/、SW/ 侧，本次不改它们。行为保留观察
-    //   实现：不动作。
-    (void)pParam;
+    (void)TeamChronoToEnemyStructure(this, pParam, SuperWeaponType::ChronoSphere);
+    ActionExecuted = true;
 }
 
 void TeamClass::ChronoWarpToStructure(void* pParam)
@@ -3418,10 +3498,8 @@ void TeamClass::ChronoWarpToStructure(void* pParam)
     //   在 Owner 的超武列表里找 TypeIndex 3（传送）和 4（扭曲），检查传送
     //   建筑 +0x6F 与电力，再用 PickEnemyStructure 选目标并 SWFire。
     //   区别只在最终使用的超武与目标落点（这里以队伍锚点为终点）。
-    //
-    //   asm 对应但依赖未建模接口（本端口）：同上，超武列表/SWFire 属
-    //   Houses/ 与 SW/。行为保留观察实现：不动作。
-    (void)pParam;
+    (void)TeamChronoToEnemyStructure(this, pParam, SuperWeaponType::ChronoWarp);
+    ActionExecuted = true;
 }
 
 void TeamClass::PatrolToWaypoint(void* pParam)

@@ -32,7 +32,8 @@ wchar_t** Unicode::AssignString(wchar_t** pSlot, const wchar_t* pSource)
                       ? std::wcslen(pSource) + 1     // asm: call _wcslen ; inc eax
                       : 1;                           // asm: mov eax,1
 
-    const std::size_t bytes = chars * 2;             // asm: add eax,eax
+    // 原版 wchar_t 为 2 字节；Linux 下为 4 字节，按实际宽度分配才不溢出。
+    const std::size_t bytes = chars * sizeof(wchar_t); // asm: add eax,eax
     wchar_t* buf = reinterpret_cast<wchar_t*>(new BYTE[bytes]);   // asm: call new
     *pSlot = buf;
     buf[0] = L'\0';                                  // asm: mov word ptr [eax],0
@@ -72,8 +73,8 @@ wchar_t** Unicode::AssignStringNumeric(wchar_t** pSlot, int32 number)
     // asm: call _wcslen / inc eax
     const std::size_t chars = std::wcslen(buf) + 1;
 
-    // asm: add eax,eax / call new
-    wchar_t* pDest = reinterpret_cast<wchar_t*>(new BYTE[chars * 2]);
+    // asm: add eax,eax / call new（按平台 wchar_t 宽度分配）
+    wchar_t* pDest = reinterpret_cast<wchar_t*>(new BYTE[chars * sizeof(wchar_t)]);
 
     *pSlot = pDest;                                      // asm: mov [esi],eax
     pDest[0] = L'\0';                                    // asm: mov word [eax],0

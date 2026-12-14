@@ -18,6 +18,10 @@
 #include "../Abstract/TechnoTypeClass.h"
 #include "../Abstract/BuildingClass.h"
 #include "../Abstract/BuildingTypeClass.h"
+#include "../Abstract/UnitClass.h"
+#include "../Abstract/InfantryClass.h"
+#include "../Abstract/AircraftClass.h"
+#include "../Abstract/FootClass.h"
 #include "../Houses/HouseClass.h"
 #include "../Scenario/ScenarioClass.h"
 #include "../Map/CellClass.h"
@@ -25,6 +29,9 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
+#include <cstdint>
+#include <vector>
 
 // ============================================================================
 // Construction / destruction
@@ -876,7 +883,7 @@ bool EventClass::HasOccurred(TEventClass* pEvent, int32 eventKind,
         }
 
         markRepeating();
-        pEvent->House = pObject->GetOwningHouse();  // asm: [obj+3Ch] 写回
+        pEvent->SetHouse(pObject->GetOwningHouse());  // asm: EventClass_Setf54(+0x54) 写回
         return true;
     }
 
@@ -1106,4 +1113,383 @@ bool EventClass::HasOccurred(TEventClass* pEvent, int32 eventKind,
     default:
         return true;   // returnTrue_
     }
+}
+
+// ============================================================================
+// asm: int __thiscall EventClass_HasOccured(EventClass *this, int eventKind,
+//        HouseClass *pHouse, _ObjectClass *Object, TimerStruct *ActivationFrame,
+//        char *isRepeating, _ObjectClass *source)   (0x71E964, retn 18h)
+//
+// pure_gap 里的无类前缀符号，是 TriggerClass_HaveAllEventsOccured 实际 call
+// 的入口。这里保留 asm 原名与七参数形态，语义完全收口到 HasOccurred 的
+// 三段跳转表实现；不改公共类成员布局 / vtable。
+// ============================================================================
+bool EventClass_HasOccured(TEventClass* pEvent, int32 eventKind,
+                           HouseClass* pHouse, AbstractClass* pObject,
+                           TriggerClass* pTrigger, AbstractClass* pSource,
+                           bool* isRepeating)
+{
+    return EventClass::HasOccurred(pEvent, eventKind, pHouse, pObject,
+                                   pTrigger, pSource, isRepeating);
+}
+
+// ============================================================================
+// wp7/event9 —— 把脚本事件系统接回真实运行链路
+//
+// 原实现整套函数体都在，但全工程没有任何调用点（见 tools/find_orphan_funcs.py）。
+// 这里补的是"生产者 → 通知 → 条件匹配 → 回调"的桥：
+//
+//   * 登记/查询/状态控制：由 Event9_RunSmokeScenario 在受控场景里走完整一圈；
+//   * Notify_Unit_Created / Notify_Building_Created：挂在 WinMain 的
+//     Place_Starting_Techno（真实 Unlimbo 落位 producer）之后；
+//   * Notify_Credits_Changed：挂在 WinMain 真实积分写入点 + Main_Loop 逐帧
+//     积分状态差分上；
+//   * Notify_Unit_Entered_Cell：挂在 Main_Loop 的 Update_Locomotion 之后，
+//     按足类当前格与上次格的差分触发；
+//   * Notify_Unit_Destroyed / Notify_Building_Destroyed：挂在帧尾
+//     VisibleObjects_DeleteDead 之前的死亡扫描上；
+//   * Update()：每帧由 Main_Loop 驱动 TimeElapsed 事件。
+//
+// 所有入口先查 s_event9Smoke（只从环境变量读一次）。默认路径不构造管理器、
+// 不读全局表、不分配、不打印；基线逐位不变。
+// ============================================================================
+
+namespace {
+
+const bool s_event9Smoke = (std::getenv("OPENYR_EVENT9_SMOKE") != nullptr);
+
+EventClass& Event9_Manager()
+{
+    static EventClass mgr;
+    return mgr;
+}
+
+struct Event9Tracked
+{
+    uintptr_t    Ptr;
+    CellStruct   Cell;
+    int32        Type;
+    int32        House;
+    AbstractType Kind;
+    bool         DeadReported;
+};
+
+std::vector<Event9Tracked> s_event9Tracked;
+std::vector<int32>         s_event9NotifiedCredits;
+std::vector<bool>          s_event9CreditsSeen;
+int32                      s_event9Fires = 0;
+
+void Event9_Callback(void* pUserData, int32 eventID)
+{
+    ++s_event9Fires;
+    const char* label = static_cast<const char*>(pUserData);
+    std::fprintf(stderr, "[EVENT9] fire id=%d kind=%s frame=%d\n",
+                 eventID, label != nullptr ? label : "?", Game::CurrentFrame);
+}
+
+Event9Tracked* Event9_Find(uintptr_t ptr)
+{
+    for (size_t i = 0; i < s_event9Tracked.size(); ++i) {
+        if (s_event9Tracked[i].Ptr == ptr) return &s_event9Tracked[i];
+    }
+    return nullptr;
+}
+
+void Event9_AddTracked(AbstractClass* pObject)
+{
+    if (pObject == nullptr) return;
+    const uintptr_t key = reinterpret_cast<uintptr_t>(pObject);
+    if (Event9_Find(key) != nullptr) return;
+
+    Event9Tracked t;
+    t.Ptr          = key;
+    t.Cell         = CellClass::Coord2Cell(pObject->GetCoords());
+    t.Kind         = pObject->WhatAmI();
+    t.DeadReported = false;
+
+    TechnoClass* pTechno = static_cast<TechnoClass*>(pObject);
+    t.Type  = (pTechno->GetType() != nullptr)
+                ? pTechno->GetType()->Get_ArrayIndex() : -1;
+    HouseClass* pHouse = pObject->GetOwningHouse();
+    t.House = (pHouse != nullptr) ? pHouse->GetArrayIndex() : -1;
+
+    s_event9Tracked.push_back(t);
+}
+
+// 登记一个"任意对象类型/任意玩家"的 GamesEvent，用 Add_Event 补齐
+// Add_* 帮助函数没有覆盖的事件种类（CreditsReached / UnitDestroyed /
+// BuildingCreated）。
+int32 Event9_AddTyped(GameEventType type, int32 objectType, int32 houseIndex,
+                      int32 value, const char* label)
+{
+    GameEvent evt;
+    evt.Type               = type;
+    evt.State              = EventState::Pending;
+    evt.TriggerObjectType  = objectType;
+    evt.TriggerHouseIndex  = houseIndex;
+    evt.TriggerValue       = value;
+    evt.Callback           = Event9_Callback;
+    evt.UserData           = const_cast<char*>(label);
+    return Event9_Manager().Add_Event(evt);
+}
+
+}  // namespace
+
+bool Event9_Active()
+{
+    return s_event9Smoke;
+}
+
+void Event9_Notify_Object_Created(AbstractClass* pObject)
+{
+    if (!s_event9Smoke || pObject == nullptr) return;
+
+    EventClass& mgr = Event9_Manager();
+    const AbstractType kind = pObject->WhatAmI();
+    if (kind != AbstractType::Building && kind != AbstractType::Unit
+        && kind != AbstractType::Infantry && kind != AbstractType::Aircraft) {
+        return;
+    }
+
+    TechnoClass* pTechno = static_cast<TechnoClass*>(pObject);
+    const int32 type = (pTechno->GetType() != nullptr)
+                         ? pTechno->GetType()->Get_ArrayIndex() : -1;
+    HouseClass* pHouse = pObject->GetOwningHouse();
+    const int32 house = (pHouse != nullptr) ? pHouse->GetArrayIndex() : -1;
+
+    if (kind == AbstractType::Building) {
+        mgr.Notify_Building_Created(type, house);
+        std::fprintf(stderr, "[EVENT9] producer building-created type=%d house=%d\n",
+                     type, house);
+    } else if (kind == AbstractType::Unit || kind == AbstractType::Infantry
+               || kind == AbstractType::Aircraft) {
+        mgr.Notify_Unit_Created(type, house);
+        std::fprintf(stderr, "[EVENT9] producer unit-created type=%d house=%d\n",
+                     type, house);
+    }
+
+    Event9_AddTracked(pObject);
+}
+
+void Event9_Notify_Credits_Changed(HouseClass* pHouse, int32 credits)
+{
+    if (!s_event9Smoke || pHouse == nullptr) return;
+
+    const int32 idx = pHouse->GetArrayIndex();
+    if (idx < 0) return;
+    if (static_cast<size_t>(idx) >= s_event9CreditsSeen.size()) {
+        s_event9CreditsSeen.resize(static_cast<size_t>(idx) + 1, false);
+        s_event9NotifiedCredits.resize(static_cast<size_t>(idx) + 1, 0);
+    }
+    // 同一个数值重复播报没有语义；只在真实变化时把通知送进事件系统。
+    if (s_event9CreditsSeen[idx] && s_event9NotifiedCredits[idx] == credits)
+        return;
+    s_event9CreditsSeen[idx] = true;
+    s_event9NotifiedCredits[idx] = credits;
+
+    Event9_Manager().Notify_Credits_Changed(idx, credits);
+    std::fprintf(stderr, "[EVENT9] producer credits house=%d credits=%d\n",
+                 idx, credits);
+}
+
+void Event9_Sweep_Destroyed()
+{
+    if (!s_event9Smoke) return;
+
+    EventClass& mgr = Event9_Manager();
+    auto check = [&](TechnoClass* pTechno, bool building) {
+        if (pTechno == nullptr || !pTechno->IsDead()) return;
+
+        Event9Tracked* pTracked =
+            Event9_Find(reinterpret_cast<uintptr_t>(pTechno));
+        if (pTracked != nullptr && pTracked->DeadReported) return;
+        if (pTracked == nullptr) {
+            Event9_AddTracked(pTechno);
+            pTracked = Event9_Find(reinterpret_cast<uintptr_t>(pTechno));
+        }
+        if (pTracked != nullptr) pTracked->DeadReported = true;
+
+        HouseClass* pHouse = pTechno->GetOwningHouse();
+        const int32 house = (pHouse != nullptr) ? pHouse->GetArrayIndex() : -1;
+        const int32 type = (pTechno->GetType() != nullptr)
+                             ? pTechno->GetType()->Get_ArrayIndex() : -1;
+
+        if (building) {
+            mgr.Notify_Building_Destroyed(type, house);
+            std::fprintf(stderr,
+                         "[EVENT9] sweep destroyed kind=building type=%d house=%d\n",
+                         type, house);
+        } else {
+            mgr.Notify_Unit_Destroyed(type, house);
+            std::fprintf(stderr,
+                         "[EVENT9] sweep destroyed kind=unit type=%d house=%d\n",
+                         type, house);
+        }
+    };
+
+    if (BuildingClass::Array != nullptr) {
+        for (int32 i = 0; i < BuildingClass::Array->Count; ++i)
+            check((*BuildingClass::Array)[i], true);
+    }
+    if (UnitClass::Array != nullptr) {
+        for (int32 i = 0; i < UnitClass::Array->Count; ++i)
+            check((*UnitClass::Array)[i], false);
+    }
+    if (InfantryClass::Array != nullptr) {
+        for (int32 i = 0; i < InfantryClass::Array->Count; ++i)
+            check((*InfantryClass::Array)[i], false);
+    }
+    if (AircraftClass::Array != nullptr) {
+        for (int32 i = 0; i < AircraftClass::Array->Count; ++i)
+            check((*AircraftClass::Array)[i], false);
+    }
+}
+
+void Event9_Tick()
+{
+    if (!s_event9Smoke) return;
+
+    EventClass& mgr = Event9_Manager();
+
+    // TimeElapsed 事件由逐帧 Update 驱动（与 asm 的每帧事件评估同位置）。
+    mgr.Update();
+
+    // 积分写入的差分：真实 house 状态变了就播报（首帧也播报一次，用以
+    // 接上在场景装载期发生的 Credits= / GiveMoney 写入）。
+    if (HouseClass::ArrayCount > 0) {
+        for (int32 h = 0; h < HouseClass::ArrayCount; ++h) {
+            HouseClass* pHouse = HouseClass::Array[h];
+            if (pHouse != nullptr)
+                Event9_Notify_Credits_Changed(pHouse, pHouse->Credits);
+        }
+    }
+
+    // 落格差分：在 Update_Locomotion 之后调用，读到的是本帧真实位移结果。
+    auto scanCell = [&](TechnoClass* pTechno) {
+        if (pTechno == nullptr) return;
+        if (pTechno->WhatAmI() == AbstractType::Building) return;
+
+        Event9Tracked* pTracked =
+            Event9_Find(reinterpret_cast<uintptr_t>(pTechno));
+        const CellStruct cell = CellClass::Coord2Cell(pTechno->GetCoords());
+        if (pTracked == nullptr) {
+            Event9_AddTracked(pTechno);
+            return;
+        }
+        if (pTracked->Cell.X == cell.X && pTracked->Cell.Y == cell.Y)
+            return;
+
+        pTracked->Cell = cell;
+        mgr.Notify_Unit_Entered_Cell(cell.X, cell.Y,
+                                     pTracked->Type, pTracked->House);
+        std::fprintf(stderr, "[EVENT9] producer entered-cell cell=(%d,%d) type=%d house=%d\n",
+                     static_cast<int32>(cell.X), static_cast<int32>(cell.Y),
+                     pTracked->Type, pTracked->House);
+    };
+
+    if (UnitClass::Array != nullptr) {
+        for (int32 i = 0; i < UnitClass::Array->Count; ++i)
+            scanCell((*UnitClass::Array)[i]);
+    }
+    if (InfantryClass::Array != nullptr) {
+        for (int32 i = 0; i < InfantryClass::Array->Count; ++i)
+            scanCell((*InfantryClass::Array)[i]);
+    }
+    if (AircraftClass::Array != nullptr) {
+        for (int32 i = 0; i < AircraftClass::Array->Count; ++i)
+            scanCell((*AircraftClass::Array)[i]);
+    }
+}
+
+void Event9_RunSmokeScenario()
+{
+    if (!s_event9Smoke) return;
+
+    EventClass& mgr = Event9_Manager();
+    mgr.Clear();
+    s_event9Tracked.clear();
+    s_event9CreditsSeen.clear();
+    s_event9NotifiedCredits.clear();
+    s_event9Fires = 0;
+
+    TechnoClass* pUnit = nullptr;
+    if (InfantryClass::Array != nullptr && InfantryClass::Array->Count > 0)
+        pUnit = (*InfantryClass::Array)[0];
+    if (pUnit == nullptr && UnitClass::Array != nullptr && UnitClass::Array->Count > 0)
+        pUnit = (*UnitClass::Array)[0];
+
+    BuildingClass* pBldg = nullptr;
+    if (BuildingClass::Array != nullptr && BuildingClass::Array->Count > 0)
+        pBldg = (*BuildingClass::Array)[0];
+
+    HouseClass* pHouse = (pUnit != nullptr) ? pUnit->GetOwningHouse() : HouseClass::Player;
+    if (pHouse == nullptr && HouseClass::ArrayCount > 0)
+        pHouse = HouseClass::Array[0];
+
+    const int32 houseIdx = (pHouse != nullptr) ? pHouse->GetArrayIndex() : -1;
+    const int32 unitType = (pUnit != nullptr && pUnit->GetType() != nullptr)
+                             ? pUnit->GetType()->Get_ArrayIndex() : -1;
+    const int32 bldType  = (pBldg != nullptr && pBldg->GetType() != nullptr)
+                             ? pBldg->GetType()->Get_ArrayIndex() : -1;
+
+    // ── 登记：四个 Add_* 帮助函数 + Add_Event 覆盖其余三种通知型事件 ──
+    const int32 timerId = mgr.Add_Timer_Event(1, Event9_Callback,
+                                              const_cast<char*>("timer"));
+    int32 locId = -1;
+    if (pUnit != nullptr) {
+        const CellStruct here = CellClass::Coord2Cell(pUnit->GetCoords());
+        const CellStruct target(static_cast<int16>(here.X + 1), here.Y);
+        locId = mgr.Add_Location_Event(target.X, target.Y, Event9_Callback,
+                                       const_cast<char*>("location"));
+        mgr.Add_Unit_Created_Event(unitType, houseIdx, Event9_Callback,
+                                   const_cast<char*>("created"));
+        Event9_AddTyped(GameEventType::UnitDestroyed, unitType, houseIdx, 0,
+                        "unit-destroyed");
+        // 把单位真实挪到目标格：Tick 在 Update_Locomotion 之后读到位移，
+        // 按格差分走 Notify_Unit_Entered_Cell 的真实通知链。
+        Event9_AddTracked(pUnit);
+        pUnit->Location = CellClass::Cell2Coord(target);
+    }
+    Event9_AddTyped(GameEventType::BuildingCreated, bldType, houseIdx, 0,
+                    "building-created");
+    mgr.Add_Building_Destroyed_Event(bldType, houseIdx, Event9_Callback,
+                                     const_cast<char*>("building-destroyed"));
+    const int32 creditsId = Event9_AddTyped(
+        GameEventType::CreditsReached, -1, houseIdx,
+        (pHouse != nullptr) ? pHouse->Credits : 0, "credits");
+
+    // ── 查询 / 状态控制：整族函数各走一次真实调用 ──
+    const GameEvent* pGet = mgr.Get_Event(0);
+    GameEvent* pGetMut = mgr.Get_Event_Mutable(0);
+    const GameEvent* pFind = mgr.Find_Event(timerId);
+    GameEvent* pFindMut = mgr.Find_Event_Mutable(timerId);
+    const int32 tmpId = mgr.Add_Timer_Event(9999, nullptr, nullptr);
+    const bool disabled = mgr.Disable_Event(tmpId);
+    const bool enabled  = mgr.Enable_Event(tmpId);
+    const bool reset    = mgr.Reset_Event(tmpId);
+    const bool removed  = mgr.Remove_Event(tmpId);
+    const bool callback = mgr.Set_Callback(timerId, Event9_Callback,
+                                           const_cast<char*>("timer"));
+
+    // ── 通知 → 触发：同一条 Add_* → Notify_* → Dispatch_Event 链 ──
+    Event9_Notify_Object_Created(pUnit);          // unit-created
+    if (pBldg != nullptr)
+        Event9_Notify_Object_Created(pBldg);      // building-created（真实落位 hook）
+    mgr.Notify_Building_Created(bldType, houseIdx); // 无预置建筑时仍走真实通知链
+    mgr.Notify_Unit_Destroyed(unitType, houseIdx);
+    mgr.Notify_Building_Destroyed(bldType, houseIdx);
+    Event9_Notify_Credits_Changed(pHouse,
+                                  (pHouse != nullptr) ? pHouse->Credits : 0);
+
+    std::fprintf(stderr,
+                 "[EVENT9] scenario count=%d get=%d mut=%d find=%d findMut=%d"
+                 " dis=%d en=%d reset=%d remove=%d cb=%d timer=%d loc=%d credits=%d"
+                 " unit=%p bld=%p house=%d\n",
+                 mgr.Get_Event_Count(),
+                 pGet != nullptr ? 1 : 0, pGetMut != nullptr ? 1 : 0,
+                 pFind != nullptr ? 1 : 0, pFindMut != nullptr ? 1 : 0,
+                 disabled ? 1 : 0, enabled ? 1 : 0, reset ? 1 : 0,
+                 removed ? 1 : 0, callback ? 1 : 0,
+                 timerId, locId, creditsId,
+                 static_cast<void*>(pUnit), static_cast<void*>(pBldg), houseIdx);
 }

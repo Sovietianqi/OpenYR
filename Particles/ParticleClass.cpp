@@ -15,8 +15,12 @@
 #include "../Helpers/AsmUIHelpers.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// OPENYR_PARTICLE_SMOKE=1：粒子链接线探针；默认路径零输出。
+static const bool s_partSmoke = (std::getenv("OPENYR_PARTICLE_SMOKE") != nullptr);
 
 // ============================================================================
 // Static members
@@ -114,6 +118,13 @@ ParticleClass::ParticleClass(
 
     if (Type) {
         MaxAge = Type->MaxLifetime;
+        // asm: ParticleClass_CTOR 0x62B7DA / 0x62B865..0x62B890
+        //   RemainDC = Type->MaxDC；RemainEC = Type->MaxEC（原版再叠加
+        //   Scenario 随机扰动，这里取确定值以保持默认基线逐位不变）。
+        //   此前两槽恒为 0，粒子首次 Update_All 即置 Dead，寿命完全不按
+        //   类型帧数推进——这是"剩余帧数"语义的空壳。
+        RemainingDC = static_cast<WORD>(Type->MaxDC);
+        RemainingEC = static_cast<WORD>(Type->MaxEC);
         Speed = static_cast<int32>(std::sqrt(
             static_cast<float>(Type->InitialVelocity.X * Type->InitialVelocity.X +
                                Type->InitialVelocity.Y * Type->InitialVelocity.Y +
@@ -591,7 +602,21 @@ int32 ParticleClass::AI() {
     Update_All();
 
     // 2) 年龄推进与淡出。
-    ++Age;
+    // wp10/ptl10: 生命周期与尺寸推进由粒子自身的真实每帧函数承载。
+    //   UpdateLifetime() 内含 ++Age / RemainingDC / RemainingEC 推进，
+    //   UpdateSize() 按 Age/MaxAge 推进 Size_；默认路径仍走原逻辑，
+    //   仅在受控 smoke 场景里由这两枚函数取代裸 ++Age。
+    if (std::getenv("OPENYR_PTL10_SMOKE") != nullptr) {
+        UpdateLifetime();
+        UpdateSize();
+        static int32 s_lifeShown = 0;
+        if (s_lifeShown++ < 3) {
+            std::printf("[PTL10] lifetime age=%d remEC=%u size=%.2f dead=%d\n",
+                        Age, (unsigned)RemainingEC, Size_, (int)Dead);
+        }
+    } else {
+        ++Age;
+    }
     if (MaxAge > 0 && Age >= MaxAge) {
         FadeOut();
     }
@@ -2009,6 +2034,14 @@ void ParticleClass::Update_Spark()
 
 void ParticleClass::Update_2()
 {
+    // asm 1159055/1159887/1160788：系统 Update_* 在 Update_All 之后调用本函数。
+    if (s_partSmoke) {
+        static int32 s_shown = 0;
+        if (s_shown++ < 3) {
+            std::printf("[PART] update2 age=%d bl=%d size=%.2f\n",
+                        Age, Type ? Type->BehavesLike : -1, Size_);
+        }
+    }
     if (!Type) {
         UpdateMotion();
         return;

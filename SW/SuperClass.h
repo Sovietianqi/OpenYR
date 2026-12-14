@@ -15,6 +15,7 @@ class SuperWeaponTypeClass;
 class HouseClass;
 class AbstractClass;
 class AnimClass;
+class WarheadTypeClass;
 
 enum class SuperWeaponType : int32;
 enum class MissionType : int32;
@@ -373,5 +374,14 @@ public:
     virtual HRESULT IRTTITypeInfo_GetClassID(CLSID* pClassID);
     static void Init_DefaultCellCoords();
     static void Init_DefaultRoomCoords();
+
+    // ── Chrono 传送位移与伤害 (wp15) ─────────────────────────────────────
+    //  仅追加在类尾，既有 public 成员布局 / 顺序 / vtable 一律不动。
+    //  ChronoWarpSource 为 (0,0,0) 时退化为 TargetCoord（无位移），因此默认
+    //  基线上超时空不释放、画面逐位不变；受控 smoke 显式赋源区后才会位移。
+    CoordStruct ChronoWarpSource;
+    //  半径伤害弹头；为空时回退 WarheadTypeClass::Find("ChronoWarp")，
+    //  仍为空则 ApplyCellDamage 自身短路为无伤害。
+    WarheadTypeClass* ChronoWarpWarhead;
 
 };

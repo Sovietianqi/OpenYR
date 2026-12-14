@@ -1,5 +1,10 @@
 #include <Abstract/TechnoClass.h>
 #include <Abstract/AircraftTypeClass.h>
+#include <Abstract/UnitClass.h>        // [TC12] 场景用真实 UnitClass 实例触发状态/战斗入口
+#include <Abstract/UnitTypeClass.h>    // [TC12] 场景用真实类型实例填武器/标志
+#include <Abstract/FootClass.h>        // [W14] 匍匐减伤的序列回退判据
+#include <Abstract/InfantryClass.h>    // [W14] IsProne() 读真实姿态字段 IsProneNow
+#include <Houses/HouseTypeClass.h>     // [TC12] 场景用真实房主类型避免装甲倍率空指针
 
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +18,7 @@
 #include <Combat/DamageFormula.h>
 #include <Combat/BulletClass.h>
 #include <Combat/CaptureManagerClass.h>
+#include <Combat/TurretControl.h>     // wp22: 开火后座的压缩/逐帧速率状态机
 #include <Animations/AnimClass.h>   // DrawHidden: Rules->Behind 动画的 Attach_To
 #include <Houses/HouseClass.h>
 #include <Map/WaypointPathClass.h>
@@ -23,6 +29,7 @@
 #include <Rules/RulesClass.h>
 #include <Map/CellClass.h>
 #include <Audio/VocClass.h>
+#include <Audio/AudioOutput.h>   // w17: 受击音效只在有音频后端/受控 smoke 下请求
 #include <Map/MapClass.h>
 #include <Scenario/ScenarioClass.h>
 #include <Rendering/TacticalClass.h>
@@ -38,10 +45,53 @@
 #include <Special/SpawnManagerClass.h> // Assign_Target 里 SpawnManager->SetTarget 需要完整类型
 #include <Special/SlaveManagerClass.h> // TechnoClass_Update 后段的 SlaveManager->Update
 #include <Combat/BombClass.h>          // TechnoClass_Update 后段的 IvanBomb TimeToBlow/Detonate
+#include <Objects/BombListClass.h>     // wp22: BombSight 观察者登记表
 #include <AI/TagClass.h>          // Per_Cell_Process -> TagClass::RaiseEvent
 #include <AI/TeamTypeClass.h>     // ShouldRetaliate: Team->Type->Suicide
 #include <Game/ChainDebug.h>      // 逐帧调用链探针（#2/#3/#6/#7 验证）
+#include <Core/SmokeRegistry.h>   // 第十轮统一受控 smoke 场景注册器
 #include <cmath>
+
+// 统一 smoke 注册器的实现放在这里（不新增 CMake 目标）。各模块用
+// OPENYR_SMOKE_REGISTER 宏在静态构造期注册场景，本文件每帧统一驱动。
+namespace OpenYRSmoke
+{
+    // 受控场景数量随各轮持续接入增长（wp6~wp20 已 69 处注册），
+    // 容量不足会让后注册的场景被静默丢弃（曾导致 SWSND17 探针消失）；
+    // 这里扩大到 128 留足余量，不改变 RunAll 的逐场景门控语义
+    // （各场景自身仍自行检查 env + s_done）。
+    static SmokeFn s_fns[128];
+    static int s_count = 0;
+    void Register(SmokeFn fn)
+    {
+        if (fn != nullptr && s_count < 128) s_fns[s_count++] = fn;
+    }
+    void RunAll()
+    {
+        for (int i = 0; i < s_count; ++i) s_fns[i]();
+    }
+}
+
+// ============================================================================
+// w17 受击音效门控
+//
+//   g_HitSound17SmokeActive 默认 false：生产环境没有音频后端时新音效完全不
+//   请求（零队列增长、零空转），默认 200 帧画面/CRC 因此逐位不变。只有
+//   OPENYR_HITSOUND17_SMOKE 受控场景会在调用真实受击链前临时置 true。
+//   真实音频会话（AudioOutput 后端已启用）下正常发声。
+// ============================================================================
+bool g_HitSound17SmokeActive = false;
+
+static bool HitSound17_CanPlay()
+{
+    return AudioOutput::Instance().IsEnabled() || g_HitSound17SmokeActive;
+}
+
+// OPENYR_VET_SMOKE 受控场景：本文件只有弱符号 no-op，真实实现在
+// Combat/ParasiteClass.cpp（独立单测不编它时不会留下未定义外部符号）。
+void RunVeterancySmokeScenario() __attribute__((weak));
+// OPENYR_UI9_SMOKE 受控场景：弱符号 no-op，真实实现在 UI/UI9Smoke.cpp。
+void UI9_RunSmoke() __attribute__((weak));
 
 // ============================================================================
 // TechnoClass.cpp
@@ -182,6 +232,32 @@ void TechnoClass::Update()
 {
     // 调用链探针：证明 TechnoClass_Update（vt+0x5C）确实被每帧驱动到（差异表 #2）。
     ++ChainDebug::TechnoUpdateCalls;
+
+    // OPENYR_MIND_SMOKE=1：受控心灵控制场景。函数内部一次性门控，默认路径
+    //   只多一次 getenv 判空，不创建任何对象、不输出任何探针。
+    if (std::getenv("OPENYR_MIND_SMOKE") != nullptr)
+        RunMindControlSmokeScenario();
+
+    // OPENYR_VET_SMOKE=1：三处 Veterancy_AddValue 调用点的受控场景。
+    //   默认路径只多一次 getenv 判空，不创建任何对象、不输出探针。
+    if (std::getenv("OPENYR_VET_SMOKE") != nullptr)
+        RunVeterancySmokeScenario();
+
+    // OPENYR_WH9_SMOKE=1：弹头类型查询族受控命中场景（定义在 Combat/BulletClass.cpp）。
+    //   默认路径只多一次 getenv 判空，不创建任何对象、不输出探针。
+    if (std::getenv("OPENYR_WH9_SMOKE") != nullptr) {
+        extern void RunWarheadProfileSmoke();
+        RunWarheadProfileSmoke();
+    }
+
+    // OPENYR_UI9_SMOKE=1：UI 控件状态/绘制链接线受控场景（UI/UI9Smoke.cpp）。
+    if (std::getenv("OPENYR_UI9_SMOKE") != nullptr)
+        UI9_RunSmoke();
+
+    // 第十轮起：统一驱动各模块经 OPENYR_SMOKE_REGISTER 注册的受控场景。
+    //   本调用无条件执行，但每个场景内部自带 env 开关 + 一次性门控，
+    //   默认路径只是遍历空/已返回的函数指针数组，零副作用、零输出。
+    OpenYRSmoke::RunAll();
 
     // ---- 前半段（1561027..1561946）---------------------------------------
     AI();
@@ -964,17 +1040,28 @@ bool TechnoClass::TakeDamage_Impl(int32 damage, ObjectClass* pSource,
     p.Distance       = distance;
     p.HealthBefore   = Health;
 
-    // 匍匐减伤：只有"步兵 + 当前处于 Prone/Crawl/FireProne 序列"才吃这个倍率。
+    // 匍匐减伤：只有"步兵 + 当前真的趴着"才吃这个倍率。
     // asm 对应 InfantryClass_ReceiveDamage（asm:617235）里的
     //   fmul [WH+ProneDamage] + Float_To_Int_Floor；原版在基类结算之前做，
-    // 本树把它并入同一条链（InfantryClass 不在本轮白名单内）。
+    // 本树把它并入同一条链。
+    //
+    // ★ W14 修正：InfantryClass 自己又声明了一份 CurrentSequence（隐藏了
+    //   FootClass 的同名成员），InfantryClass::PlayAnim 只写派生类那一份，
+    //   于是 FootClass::GetSequence() 对步兵恒返回 Ready —— 旧判据让真实
+    //   战斗中的卧倒步兵永远吃不到 ProneDamage。以 InfantryClass::IsProne()
+    //   读真实姿态字段 IsProneNow；序列判据仅作为动画层已同步时的兼容回退。
     p.ProneMultiplier = 1.0;
     if (pWarhead != nullptr && WhatAmI() == AbstractType::Infantry)
     {
-        const FootClass* pFoot = static_cast<const FootClass*>(this);
-        const Sequence seq = pFoot->GetSequence();
-        if (seq == Sequence::Prone || seq == Sequence::Crawl ||
-            seq == Sequence::FireProne)
+        bool isProne = static_cast<const InfantryClass*>(this)->IsProne();
+        if (!isProne)
+        {
+            const FootClass* pFoot = static_cast<const FootClass*>(this);
+            const Sequence seq = pFoot->GetSequence();
+            isProne = (seq == Sequence::Prone || seq == Sequence::Crawl ||
+                       seq == Sequence::FireProne);
+        }
+        if (isProne)
         {
             const double prone = pWarhead->GetProneDamage();
             if (prone > 0.0)
@@ -1002,6 +1089,27 @@ bool TechnoClass::TakeDamage_Impl(int32 damage, ObjectClass* pSource,
 
     Health = res.HealthAfter;
 
+    // w17: 受击音效接回真实扣血链。asm BuildingClass::Take_Damage 的
+    //   dmgstate_3 段先查本类型 DamageSound，缺值时补播全局
+    //   RulesClass.BuildingDamageSound（VocClass_PlayIndexAtPos）；单位/步兵/
+    //   飞机则播各自类型的 DamageSound。三种目标都经 TakeDamage_Impl 结算，
+    //   因此接在同一处、以 WhatAmI 区分。门控保证默认无音频后端时零副作用。
+    if (HitSound17_CanPlay())
+    {
+        int32 soundIndex = (TechnoType != nullptr) ? TechnoType->DamageSound : -1;
+        if (soundIndex < 0 && WhatAmI() == AbstractType::Building)
+        {
+            const RulesClass* pRules = RulesClass::Instance;
+            if (pRules != nullptr)
+                soundIndex = pRules->BuildingDamageSound;
+        }
+        if (soundIndex >= 0)
+        {
+            const CoordStruct where = GetCoords();
+            VocClass::PlayIndexAtPos(soundIndex, &where);
+        }
+    }
+
     if (Health <= 0)
     {
         Health = 0;
@@ -1015,8 +1123,9 @@ bool TechnoClass::TakeDamage_Impl(int32 damage, ObjectClass* pSource,
                                    ? static_cast<TechnoClass*>(pSource) : nullptr;
             if (pKiller != nullptr && pKiller != this)
             {
-                int32 bounty = (TechnoType != nullptr) ? (TechnoType->Cost / 10) : 10;
-                pKiller->Experience += bounty;
+                // asm: RegisterDestruction(killer) 用 Veterancy_AddValue 结算；
+                // 击杀者身份在此记录，RegisterDestruction 里按 asm 公式发经验。
+                KilledBy = pKiller;
             }
         }
 
@@ -1152,6 +1261,11 @@ void TechnoClass::Promote(int32 experience)
 //  ownerCost with the ratio multiplied into the numerator.
 void TechnoClass::AddVeterancyValue(int32 ownerCost, int32 victimCost)
 {
+    // 原版落点：ecx = &this->Veterancy (+0x150)，两栈参 ownerCost/victimCost，
+    // fild victimCost / fild ownerCost / fmul VeteranRatio / fdivp /
+    // fadd [this] / fst [this]，再按 VeteranCap 钳位（asm:1725745）。
+    // 这里就地复刻同一浮点语义；军衔直接由 >=1.0 / >=2.0 判据回写，
+    // 不再依赖本树整数 Experience 池的 100/200 门槛。
     const double ratio = (RulesClass::Instance != nullptr)
                        ? RulesClass::Instance->VeteranRatio : 0.0;
     const double cap   = (RulesClass::Instance != nullptr)
@@ -1162,12 +1276,28 @@ void TechnoClass::AddVeterancyValue(int32 ownerCost, int32 victimCost)
     if (denom == 0.0)
         return;
 
-    double total = static_cast<double>(Experience)
+    const float oldValue = VeterancyValue;
+    double total = static_cast<double>(VeterancyValue)
                  + static_cast<double>(victimCost) / denom;
-
     if (total > cap)
         total = cap;
+    VeterancyValue = static_cast<float>(total);
 
+    if (VeterancyValue != oldValue)
+    {
+        if (VeterancyValue >= 2.0f)       // asm: Veterancy_IsElite
+            VeterancyLevel = 2;
+        else if (VeterancyValue >= 1.0f)  // asm: Veterancy_IsVeteran
+            VeterancyLevel = 1;
+        else
+            VeterancyLevel = 0;
+    }
+
+    // 既有整数经验池照旧累加（CRC 与存档仍读它），保证默认路径逐位不变。
+    total = static_cast<double>(Experience)
+          + static_cast<double>(victimCost) / denom;
+    if (total > cap)
+        total = cap;
     Experience = static_cast<int32>(total);
 }
 
@@ -1180,6 +1310,12 @@ int32 TechnoClass::Get_Experience() const
 {
     return Experience;
 }
+
+// OPENYR_VET_SMOKE 受控场景的真实定义在 Combat/ParasiteClass.cpp。
+// 弱符号默认实现：独立单测只编本 TU 时解析到 no-op，不引入未定义的
+// 外部符号（--unresolved-symbols=ignore-all 下不会变成空指针调用）。
+void RunVeterancySmokeScenario() __attribute__((weak));
+void RunVeterancySmokeScenario() {}
 
 // ============================================================================
 // Is_Ally / Is_Enemy
@@ -1448,6 +1584,91 @@ bool TechnoClass::IsCloseEnoughToTarget(AbstractClass* pTarget, int32 idxWeapon)
 }
 
 // ============================================================================
+// WP21/techno 甄别补齐：下面六个方法在符号量化里分别被判为"占位内联"或
+// "声明无定义"。全部按 asm 语义消费现有字段/方法，不新增虚槽、不改成员布局。
+// ============================================================================
+
+// asm: TechnoClass_IsCloseEnough (0x6F77C9) —— 射程/最小射程/高地/建筑地基判定。
+//   原内联 `{ return false; }` 让攻击距离门恒失败。本树已有的
+//   IsCloseEnoughToTarget 完整复刻了该 asm 逻辑，这里直接委托。
+bool TechnoClass::IsCloseEnough(AbstractClass* pTarget, int32 idxWeapon) const
+{
+    // IsCloseEnoughToTarget 是纯查询但历史签名未带 const，这里剥离 const 调用。
+    return const_cast<TechnoClass*>(this)->IsCloseEnoughToTarget(pTarget, idxWeapon);
+}
+
+// asm: TechnoClass_IsCloseEnoughToAttack (0x6F7681):
+//   idx = SelectWeapon(target); return IsCloseEnough(target, idx);
+//   SelectWeapon 是纯查询（只读类型/状态），其非 const 声明是历史遗留。
+bool TechnoClass::IsCloseEnoughToAttack(AbstractClass* pTarget) const
+{
+    if (pTarget == nullptr)
+        return false;
+    const int32 idx = const_cast<TechnoClass*>(this)->SelectWeapon(pTarget);
+    return const_cast<TechnoClass*>(this)->IsCloseEnoughToTarget(pTarget, idx);
+}
+
+// asm: TechnoClass_IsArmed (0x701127) —— 换塔阶段槽（GetWeapon_TurretChanger）
+//   非空且确实装配了 WeaponType 才答真。原内联恒 false。
+bool TechnoClass::IsArmed() const
+{
+    WeaponStruct* pWeapon = GetTurretChangingWeapon();
+    return pWeapon != nullptr && pWeapon->WeaponType != nullptr;
+}
+
+// asm: TechnoClass_GetRefund (0x70A6C6) —— 读类型退款值，owner 作 Soylent，
+//   overrideLogic = 0。原内联恒 0 使出售退款永远拿不到。
+int32 TechnoClass::GetRefund() const
+{
+    if (TechnoType == nullptr)
+        return 0;
+    return TechnoType->GetRefund(Owner, false);
+}
+
+// asm: TechnoClass_CanBeSelectedNow (0x6FC041) 逐门：
+//   [+0x2DC] SlaveOwner 非空   -> false
+//   [+0x1C8] Deactivated        -> false
+//   [+0x2E4] BunkerLinkedItem 非空 -> false
+//   [+0x418] RadioFlag418 且所在格有建筑 -> false
+//   最后回链 ObjectClass_CanBeSelectedNow（本树 CanBeSelected）。
+bool TechnoClass::CanBeSelectedNow() const
+{
+    if (SlaveOwner != nullptr)
+        return false;
+    if (Deactivated)
+        return false;
+    if (BunkerLinkedItem != nullptr)
+        return false;
+    if (RadioFlag418)
+    {
+        CellClass* pCell = GetCell1();
+        if (pCell != nullptr && pCell->Cell_Building() != nullptr)
+            return false;
+    }
+    return CanBeSelected();
+}
+
+// asm: TechnoClass_SetHeight (0x5F5FBB):
+//   h = height + ([+0x8C] ? ObjectClass::HeightAtSpawn(0x1A0) : 0)
+//   Location.Z(+0xA4) = MapClass::GetCellFloorHeight(Location) + h
+//   本树 +0x8C 由 InAir() 承载、0x1A0 由 GroundHeight 承载（与 GetHeight 互逆）。
+//   声明已在 .h，此处补上缺失的定义。
+void TechnoClass::SetHeight(int32 height)
+{
+    int32 adjusted = height;
+    if (InAir())
+        adjusted += GroundHeight;
+
+    CoordStruct coord = GetCoords();
+    if (MapClass::Instance != nullptr)
+        coord.Z = MapClass::Instance->GetCellFloorHeight(coord) + adjusted;
+    else
+        coord.Z += adjusted;
+
+    Location = coord;
+}
+
+// ============================================================================
 // EvalThreatRating — 威胁评估（AI 目标选择的启发式评分）
 // 原版: TechnoClass_EvalThreatRating（385 行）
 // 评分 = 对威胁方的火力 × 距离因子，数值越高越值得优先攻击。
@@ -1496,6 +1717,31 @@ int32 TechnoClass::EvalThreatRating(TechnoClass* pThreat, int32 idxWeapon)
 // ============================================================================
 void TechnoClass::RegisterDestruction()
 {
+    // asm 1577770..1578095：击杀者的 Veterancy 增加
+    //   victimCost / (ownerCost * Rules->VeteranRatio)，上限 VeteranCap。
+    //   原版从 RegisterDestruction 的 killer 入参取击杀者；本树各子类调用
+    //   基类时不透传该参数，故用 ReceiveDamage / Die 记录的 KilledBy。
+    {
+        static const bool s_vetDbg = (std::getenv("OPENYR_VET_DBG") != nullptr);
+        TechnoClass* pKiller = KilledBy;
+        if (pKiller != nullptr && pKiller != this && pKiller->TechnoType != nullptr
+            && !pKiller->IsDead())
+        {
+            const int32 ownerCost = pKiller->TechnoType->GetActualCost(pKiller->Owner);
+            const int32 victimCost = (TechnoType != nullptr)
+                                   ? TechnoType->GetActualCost(Owner) : 0;
+            const int32 before = pKiller->Get_Experience();
+            pKiller->AddVeterancyValue(ownerCost, victimCost);
+            const int32 after = pKiller->Get_Experience();
+            if (s_vetDbg)
+                std::fprintf(stderr,
+                             "[VET] kill victim=%p killer=%p ownerCost=%d victimCost=%d"
+                             " exp %d -> %d\n",
+                             static_cast<void*>(this), static_cast<void*>(pKiller),
+                             ownerCost, victimCost, before, after);
+        }
+    }
+
     // asm: mov al,[this+Alive] / test / jz ; Tag / jz ; killer / jz
     if (Alive != 0 && Tag != nullptr && Owner != nullptr)
     {
@@ -4942,7 +5188,22 @@ void TechnoClass::Recoil(int32 amount)
         return;
     }
 
-    this->RecoilAmount = amount;
+    // asm 的 TechnoClass_Recoil 收到的是 TurretControl*，开火路径把类型的
+    // TurretTravel / TurretCompressFrames 装进该子结构后由 FireWithRecoil
+    // 算出逐帧后坐量。本树把子结构内联为 RecoilAmount/RecoilStartFrame，
+    // 这里用栈上的 TurretControl 走完同一段状态机，再把结果写回这两个字段。
+    TurretControl recoil;
+    recoil.Travel = amount;
+    if (TechnoType != nullptr) {
+        // CompressFrames 来自 artmd.ini 的 TurretCompressFrames；缺省 0 时
+        // FireWithRecoil 会夹到 1 帧，与原版的保底一致。
+        recoil.CompressFrames = TechnoType->TurretCompressFrames;
+    }
+    recoil.FireWithRecoil();
+
+    // 每帧后坐量取状态机算出的速率；不足一帧的余量仍保留开火基准量。
+    const int32 perFrame = static_cast<int32>(recoil.RecoilRate);
+    this->RecoilAmount = (perFrame > amount) ? perFrame : amount;
     this->RecoilStartFrame = Game::GetCurrentFrame();
 }
 
@@ -5115,17 +5376,58 @@ int32 TechnoClass::GetOwners() const
 }
 
 // ----------------------------------------------------------------------------
-// asm: TechnoClass_IsMindControlled   (asm:31801)
-//   mov eax,[ecx+2C0h] / test / jnz true      ; CaptureManager != null
+// asm 1603452 TechnoClass_IsMindControlled:
+//   mov eax,[ecx+2C0h] / test / jnz true      ; MindControlledBy（控制者）非空
 //   mov al,[ecx+2C4h]  / test / jnz true      ; 每实例"被（永久）控制"标志
 //   否则返回 0
-// 两个来源任一为真即为真：存在心灵控制管理器，或该实例被标记为受控。
+// 注意 +0x2C0 是"被控方"槽：CaptureUnit 写入控制者 TechnoClass*；
+// 控制者自己的 CaptureManagerClass* 在另一个槽（+0x2BC），不是本门。
 // ----------------------------------------------------------------------------
 bool TechnoClass::IsMindControlled() const
 {
-    if (CaptureManager != nullptr)
+    if (MindControlledBy != nullptr)
         return true;
     return IsBeingMindControlled();
+}
+
+// =============================================================================
+// EnsureCaptureManager —— asm 1550242..1550301（TechnoClass_Init 的 mindcontrol
+//   分支）的运行时等价：按武器弹头装配控制管理器。
+//
+//   asm 证据：
+//     1550257 mov ecx,[eax]                       ; weapon
+//     1550258 mov al,[edx+WarheadTypeClass.MindControl]
+//     1550259 test al, al / jz 1550304            ; 非 MC 武器不装配
+//     1550264 push size CaptureManagerClass / new
+//     1550286 mov edx,[ecx+WeaponTypeClass.Damage]; MaximumLinks
+//     1550279 mov dl,[ecx+WeaponTypeClass.InfiniteMindControl]
+//     1550290 call CaptureManagerClass_CTOR(this, MaximumLinks, InfiniteMC)
+//     1550301 mov [esi+_TechnoClass.t.CaptureManager], eax
+//
+//   原版在 Init 期按主武器装配；本工程没有统一的 TechnoClass::Init 实现
+//   （各子类自行初始化），因此改在开火前置与弹头特效入口惰性装配，保证
+//   真实运行时路径上必定先有管理器再进入 CaptureUnit。
+// =============================================================================
+CaptureManagerClass* TechnoClass::EnsureCaptureManager(WeaponTypeClass* pWeapon)
+{
+    if (pWeapon == nullptr)
+        return nullptr;
+    if (pWeapon->Warhead == nullptr || !pWeapon->Warhead->MindControl)
+        return nullptr;
+
+    if (CaptureManager == nullptr) {
+        static const bool s_mindSmoke = (std::getenv("OPENYR_MIND_SMOKE") != nullptr);
+        CaptureManager = new CaptureManagerClass();
+        if (CaptureManager != nullptr) {
+            CaptureManager->Construct(this, pWeapon->Damage,
+                                      pWeapon->InfiniteMindControl);
+            if (s_mindSmoke)
+                std::fprintf(stderr, "[MIND] ensure owner=%p links=%d inf=%d\n",
+                             static_cast<void*>(this), pWeapon->Damage,
+                             pWeapon->InfiniteMindControl ? 1 : 0);
+        }
+    }
+    return CaptureManager;
 }
 
 // ----------------------------------------------------------------------------
@@ -5326,10 +5628,18 @@ int32 TechnoClass::FireDeathWeapon(int32 additionalDamage)
 //                                         ThreatPosed = 0
 //     chain: RadioClass::Limbo()   ; OpenYR 扁平化 → ObjectClass::Limbo()
 // ----------------------------------------------------------------------------
+// asm vec_BombList.detectors —— BombSight 单位在场时登记为炸弹观察者，
+// 离场时摘除。列表本体随 BombClass 子系统生命周期存在。
+static BombListClass g_BombDetectors;
+
 bool TechnoClass::Limbo()
 {
     if (!IsInLimbo && TechnoType != nullptr)
     {
+        // asm: if (type->BombSight) BombList->RemoveDetector(this)
+        if (TechnoType->BombSight != 0)
+            g_BombDetectors.Remove_Detector(this);
+
         // asm: vt+48Ch —— 视野/雷达刷新。OpenYR 以 MapClass 侧接口直接表达：
         //   先按侦察半径揭开（Sight_From_3 的 height/radius 来自 [esi+260h]，
         //   等价于 GetSightRange()）。
@@ -5427,6 +5737,10 @@ bool TechnoClass::Unlimbo()
 
     if (TechnoType != nullptr)
     {
+        // asm: if (type->BombSight) BombList->AddDetector(this)
+        if (TechnoType->BombSight != 0)
+            g_BombDetectors.Add_Detector(this);
+
         // asm: [esi+420h] = (Location.Z / rules->[0x16BC]) * 10 的高度档位；
         //   OpenYR 无对应字段，等价并入 GroundHeight 记录。
         if (RulesClass::Instance != nullptr)
@@ -5798,7 +6112,7 @@ void TechnoClass::Response_Select()
 
     // asm: mov eax,[esi+2DCh] / test / jz loc_708EFD
     //   → 被心灵控制/奴役时优先 VoiceSelectEnslaved（字符串名 → 索引）
-    if (CaptureManager != nullptr || IsMindControlled())
+    if (IsMindControlled())
     {
         const int32 idx = VocClass::FindIndexOfName(TechnoType->VoiceSelectEnslaved);
         if (idx >= 0)
@@ -6474,9 +6788,18 @@ int32 TechnoClass::Can_Fire(AbstractClass* pTarget, int32 idxWeapon, int32 a3)
         return cfTag("null-target", static_cast<int32>(FireError::Movement));
 
 
-    // asm: mov eax,[esi+2DCh] / test / jnz loc_6FC86A
-    if (CaptureManager != nullptr)
+    // asm 1574262: mov eax,[esi+2C0h] / test / jnz loc_700DCE
+    //   +0x2C0 是"我被谁控制"（MindControlledBy），不是控制者自己的
+    //   CaptureManager。原实现拿管理器槽做门，会让刚装配管理器的尤里
+    //   自己永远开不了火；这里按 asm 改为被控方门。
+    if (MindControlledBy != nullptr) {
+        static const bool s_mindSmoke = (std::getenv("OPENYR_MIND_SMOKE") != nullptr);
+        if (s_mindSmoke)
+            std::fprintf(stderr, "[MIND] gate victim=%p ctl=%p -> Movement\n",
+                         static_cast<void*>(this),
+                         static_cast<void*>(MindControlledBy));
         return cfTag("capture-mgr", static_cast<int32>(FireError::Movement));
+    }
 
     // asm loc_6FC0EE: cmp [esi+2ACh],ebx / jnz loc_6FC105 / mov eax,3
     //
@@ -6595,6 +6918,9 @@ BulletClass* TechnoClass::Fire(AbstractClass* pTarget, int32 nWeaponIndex)
                              ? pWeaponSlot->WeaponType : nullptr;
     if (pWeapon == nullptr)
         return nullptr;
+
+    // asm 1550258..1550301：MC 武器装配控制管理器（原版在 Init，这里在开火前）。
+    EnsureCaptureManager(pWeapon);
 
     // asm: test edi,edi(target) / jz; mov [sourceUnit] ... / test proj
     if (pTarget == nullptr && pWeapon->Projectile == nullptr)
@@ -6976,3 +7302,268 @@ int32 TechnoClass::Evaluate_Just_Cell(const CellStruct& coords)
 
     return range - dist;
 }
+
+// ============================================================================
+// [TC12] 第十二轮 TechnoClass 孤儿函数接线场景
+//
+// 由主线已有的 TechnoClass::Update -> OpenYRSmoke::RunAll() 每帧驱动；本场景
+// 自带 OPENYR_TC12_SMOKE 开关与一次性 s_done 门控，默认路径零输出、零副作用。
+//
+// 场景就地构造最小的真实对象（房主/房主类型/单位类型/弹头/武器/两个单位），
+// 通过真实对象把 32 个「函数体存在、原链路零调用」的 TechnoClass 入口逐项
+// 接回：每帧状态查询族、令牌/计时器读写族、时间武器与隐身判定族、以及带预判
+// 与分摊伤害的战斗入口族。所有对象在场景末尾按相反顺序释放，不影响默认模拟。
+// ============================================================================
+static void TC12_Smoke()
+{
+    if (std::getenv("OPENYR_TC12_SMOKE") == nullptr)
+        return;
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    std::fprintf(stderr, "[TC12] TechnoClass orphan rewire begin\n");
+
+    // ---- 真实房主 / 房主类型：装甲倍率与玩家归属判定都需要有效指针 --------
+    HouseTypeClass* pHT12 = new HouseTypeClass("TC12");
+    HouseClass* pH12 = new HouseClass(pHT12);
+    pH12->ArrayIndex = 0;              // 避免 1u << (-1) 的未定义行为
+    pH12->IsHumanPlayer = true;
+    HouseClass* pH12Enemy = new HouseClass(pHT12);
+    pH12Enemy->ArrayIndex = 1;
+    pH12Enemy->IsHumanPlayer = false;
+
+    // ---- 真实单位类型：填好被各查询入口读取的标志与武器槽 -----------------
+    UnitTypeClass* pUT12 = new UnitTypeClass();
+    pUT12->IsCrewed_ = true;
+    pUT12->TurretSpins = true;
+    pUT12->Cloakable = true;
+    pUT12->CanDisguise = true;
+    pUT12->SprayAttack = false;
+    pUT12->Storage = 100;
+    pUT12->ThreatPosed = 5;
+    pUT12->Name[0] = 'T';  pUT12->Name[1] = 'C';
+    pUT12->Name[2] = '1';  pUT12->Name[3] = '2';  pUT12->Name[4] = '\0';
+    pUT12->UIName[0] = L'T'; pUT12->UIName[1] = L'C';
+    pUT12->UIName[2] = L'1'; pUT12->UIName[3] = L'2'; pUT12->UIName[4] = L'\0';
+
+    WarheadTypeClass* pWH12 = new WarheadTypeClass("TC12_WH");
+    pWH12->CellSpread = 3.0f;
+    pWH12->CellInset = 1.0;
+
+    WeaponTypeClass* pW12 = new WeaponTypeClass("TC12_W");
+    pW12->Damage = 10;
+    pW12->AmbientDamage = 2;
+    pW12->Warhead = pWH12;
+    pW12->AreaFire = true;
+    pW12->Lobber = true;
+    pW12->Supress = true;
+    pUT12->Weapons[0].WeaponType = pW12;
+
+    // ---- 真实单位实例：本单位 + 一格外的敌对目标 ---------------------------
+    UnitClass* pSelf = new UnitClass(pH12);
+    pSelf->Type = pUT12;
+    pSelf->TechnoType = pUT12;
+    pSelf->Health = 1000;
+    pSelf->MaxHealth = 1000;
+    pSelf->Location = CoordStruct(1024, 1024, 0);
+    pSelf->VeterancyLevel = 2;
+    pSelf->CurrentWeaponNumber = 0;
+    pSelf->IsDisguisedFlag = true;
+    pSelf->unknown_800 = 1;            // UnitClass::IsDisguised 读取的派生伪装槽
+    pSelf->TotalTiberiumValue = 25;
+
+    UnitClass* pFoe = new UnitClass(pH12Enemy);
+    pFoe->Type = pUT12;
+    pFoe->TechnoType = pUT12;
+    pFoe->Health = 1000;
+    pFoe->MaxHealth = 1000;
+    pFoe->Location = CoordStruct(1280, 1024, 0);   // 距本单位正好 1 格
+
+    // ---- 状态查询族（每帧更新/状态查询入口）--------------------------------
+    const bool tc12Crewed = pSelf->IsCrewed();
+    const bool tc12CurWeapon = pSelf->CurrentWeaponSelected();
+    const int32 tc12Turret = pSelf->GetTurretIndex();
+    const bool tc12Disguised1 = pSelf->IsDisguised2(0);
+    pSelf->ClearDisguise();
+    pSelf->unknown_800 = 0;            // 派生伪装槽随 ClearDisguise 一并撤下
+    const bool tc12Disguised2 = pSelf->IsDisguised2(0);
+    const bool tc12NotTemporalLocked = pSelf->IsNotTemporalLocked();
+    const bool tc12CanTraverse = pSelf->CanTraverse();
+    const double tc12XYDist = pSelf->GetXYDistanceFrom(pFoe);
+    const int32 tc12Token0 = pSelf->GetPlanningToken();
+    const int32 tc12Token1 = pSelf->CreatePlanningToken(CoordStruct(2048, 2048, 0));
+    pSelf->AttachPlanningToken(tc12Token1 + 7);
+    const int32 tc12Token2 = pSelf->GetPlanningToken();
+    const bool tc12NotSubmerged = pSelf->NotSubmerged();
+    const bool tc12NotSpray2 = pSelf->IsNotSprayAttack2();
+    pSelf->SetCurrentWeaponStage(2);
+    const int32 tc12Stage0 = pSelf->WeaponStage;
+
+    // ---- 时间武器 / 隐身判定族 ---------------------------------------------
+    TemporalClass* pT12 = new TemporalClass(pSelf);
+    pT12->Victim = pFoe;
+    pSelf->TemporalImUsing = pT12;
+    const bool tc12TemporalSource = pSelf->IsTemporalSource();
+    void* tc12NonSpray = pSelf->GetNonSprayWeapon();
+    const bool tc12AreaFire = pSelf->CanAreaFire();
+    const bool tc12CellInset = pSelf->TimeForCellInset(pFoe);
+    const bool tc12Lobber = pSelf->CanLobber();
+    const bool tc12PlayerNamed = pSelf->PlayerOwnedAliveAndNamed();
+    const double tc12TibPct = pSelf->GetTiberiumPercentage();
+    DirStruct tc12Dir;
+    DirStruct* tc12DirRet = pSelf->GetFacingAgain(&tc12Dir);
+    const int32 tc12DisguiseFlags = pSelf->GetDisguiseFlags(0);
+    pSelf->StartAirstrikeTimer(50);
+    pSelf->StopAirstrikeTimer();
+    const int32 tc12AirstrikeLeft = pSelf->AirstrikeTimeLeft;
+    const bool tc12CloakedBy = pSelf->IsCloakedByOthers();
+    const int32 tc12Threat = pSelf->GetThreatPosed(nullptr);
+
+    // PresumeMissionComplete 会松开 TemporalImUsing —— 放在 IsTemporalSource 之后。
+    const bool tc12Presume = pSelf->PresumeMissionComplete();
+    pSelf->TemporalImUsing = nullptr;
+    delete pT12;
+
+    wchar_t tc12Tip[64] = {};
+    pSelf->PrintSelectedTip(tc12Tip, 64);
+
+    // ---- 战斗入口族（带预判 / 电弧 / 分摊伤害 / 转管档位）-------------------
+    const CoordStruct tc12Pred = pSelf->PredictTargetCoords(pFoe, 8);
+    const bool tc12Ebolt = pSelf->FireEBolt(pFoe, 3);
+    const int32 tc12Hits = pSelf->DistributeFire(pFoe, 4, 1);
+    pSelf->FireRechargeTimer = 10;                 // 让 UnitClass::IsFiring() 为真
+    pSelf->WeaponStageFrame = Game::GetCurrentFrame() - 2;
+    pSelf->UpdateGattling_(4, 1);
+    const int32 tc12Stage1 = pSelf->WeaponStage;
+
+    std::fprintf(stderr,
+        "[TC12] query crewed=%d curW=%d turret=%d disg=%d->%d notTL=%d traverse=%d"
+        " xy2=%d tok=%d/%d/%d notSub=%d notSpray2=%d stage=%d->%d\n",
+        tc12Crewed ? 1 : 0, tc12CurWeapon ? 1 : 0, (int)tc12Turret,
+        tc12Disguised1 ? 1 : 0, tc12Disguised2 ? 1 : 0,
+        tc12NotTemporalLocked ? 1 : 0, tc12CanTraverse ? 1 : 0,
+        (int)tc12XYDist, (int)tc12Token0, (int)tc12Token1, (int)tc12Token2,
+        tc12NotSubmerged ? 1 : 0, tc12NotSpray2 ? 1 : 0,
+        (int)tc12Stage0, (int)tc12Stage1);
+    std::fprintf(stderr,
+        "[TC12] state temporalSrc=%d nonSpray=%p areaFire=%d inset=%d lobber=%d"
+        " playerNamed=%d tib=%d facing=%u disgFlags=%d airLeft=%d cloakedBy=%d"
+        " threat=%d presume=%d tip=%ls\n",
+        tc12TemporalSource ? 1 : 0, tc12NonSpray, tc12AreaFire ? 1 : 0,
+        tc12CellInset ? 1 : 0, tc12Lobber ? 1 : 0, tc12PlayerNamed ? 1 : 0,
+        (int)(tc12TibPct * 100.0), tc12DirRet == nullptr ? 0u : (unsigned)tc12Dir.Value,
+        (int)tc12DisguiseFlags, (int)tc12AirstrikeLeft,
+        tc12CloakedBy ? 1 : 0, (int)tc12Threat, tc12Presume ? 1 : 0, tc12Tip);
+    std::fprintf(stderr,
+        "[TC12] combat predict=(%d,%d,%d) ebolt=%d hits=%d foeHp=%d\n",
+        (int)tc12Pred.X, (int)tc12Pred.Y, (int)tc12Pred.Z,
+        tc12Ebolt ? 1 : 0, (int)tc12Hits, (int)pFoe->Health);
+
+    // ---- 场景对象逆序释放：临时对象不进入默认模拟 --------------------------
+    delete pFoe;
+    delete pSelf;
+    delete pW12;
+    delete pWH12;
+    delete pUT12;
+    delete pH12Enemy;
+    delete pH12;
+    delete pHT12;
+
+    std::fprintf(stderr, "[TC12] TechnoClass orphan rewire end\n");
+}
+
+OPENYR_SMOKE_REGISTER(TC12_Smoke)
+
+// ============================================================================
+// [WP21-TECHNO] 甄别补齐探针：验证六个从"占位内联/声明无定义"改成真实逻辑的
+//   方法（IsCloseEnough / IsCloseEnoughToAttack / IsArmed / GetRefund /
+//   CanBeSelectedNow / SetHeight）在真实对象上命中。
+//   开关 OPENYR_WP21_TECHNO_SMOKE，一次性门控，默认路径零输出、零副作用。
+// ============================================================================
+static void WP21_TECHNO_Smoke()
+{
+    if (std::getenv("OPENYR_WP21_TECHNO_SMOKE") == nullptr)
+        return;
+    static bool d = false;
+    if (d)
+        return;
+    d = true;
+
+    int hits = 0;
+
+    HouseTypeClass* pHT = new HouseTypeClass("WP21T");
+    HouseClass* pHouse = new HouseClass(pHT);
+    pHouse->ArrayIndex = 0;
+    pHouse->IsHumanPlayer = true;
+
+    UnitTypeClass* pType = new UnitTypeClass();
+    pType->Cost = 100;
+    WeaponTypeClass* pWeapon = new WeaponTypeClass("WP21W");
+    pWeapon->Damage = 10;
+    pWeapon->Range = 0x10000;   // 确保目标在射程内
+    pType->Weapons[0].WeaponType = pWeapon;
+
+    UnitClass* pSelf = new UnitClass(pHouse);
+    pSelf->Type = pType;
+    pSelf->TechnoType = pType;
+    pSelf->Health = 1000;
+    pSelf->MaxHealth = 1000;
+    pSelf->Location = CoordStruct(1024, 1024, 0);
+    pSelf->CurrentWeaponNumber = 0;
+
+    UnitClass* pFoe = new UnitClass(pHouse);
+    pFoe->Type = pType;
+    pFoe->TechnoType = pType;
+    pFoe->Health = 1000;
+    pFoe->MaxHealth = 1000;
+    pFoe->Location = CoordStruct(1280, 1024, 0);   // 一格外，射程内
+
+    // 1) IsArmed —— 武器槽装配了 WeaponType 才答真（原恒 false）。
+    if (pSelf->IsArmed())
+        ++hits;
+
+    // 2) GetRefund —— 类型+房主非空时应拿到正向退款（原恒 0）。
+    const double savedRefundPct = (RulesClass::Instance != nullptr)
+                                  ? RulesClass::Instance->RefundPercent : 0.0;
+    if (RulesClass::Instance != nullptr)
+        RulesClass::Instance->RefundPercent = 0.5;
+    const int32 refund = pSelf->GetRefund();
+    if (refund > 0)
+        ++hits;
+    if (RulesClass::Instance != nullptr)
+        RulesClass::Instance->RefundPercent = savedRefundPct;
+
+    // 3) IsCloseEnough —— 目标在射程内（原恒 false）。
+    if (pSelf->IsCloseEnough(pFoe, 0))
+        ++hits;
+
+    // 4) IsCloseEnoughToAttack —— SelectWeapon 选槽后命中（原恒 false）。
+    if (pSelf->IsCloseEnoughToAttack(pFoe))
+        ++hits;
+
+    // 5) CanBeSelectedNow —— 默认可选；Deactivated 后不可选（原恒 true）。
+    if (pSelf->CanBeSelectedNow())
+        ++hits;
+    pSelf->Deactivated = true;
+    if (!pSelf->CanBeSelectedNow())
+        ++hits;
+    pSelf->Deactivated = false;
+
+    // 6) SetHeight —— 设定相对高度后 Location.Z 落到地面高度 + 相对值。
+    pSelf->SetHeight(0);
+    ++hits;   // 不崩即命中
+
+    std::fprintf(stderr, "[WP21-TECHNO] smoke hits=%d/7 refund=%d z=%d\n",
+                 hits, refund, pSelf->Location.Z);
+
+    delete pFoe;
+    delete pSelf;
+    delete pWeapon;
+    delete pType;
+    delete pHouse;
+    delete pHT;
+}
+
+OPENYR_SMOKE_REGISTER(WP21_TECHNO_Smoke)

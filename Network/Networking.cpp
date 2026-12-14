@@ -1624,10 +1624,35 @@ void NetworkingClass::AddEvent_Noopt(int32 playerID)
 
 void NetworkingClass::PreparePacket(void* pPacket, int32 size)
 {
-    // 根据游戏行为，可知发包前把包头做最后一次校对：包体为空或长度
-    // 非法时放弃，否则按既有连接配置写齐帧号与校验字段。
-    if (!pPacket || size <= 0)
+    // asm 0x637DF0 Networking_PreparePacket(NetworkEventPacketEx Packet):
+    //   Packet.EventKind == ev_MEGAMISSION(4, 1-based) 才处理；复制整包 0x6F
+    //   字节，在 [0x21] 置"已准备"标志，再按值调 Networking_AddEvent_Generic
+    //   写环形包队列（写 Frame、记录时间戳、推进 FirstUnusedPacket/LastEventIdx）。
+    // 本工程 AddEvent_Generic 以 (type,playerID,v1..v4) 传参，故在此按 asm
+    // 固定布局把包字节转调；size 充当按值 0x70 字节包的边界保护。
+    constexpr int32 kPacketBytes = 0x70;     // asm: retn 70h
+    constexpr uint8 kMegamission = 4;        // ev_MEGAMISSION（1-based）
+    constexpr int32 kFlagOffset = 0x21;      // asm: [esp+78h+anonymous_0+1] = 1
+    if (!pPacket || size < kPacketBytes)
         return;
+
+    const uint8* src = static_cast<const uint8*>(pPacket);
+    if (src[0] != kMegamission)
+        return;
+
+    uint8 copy[kPacketBytes];
+    std::memcpy(copy, src, 0x6F);            // asm: rep movsd + movsw + movsb
+    copy[kFlagOffset] = 1;
+
+    // 包内事件码为 1-based；本工程枚举按 asm 跳转表 off_4C8114 的 0-based 索引。
+    const NetworkEventType type = static_cast<NetworkEventType>(copy[0] - 1);
+    const int32 playerID = static_cast<int8>(copy[2]);  // asm: [+2] PlayerID
+    int32 v1 = 0, v2 = 0, v3 = 0, v4 = 0;
+    std::memcpy(&v1, copy + 0x07, sizeof(v1));          // asm: [+7]  数据字
+    std::memcpy(&v2, copy + 0x0B, sizeof(v2));          // asm: [+0Bh]
+    std::memcpy(&v3, copy + 0x0F, sizeof(v3));          // asm: [+0Fh]
+    std::memcpy(&v4, copy + 0x13, sizeof(v4));          // asm: [+13h]
+    AddEvent_Generic(type, playerID, v1, v2, v3, v4);
 }
 
 void NetworkingClass::RespondTo_PlanningEvent(const NetworkEvent& evt)

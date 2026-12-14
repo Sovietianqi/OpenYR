@@ -237,16 +237,18 @@ SymSlots g_Sym = {nullptr, nullptr, nullptr, nullptr, nullptr,
 // ----------------------------------------------------------------------------
 #if defined(OPENYR_EXC_WIN32)
 
+// 函数指针类型必须与 WinSDK 声明逐字一致，否则取地址时无法从 SDK 类型
+// 隐式转换（HMODULE/FARPROC/BOOL/DWORD 并非 void*/int32/uint32 的别名）。
 using IsBadReadPtr_t = int32 (OPENYR_EXC_CALL*)(const void*, uintptr_t);
-using IsBadCodePtr_t = int32 (OPENYR_EXC_CALL*)(const void*);
+using IsBadCodePtr_t = int32 (OPENYR_EXC_CALL*)(FARPROC);
 
 struct Win32Api {
-    void* (OPENYR_EXC_CALL* LoadLibraryA)(const char*);
-    void* (OPENYR_EXC_CALL* GetProcAddress)(void*, const char*);
-    int32 (OPENYR_EXC_CALL* FreeLibrary)(void*);
-    uint32 (OPENYR_EXC_CALL* GetModuleFileNameA)(void*, char*, uint32);
-    void* (OPENYR_EXC_CALL* GetCurrentProcess)();
-    uint32 (OPENYR_EXC_CALL* GetLastError)();
+    HMODULE (OPENYR_EXC_CALL* LoadLibraryA)(LPCSTR);
+    FARPROC (OPENYR_EXC_CALL* GetProcAddress)(HMODULE, LPCSTR);
+    BOOL (OPENYR_EXC_CALL* FreeLibrary)(HMODULE);
+    DWORD (OPENYR_EXC_CALL* GetModuleFileNameA)(HMODULE, LPSTR, DWORD);
+    HANDLE (OPENYR_EXC_CALL* GetCurrentProcess)();
+    DWORD (OPENYR_EXC_CALL* GetLastError)();
     IsBadReadPtr_t IsBadReadPtr;
     IsBadCodePtr_t IsBadCodePtr;
 };
@@ -259,9 +261,13 @@ Win32Api g_Win32 = {
 inline void* Api_LoadLibrary(const char* pName) { return g_Win32.LoadLibraryA(pName); }
 inline void* Api_GetProcAddress(void* hLib, const char* pName)
 {
-    return g_Win32.GetProcAddress(hLib, pName);
+    return reinterpret_cast<void*>(
+        g_Win32.GetProcAddress(static_cast<HMODULE>(hLib), pName));
 }
-inline int32 Api_FreeLibrary(void* hLib) { return g_Win32.FreeLibrary(hLib); }
+inline int32 Api_FreeLibrary(void* hLib)
+{
+    return g_Win32.FreeLibrary(static_cast<HMODULE>(hLib));
+}
 inline void* Api_GetCurrentProcess() { return g_Win32.GetCurrentProcess(); }
 inline int32 Api_GetLastError()
 {
@@ -271,12 +277,15 @@ inline int32 Api_IsBadReadPtr(const void* p, int32 n)
 {
     return g_Win32.IsBadReadPtr(p, static_cast<uintptr_t>(n));
 }
-inline int32 Api_IsBadCodePtr(const void* p) { return g_Win32.IsBadCodePtr(p); }
+inline int32 Api_IsBadCodePtr(const void* p)
+{
+    return g_Win32.IsBadCodePtr(reinterpret_cast<FARPROC>(p));
+}
 
 inline int32 Api_GetModuleFileName(char* pDst, int32 size)
 {
     return static_cast<int32>(g_Win32.GetModuleFileNameA(nullptr, pDst,
-                                                         static_cast<uint32>(size)));
+                                                         static_cast<DWORD>(size)));
 }
 
 #else   // !OPENYR_EXC_WIN32

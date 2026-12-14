@@ -149,6 +149,11 @@ public:
     // then reading each record's section.
     void Process(CCINIClass* pINI);
 
+    // ThemeClass::Scan: probe every playlist record through the real file
+    // interface (CCFileClass::Is_Available) and stamp its IsAvailable flag.
+    // The original calls this right after Process in InitGame (0x52C8xx).
+    void Scan();
+
     //========================================================================
     // Playback
     //========================================================================
@@ -163,6 +168,13 @@ public:
     void Queue_Song(int32 index);
     void Play_Song(int32 index);
     bool Still_Playing() const;
+
+    // Per-frame theme AI (the original's non-INI "Process" service pass; this
+    // tree already uses that name for INI ingestion, hence a distinct name).
+    // Consumes a queued request and auto-advances when the active track ends.
+    // It is a no-op unless the audio output backend is enabled, so the default
+    // (no-audio) path sees zero state change and zero output.
+    void Update();
 
     //========================================================================
     // Layout (matches the original offsets)
@@ -182,4 +194,10 @@ public:
     int32           Count;      // +0x24
     int32           Capacity;   // +0x28
     void*           SomeStream; // +0x2C
+
+    // ---- wp17/theme 追加字段：仅追加在类尾，不改动上面的原始布局/顺序 ----
+    // True when Play_Song actually started a stream.  Used by Update() to
+    // distinguish "a track just finished" from "no track was ever playing",
+    // so a missing WAV cannot make the auto-advance spin every frame.
+    bool            m_SongActive;
 };

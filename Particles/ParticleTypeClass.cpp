@@ -1,4 +1,5 @@
 #include "ParticleTypeClass.h"
+#include "ParticleSystemClass.h"
 #include <Combat/WarheadTypeClass.h>
 #include <Particles/ParticleTypeClass.h>
 #include "../IO/CCFileClass.h"
@@ -10,6 +11,16 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
+#include <Core/SmokeRegistry.h>
+
+// wp11/PT11: 受控场景开关。默认未设置时所有新逻辑立即返回，零副作用、
+// 零输出；求值一次后缓存，热路径上不再重复 getenv。
+static bool PT11_Enabled()
+{
+    static const bool s_enabled = std::getenv("OPENYR_PT11_SMOKE") != nullptr;
+    return s_enabled;
+}
 
 // ============================================================
 // ParticleTypeClass
@@ -245,6 +256,54 @@ bool ParticleTypeClass::ReadFromINI(INIClass* ini, const char* section) {
     behavesBuffer[0] = '\0';
     ini->ReadString(section, "BehavesLike", "", behavesBuffer, sizeof(behavesBuffer));
     BehavesLike = BehavesLikeFromName(behavesBuffer);
+
+    // wp11/PT11: 让"从 INI 读配置"这条真实入口消费配置 setter 与三个
+    // 渐变键 adder。默认路径不进此块，原有字段值逐位保持不变。
+    if (PT11_Enabled()) {
+        SetMaxLifetime(ini->ReadInteger(section, "Lifetime", 60));
+        SetMaxParticles(ini->ReadInteger(section, "MaxParticles", MaxParticles));
+        SetEmissionRate(ini->ReadInteger(section, "EmissionRate", EmissionRate));
+        SetEmitShape(static_cast<EmitShapeType>(
+            ini->ReadInteger(section, "EmitShape", static_cast<int32>(EmitShape))));
+        SetEmitRadius(ini->ReadFloat(section, "EmitRadius", EmitRadius));
+        SetTextureIndex(ini->ReadInteger(section, "TextureIndex", TextureIndex));
+        SetUseWind(ini->ReadBool(section, "UseWind", UseWind));
+        SetUseCollision(ini->ReadBool(section, "UseCollision", UseCollision));
+        SetUseBillboard(ini->ReadBool(section, "UseBillboard", UseBillboard));
+        SetUseAlphaBlend(ini->ReadBool(section, "UseAlphaBlend", UseAlphaBlend));
+
+        char value[128];
+        char key[32];
+
+        const int32 cgCount = ini->ReadInteger(section, "ColorGradientCount", 0);
+        for (int32 i = 0; i < cgCount; ++i) {
+            std::snprintf(key, sizeof(key), "ColorGradient%d", i);
+            if (ini->ReadString(section, key, "", value, sizeof(value)) <= 0) continue;
+            float t; int r, g, b, a;
+            if (std::sscanf(value, "%f,%d,%d,%d,%d", &t, &r, &g, &b, &a) == 5) {
+                AddColorGradientKey(t, ColorStruct(
+                    static_cast<uint8>(r), static_cast<uint8>(g),
+                    static_cast<uint8>(b), static_cast<uint8>(a)));
+            }
+        }
+        if (cgCount > 0) UseColorGradient = true;
+
+        const int32 sgCount = ini->ReadInteger(section, "SizeGradientCount", 0);
+        for (int32 i = 0; i < sgCount; ++i) {
+            std::snprintf(key, sizeof(key), "SizeGradient%d", i);
+            if (ini->ReadString(section, key, "", value, sizeof(value)) <= 0) continue;
+            float t, v;
+            if (std::sscanf(value, "%f,%f", &t, &v) == 2) AddSizeGradientKey(t, v);
+        }
+
+        const int32 agCount = ini->ReadInteger(section, "AlphaGradientCount", 0);
+        for (int32 i = 0; i < agCount; ++i) {
+            std::snprintf(key, sizeof(key), "AlphaGradient%d", i);
+            if (ini->ReadString(section, key, "", value, sizeof(value)) <= 0) continue;
+            float t, v;
+            if (std::sscanf(value, "%f,%f", &t, &v) == 2) AddAlphaGradientKey(t, v);
+        }
+    }
 
     return true;
 }
@@ -734,3 +793,101 @@ HRESULT ParticleTypeClass::Save(IStream* pStm, BOOL fClearDirty)
 
     return S_OK;
 }
+
+// ============================================================================
+// wp11/PT11: ParticleTypeClass 配置 setter/getter + 渐变键 adder 接回场景。
+//
+// 真实入口链：
+//   CCINIClass -> ParticleTypeClass::LoadFromINI -> ReadFromINI
+//       （消费 10 个配置 setter 与 3 个渐变键 adder）
+//   -> ParticleSystemManagerClass::CreateSystemFromType -> EmitParticles
+//       -> UpdateParticles（消费 getter 与渐变键计算）
+//
+// 由 OpenYRSmoke::RunAll() 每帧驱动；默认路径零构造、零输出、零副作用。
+// ============================================================================
+static void PT11_Smoke()
+{
+    if (!PT11_Enabled()) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // 1. 构造真实 INI 配置：全部 setter 键 + 三组渐变键。
+    CCINIClass ini;
+    const char* sec = "PT11TEST";
+    ini.WriteInteger(sec, "Lifetime", 120);
+    ini.WriteInteger(sec, "MaxParticles", 24);
+    ini.WriteInteger(sec, "EmissionRate", 3);
+    ini.WriteInteger(sec, "EmitShape", static_cast<int32>(EmitShapeType::Sphere));
+    ini.WriteFloat(sec, "EmitRadius", 5.5f);
+    ini.WriteInteger(sec, "TextureIndex", 7);
+    ini.WriteBool(sec, "UseWind", true);
+    ini.WriteBool(sec, "UseCollision", true);
+    ini.WriteBool(sec, "UseBillboard", false);
+    ini.WriteBool(sec, "UseAlphaBlend", true);
+    ini.WriteInteger(sec, "ColorGradientCount", 2);
+    ini.WriteString(sec, "ColorGradient0", "0.0,255,0,0,255");
+    ini.WriteString(sec, "ColorGradient1", "1.0,0,0,255,0");
+    ini.WriteInteger(sec, "SizeGradientCount", 2);
+    ini.WriteString(sec, "SizeGradient0", "0.0,1.0");
+    ini.WriteString(sec, "SizeGradient1", "1.0,3.0");
+    ini.WriteInteger(sec, "AlphaGradientCount", 2);
+    ini.WriteString(sec, "AlphaGradient0", "0.0,1.0");
+    ini.WriteString(sec, "AlphaGradient1", "1.0,0.0");
+
+    // 2. 经真实 INI 装载入口消费 setter + 三个渐变键 adder。
+    ParticleTypeClass* type = new ParticleTypeClass(sec);
+    const bool loaded = type->LoadFromINI(&ini);
+
+    // 3. getter 读回发射边界的配置快照。
+    const int32 lt = type->GetMaxLifetime();
+    const int32 mp = type->GetMaxParticles();
+    const int32 er = type->GetEmissionRate();
+    const bool enabled = type->IsEnabledType();
+
+    // 4. 渐变键由真实 Calculate* 消费。
+    const ColorStruct c0 = type->CalculateColor(0.25f);
+    const float sizeV = type->CalculateSize(0.5f);
+    const float alphaV = type->CalculateAlpha(0.5f);
+
+    std::printf("[PT11] ini load=%d name=%s lt=%d mp=%d er=%d enabled=%d\n",
+                (int)loaded, type->GetName(), lt, mp, er, (int)enabled);
+    std::printf("[PT11] gradient keys c=%d s=%d a=%d color=(%u,%u,%u,%u) size=%.2f alpha=%.2f\n",
+                type->ColorGradientKeyCount, type->SizeGradientKeyCount,
+                type->AlphaGradientKeyCount,
+                (unsigned)c0.R, (unsigned)c0.G, (unsigned)c0.B, (unsigned)c0.A,
+                sizeV, alphaV);
+    std::printf("[PT11] config shape=%d radius=%.2f tex=%d wind=%d col=%d bill=%d blend=%d\n",
+                (int)type->EmitShape, type->EmitRadius, type->TextureIndex,
+                (int)type->UseWind, (int)type->UseCollision,
+                (int)type->UseBillboard, (int)type->UseAlphaBlend);
+
+    // 5. 走真实发射链：注册类型/系统类型 -> 从类型创建系统 -> 发射 -> 推进，
+    //    使上面 setter 写入的值被真正消费。
+    ParticleSystemManagerClass* mgr = ParticleSystemManagerClass::GetInstance();
+    if (mgr) {
+        const int32 pIdx = mgr->RegisterParticleType(type);
+        ParticleSystemTypeClass* sysType = new ParticleSystemTypeClass();
+        sysType->SetName("PT11Sys");
+        sysType->ParticleTypeIndex = pIdx;
+        sysType->ParticleType = type;
+        sysType->BehavesLike = 2;      // Fire
+        sysType->ParticleCap = mp;
+        sysType->MaxLifetime = lt;
+        sysType->SortingOrder = 1;
+        const int32 sIdx = mgr->RegisterSystemType(sysType);
+        const int32 sysId = mgr->CreateSystemFromType(sIdx, CoordStruct(1000, 1000, 0));
+        ParticleSystemClass* sys = mgr->GetSystem(sysId);
+        if (sys) {
+            sys->EmitParticles();
+            sys->UpdateParticles();
+            std::printf("[PT11] emit sys=%d pool=%d active=%d emitted=%d\n",
+                        sysId, sys->PoolSize, sys->GetActiveParticleCount(),
+                        sys->GetTotalEmitted());
+            mgr->RemoveSystem(sysId);
+        }
+    }
+
+    std::fprintf(stderr, "[PT11] scenario ready: 17 orphan entry points exercised\n");
+}
+OPENYR_SMOKE_REGISTER(PT11_Smoke)

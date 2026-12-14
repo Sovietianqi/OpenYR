@@ -1,6 +1,9 @@
 #include "IPXGlobalConnClass.h"
 
 #include <Core/Memory.h>
+#include <Core/SmokeRegistry.h>
+#include <cstdlib>
+#include <new>
 
 #include "../Game/Game.h"
 
@@ -184,3 +187,21 @@ void IPXGlobalConnClass::StripGlobalPacket(int32 maxAgeSeconds)
     WWDebugString("Done stripping. Num receive = %d\n",
                   ReceiveQueue.GetCount());
 }
+
+// NOL 受控场景：全局包连接的真实构造/析构（此前析构零调用）。
+static void NolIPXGlobal_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    IPXGlobalConnClass* pConn = new IPXGlobalConnClass();
+    std::fprintf(stderr, "[NOL] IPXGlobal fieldB8=%d listening=%d "
+                         "queue=%d acks=%p\n",
+                 static_cast<int>(pConn->Field_B8), pConn->Field_C8 ? 1 : 0,
+                 pConn->QueueCount, static_cast<void*>(pConn->AckSlots));
+    pConn->~IPXGlobalConnClass();
+    ::operator delete(pConn);
+}
+OPENYR_SMOKE_REGISTER(NolIPXGlobal_Smoke)

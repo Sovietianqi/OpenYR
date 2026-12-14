@@ -9,6 +9,12 @@
 #include "../Houses/HouseClass.h"
 #include "../AI/TeamClass.h"
 #include "../Combat/WeaponTypeClass.h"
+#include "../Combat/WarheadTypeClass.h"
+// OPENYR_VET_SMOKE 受控场景所需类型
+#include "../Abstract/InfantryTypeClass.h"
+#include "../Special/TemporalClass.h"
+#include "../Rules/RulesClass.h"
+#include <cstdio>
 
 // ============================================================================
 // ParasiteClass —— 寄生武器（恐怖机器人 / 巨型乌贼）
@@ -564,6 +570,30 @@ void ParasiteClass::UpdateSquiddy()
 
     case 4:
     default:
+        // asm 1150310..1150365：缠斗攻击结算时，控制器（乌贼）按宿主价值
+        //   记老兵经验。原版三道门：武器弹头 Culling、宿主 HealthState∈{0,1}、
+        //   控制器类型 Trainable；实参按 asm 压栈顺序：
+        //     ownerCost  = ControllerType->GetActualCost(Controller->Owner)
+        //     victimCost = RecipientType->GetActualCost(Recipient->Owner)
+        //     this       = &Controller->Veterancy (+0x150)
+        {
+            TechnoTypeClass* pCtlType  = Controller->TechnoType;
+            TechnoTypeClass* pHostType = Recipient->TechnoType;
+            WeaponStruct* pWeapon = (pCtlType != nullptr)
+                                  ? pCtlType->GetWeapon(0) : nullptr;
+            const bool culling = (pWeapon != nullptr && pWeapon->WeaponType != nullptr
+                                  && pWeapon->WeaponType->Warhead != nullptr
+                                  && pWeapon->WeaponType->Warhead->Culling);
+            const int32 hostState = Recipient->GetHealthState();
+            if (culling && (hostState == 0 || hostState == 1)
+                && pCtlType != nullptr && pCtlType->IsTrainable()
+                && pHostType != nullptr)
+            {
+                const int32 ownerCost  = pCtlType->GetActualCost(Controller->Owner);
+                const int32 victimCost = pHostType->GetActualCost(Recipient->Owner);
+                Controller->AddVeterancyValue(ownerCost, victimCost);
+            }
+        }
         // 攻击段：完成一次缠斗攻击后回到起点。
         State = 0;
         break;
@@ -603,3 +633,132 @@ void ParasiteClass::Update()
             Controller->Fire(Recipient, 0);      // asm: 以 0 号武器对宿主开火
     }
 }
+
+// ============================================================================
+// RunVeterancySmokeScenario —— OPENYR_VET_SMOKE=1 的受控场景。
+//
+// 审计 15 定位的三处 Veterancy_AddValue 调用点逐一站桩，全部走真实入口：
+//   ① TechnoClass::RegisterDestruction   (asm:1578095，击杀升级)
+//   ② ParasiteClass::UpdateSquiddy       (asm:1150365，寄生)
+//   ③ TemporalClass::Update              (asm:1620851，时空穿越)
+// 断言全部来自 [VET] 探针（军衔 before->after + 经验池），不看像素。
+// 默认路径：只多一次 getenv 判空，不创建对象、不输出探针。
+// ============================================================================
+void RunVeterancySmokeScenario()
+{
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    RulesClass* pRules = RulesClass::Instance;
+    if (pRules == nullptr || HouseClass::ArrayCount < 2 ||
+        HouseClass::Array[1] == nullptr)
+    {
+        std::fprintf(stderr, "[VET] smoke skip: rules=%p houses=%d\n",
+                     static_cast<void*>(pRules), (int)HouseClass::ArrayCount);
+        return;
+    }
+
+    HouseClass* pHouse = HouseClass::Array[1];
+
+    // 固定比值与上限：victimCost / (ownerCost * 3) = 30000/(1000*3) = 10，
+    // 钳到 VeteranCap=2.0 => 直接跨到 Elite(2)。
+    const double oldRatio = pRules->VeteranRatio;
+    const double oldCap   = pRules->VeteranCap;
+    pRules->VeteranRatio = 3.0;
+    pRules->VeteranCap   = 2.0;
+
+    WarheadTypeClass* pWH = WarheadTypeClass::FindOrAllocate("VETSMOK");
+    WeaponTypeClass*  pW  = WeaponTypeClass::FindOrAllocate("VETSMOK");
+    InfantryTypeClass* pAttackerType = InfantryTypeClass::FindOrAllocate("VETSMKA");
+    InfantryTypeClass* pVictimType   = InfantryTypeClass::FindOrAllocate("VETSMKV");
+    if (pWH == nullptr || pW == nullptr ||
+        pAttackerType == nullptr || pVictimType == nullptr)
+    {
+        std::fprintf(stderr, "[VET] smoke skip: type alloc failed\n");
+        pRules->VeteranRatio = oldRatio;
+        pRules->VeteranCap   = oldCap;
+        return;
+    }
+
+    pWH->Culling = true;                 // asm 629B9C: 只有 Culling 弹头才结算
+    pW->Warhead  = pWH;
+    pAttackerType->Weapons[0].WeaponType = pW;
+    pAttackerType->IsTrainable_ = true;  // asm 629BF3: Trainable 门
+    pAttackerType->Cost = 1000;
+    pVictimType->Cost   = 30000;
+    pVictimType->Strength = 100;
+
+    // ① 击杀升级：TechnoClass::RegisterDestruction (asm:1578095)
+    {
+        TechnoClass* pKiller = new TechnoClass();
+        TechnoClass* pVictim = new TechnoClass();
+        pKiller->TechnoType = pAttackerType;
+        pKiller->Owner      = pHouse;
+        pVictim->TechnoType = pVictimType;
+        pVictim->Owner      = pHouse;
+        pVictim->KilledBy   = pKiller;
+        const int before = pKiller->GetVeterancy();
+        pVictim->RegisterDestruction();
+        const int after = pKiller->GetVeterancy();
+        std::fprintf(stderr, "[VET] smoke kill lvl %d->%d exp=%d\n",
+                     before, after, pKiller->Get_Experience());
+        delete pVictim;
+        delete pKiller;
+    }
+
+    // ② 寄生：ParasiteClass::UpdateSquiddy (asm:1150365)
+    {
+        TechnoClass* pCtl  = new TechnoClass();
+        TechnoClass* pHost = new TechnoClass();
+        pCtl->TechnoType  = pAttackerType;
+        pCtl->Owner       = pHouse;
+        pHost->TechnoType = pVictimType;
+        pHost->Owner      = pHouse;
+        pHost->Health     = pVictimType->Strength;   // GetHealthState()==0
+        AnimClass* pGrapple = new AnimClass();  // 非空才不会被起手分支反复复位
+        const int before = pCtl->GetVeterancy();
+        // 每 10 拍 AdvanceGrapple 推进一步；走到 State=4（攻击段）的那一帧
+        // 即原版结算帧。SquidGrapple 非空是进入推进路径的前提。
+        {
+            ParasiteClass para;
+            para.Controller   = pCtl;
+            para.Recipient    = pHost;
+            para.SquidGrapple = pGrapple;
+            for (int i = 0; i < 64 && para.State < 4; ++i)
+                para.UpdateSquiddy();
+        }
+        delete pGrapple;
+        const int after = pCtl->GetVeterancy();
+        std::fprintf(stderr, "[VET] smoke parasite lvl %d->%d exp=%d\n",
+                     before, after, pCtl->Get_Experience());
+        delete pHost;
+        delete pCtl;
+    }
+
+    // ③ 时空穿越：TemporalClass::Update (asm:1620851)
+    {
+        TechnoClass* pOwner  = new TechnoClass();
+        TechnoClass* pTarget = new TechnoClass();
+        pOwner->TechnoType  = pAttackerType;
+        pOwner->Owner       = pHouse;
+        pOwner->InOpenTopped = false;                // 跳过超距分支
+        pTarget->TechnoType = pVictimType;
+        pTarget->Owner      = pHouse;
+        TemporalClass temporal(pOwner);
+        temporal.Victim        = pTarget;
+        temporal.RemainingWarp = 0;                  // 直接进入抹除结算
+        const int before = pOwner->GetVeterancy();
+        temporal.Update();
+        const int after = pOwner->GetVeterancy();
+        std::fprintf(stderr, "[VET] smoke temporal lvl %d->%d exp=%d\n",
+                     before, after, pOwner->Get_Experience());
+        delete pTarget;
+        delete pOwner;
+    }
+
+    pRules->VeteranRatio = oldRatio;
+    pRules->VeteranCap   = oldCap;
+}
+

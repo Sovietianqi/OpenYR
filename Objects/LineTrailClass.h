@@ -29,3 +29,19 @@ public:
 
 // Global detail flag consulted by SetDecrement (asm dword_A8EB78).
 extern int32 g_LineTrailFastFlag;
+
+// ============================================================================
+// wp22: 尾迹登记表。asm 的 ObjectClass::Unlimbo 尾部按 artmd.ini 的
+// UseLineTrail / LineTrailColorDecrement 为对象建一条尾迹；本树没有
+// ObjectClass+0xA8 的嵌入字段，故用这张按对象索引的表承载同一状态，
+// 由战术层每帧推进并按 Decrement 淡出。
+// ============================================================================
+class ObjectClass;
+class Surface;
+struct Point2D;
+
+void AttachLineTrail(const ObjectClass* pOwner, int32 decrement,
+                     const uint8* rgb, const CoordStruct& at);
+void DetachLineTrail(const ObjectClass* pOwner);
+void UpdateLineTrails();
+void DrawLineTrails(Surface* pSrf, const Point2D& origin);

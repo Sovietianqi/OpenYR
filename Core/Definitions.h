@@ -16,14 +16,29 @@ using uint32 = uint32_t;
 using int64 = int64_t;
 using uint64 = uint64_t;
 
+// Windows 下必须与 WinSDK 的 typedef 使用完全相同的底层类型，否则一旦某个
+// TU 同时包含本头与 windows.h，就会因「同名但不同类型」而编译失败。
+#if defined(_WIN32) || defined(_WIN64)
+using DWORD = unsigned long;
+using WORD  = unsigned short;
+using BYTE  = unsigned char;
+using LONG  = long;
+using ULONG = unsigned long;
+using BOOL  = int;
+#else
 using DWORD = uint32_t;
 using WORD = uint16_t;
 using BYTE = uint8_t;
 using LONG = int32_t;
 using ULONG = uint32_t;
 using BOOL = int32_t;
+#endif
 
+// Windows 下 GUID 由 GUID.h 按 WinSDK 的 GUID_DEFINED 守卫定义，不能再前置
+// 声明 struct GUID（会与 SDK 的 typedef struct _GUID GUID 冲突）。
+#if !defined(_WIN32) && !defined(_WIN64)
 struct GUID;
+#endif
 
 #include "GUID.h"
 
@@ -499,7 +514,13 @@ constexpr int32 MAX_SCRIPT_ACTIONS_COUNT = 50;
 constexpr int32 MAX_VERSES = 11;
 
 // Additional types needed by game engine
+// Windows 下与 WinSDK 的 typedef DWORD COLORREF 保持一致，避免与 windows.h
+// 的同名 typedef 冲突（DWORD 在本文件已按平台对齐）。
+#if defined(_WIN32) || defined(_WIN64)
+using COLORREF = DWORD;
+#else
 using COLORREF = uint32;
+#endif
 
 // Movement zone types
 enum class MovementZone : int32 {

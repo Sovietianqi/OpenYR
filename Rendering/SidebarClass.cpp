@@ -26,6 +26,12 @@
 #include "Helpers/AsmUIHelpers.h"
 #include "IO/MixFileClass.h"
 #include "FileFormats/SHP.h"
+#include "UI/ShapeButtonClass.h"   // wp22: 按钮提示条后端
+
+// wp22: UI/TabClass.h 与 Rendering/MouseClass.h 各自定义了同名 TabClass，
+// 这里只声明转发入口，避免把两个类带进同一个 TU。
+void TabFlash_Tabs(int32 index);
+void TabStop_Flash(int32 index);
 
 #include <cstring>
 #include <cmath>
@@ -333,6 +339,29 @@ namespace
 // Static members
 // ============================================================================
 SidebarClass* SidebarClass::Instance = nullptr;
+// ============================================================================
+// wp22: ShapeButtonClass 的提示条后端。asm 里 sub_724730/sub_724580 把标题
+// 与区域写进 CCToolTip；本树的提示条由 SidebarClass::TooltipBuffer 承载，
+// GScreenClass 每帧把它画在光标旁。区域参数在 standalone 后端不建模。
+// ============================================================================
+namespace {
+class SidebarTooltipSink : public ShapeButtonClass::TooltipSink {
+public:
+    void Set_Tooltip(const int32* pRect, const char* pText) override {
+        (void)pRect;   // 区域由 GScreenClass 的命中测试决定
+        if (pText == nullptr) {
+            SidebarClass::TooltipBuffer[0] = L'\0';
+            return;
+        }
+        int32 i = 0;
+        for (; pText[i] != '\0' && i < 0x41; ++i)
+            SidebarClass::TooltipBuffer[i] = static_cast<wchar_t>(static_cast<uint8>(pText[i]));
+        SidebarClass::TooltipBuffer[i] = L'\0';
+    }
+};
+SidebarTooltipSink g_SidebarTooltipSink;
+} // namespace
+
 wchar_t SidebarClass::TooltipBuffer[0x42] = {0};
 
 // ============================================================================
@@ -396,6 +425,9 @@ SidebarClass::~SidebarClass()
 
 void SidebarClass::Init()
 {
+    // wp22: 把按钮提示条接到侧栏统一的 TooltipBuffer 后端。
+    ShapeButtonClass::Set_Tooltip_Sink(&g_SidebarTooltipSink);
+
     ActiveTabIndex = 0;
     IsSidebarActive = true;
     SidebarNeedsRedraw = true;
@@ -498,6 +530,10 @@ bool SidebarClass::AddCameo(AbstractType absType, int32 idxType)
             ++strip.CameoCount;
             strip.NeedsRedraw = true;
             SidebarNeedsRedraw = true;
+            // asm: 新造单位可用时点亮对应标签页，TabClass_Flash_Tabs 负责
+            // 按 Frame 相位闪烁 ShapeButtonClass 并请求整屏重绘。
+            strip.NeedsFlash = true;
+            TabFlash_Tabs(preferred);
             return true;
         }
     }
@@ -512,6 +548,8 @@ bool SidebarClass::AddCameo(AbstractType absType, int32 idxType)
             ++strip.CameoCount;
             strip.NeedsRedraw = true;
             SidebarNeedsRedraw = true;
+            strip.NeedsFlash = true;
+            TabFlash_Tabs(i);
             return true;
         }
     }
@@ -2243,6 +2281,10 @@ void SidebarClass::Select_Tab(int32 tab)
 
     ActiveTabIndex = tab;
 
+    // asm: 选中页签后停止该页的闪烁提示（TabClass_6A7760）。
+    Tabs[tab].NeedsFlash = false;
+    TabStop_Flash(tab);
+
     TabCameoList.Count      = 0;
     TabCameoList.CurrentRow = 0;
     TabCameoList.TabIndex   = tab;
@@ -2387,7 +2429,7 @@ bool SidebarClass::Handle_Mouse_Click(const Point2D& point, bool rightButton)
         {
             Select_Tab(slot);
             if (RulesClass::Instance != nullptr)
-                VocClass::PlayIndexAtPos(RulesClass::Instance->GUIMainButtonSound,
+                VocClass::PlayIndexAtPos(RulesClass::Instance->GUITabSound,
                                          nullptr, 0);
             GScreen_FlagToRedraw(nullptr, 0);
         }

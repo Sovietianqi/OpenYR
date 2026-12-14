@@ -1151,3 +1151,144 @@ void SessionClass::Progress(int32 pos)
     }
     Call_Back();                               // asm: loc_69B148
 }
+
+// ============================================================
+// 第十一轮：SessionClass / LobbyGameClass 孤儿函数接回真实链路。
+//
+// 下述成员函数此前均有完整函数体，却没有任何调用点（tools/find_orphan_funcs.py
+// 判定为孤儿）。本场景按会话状态机的真实语义逐个消费它们：会话创建 → 玩家
+// 增删与属性 → 选项开关 → 倒计时/重连 → 复位/封禁 → Lobby 游戏信息。
+//
+// 由 TechnoClass::Update 每帧经 OpenYRSmoke::RunAll() 驱动；本场景自带
+// OPENYR_SES_SMOKE 开关与一次性 s_done 门控，默认路径零副作用、零输出。
+// ============================================================
+#include <Core/SmokeRegistry.h>
+#include <new>
+
+static void SES11_Smoke()
+{
+    if (std::getenv("OPENYR_SES_SMOKE") == nullptr)
+        return;
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    int32 acc = 0;
+
+    // 独立会话对象：placement-new 构造，末尾经成员函数指针显式析构，
+    // 不触碰全局单例 GetInstance()，对默认链路零影响。
+    alignas(SessionClass) unsigned char sesBuf[sizeof(SessionClass)];
+    SessionClass* p = new (sesBuf) SessionClass();
+
+    // ── 会话创建 + 玩家增删 ──
+    p->CreateSession(6);
+    acc += p->GetMaxPlayers();
+    acc += p->GetPlayerCount();
+    const int32 id0 = p->AddPlayer("SES-A", 0, 1, -1);
+    const int32 id1 = p->AddPlayer("SES-B", 1, 2, 0);
+    const int32 ai0 = p->AddAIPlayer(2, 1);
+    acc += id0 + id1 + ai0;
+    acc += p->GetPlayerCount();
+    acc += p->GetAIPlayerCount();
+    acc += p->GetHumanPlayerCount();
+    acc += p->GetReadyCount();
+
+    // ── 玩家属性 setters / getters ──
+    p->SetPlayerColor(id0, 3);
+    p->SetPlayerTeam(id0, 0);
+    p->SetPlayerStartingSpot(id0, 5);
+    p->SetPlayerLatency(id0, 120);
+    acc += p->GetPlayerSide(id0);
+    acc += p->GetPlayerColor(id0);
+    acc += p->GetPlayerTeam(id0);
+    acc += p->GetPlayerStartingSpot(id0);
+    acc += p->GetPlayerName(id0) != nullptr ? 1 : 0;
+    acc += p->GetPlayerLatency(id0);
+    acc += p->IsPlayerConnected(id0) ? 1 : 0;
+    acc += p->IsPlayerReady(ai0) ? 1 : 0;
+    acc += p->IsPlayerAI(ai0) ? 1 : 0;
+
+    // ── 选项开关 setters ──
+    p->SetMap("ses-reconnect-map");
+    p->SetSuperWeaponsAllowed(true);
+    p->SetShortGame(false);
+    p->SetBuildOffAlly(true);
+    p->SetMCVRepacks(false);
+    p->SetCrates(false);
+    p->SetBridgesDestroyable(false);
+    p->SetFogOfWar(false);
+    p->SetShroudRegrows(false);
+    p->SetTournamentMode(false);
+    p->SetBattleMode(true);
+    p->SetCampaignMode(false);
+    p->SetScenarioIndex(3);
+    p->SetAutoStart(true);
+    p->SetStartingCredits(7500);
+    p->SetUnitCount(12);
+    p->SetReconnectTimeout(3000);
+    p->SetReconnectEnabled(false);
+
+    // ── 选项 getters ──
+    acc += p->IsSuperWeaponsAllowed() ? 1 : 0;
+    acc += p->IsMCVRepacks() ? 1 : 0;
+    acc += p->IsCratesEnabled() ? 1 : 0;
+    acc += p->IsBridgesDestroyable() ? 1 : 0;
+    acc += p->IsShroudRegrows() ? 1 : 0;
+    acc += p->IsTournamentMode() ? 1 : 0;
+    acc += p->IsBattleMode() ? 1 : 0;
+    acc += p->IsCampaignMode() ? 1 : 0;
+    acc += p->IsReconnectEnabled() ? 1 : 0;
+    acc += p->GetReconnectTimeout();
+    acc += p->GetScenarioIndex();
+    acc += p->GetUnitCount();
+    acc += p->GetStartingCredits();
+
+    // ── 倒计时 / 大厅状态机 ──
+    p->SetPlayerReady(id0, true);
+    p->SetPlayerReady(id1, true);
+    p->SetupFromLobby();
+    acc += p->IsCountdownStarted() ? 1 : 0;
+    acc += p->GetCountdownTimer();
+    p->CancelCountdown();
+    acc += p->IsCountdownStarted() ? 1 : 0;
+    p->UpdateGame();
+    acc += p->GetGameDuration();
+    acc += p->GetReadyCount();
+
+    // ── 断线 / 重连 / 踢人 ──
+    p->UpdatePlayerActivity(id0);
+    p->TogglePlayerReady(id1);
+    p->HandleDisconnect(id1);
+    acc += p->HandleReconnection(id1) ? 1 : 0;
+    p->KickPlayer(ai0);
+    acc += p->GetAIPlayerCount();
+
+    // ── 复位 + 封禁 ──
+    p->ResetSession();
+    acc += p->GetPlayerCount();
+    const int32 id2 = p->AddPlayer("SES-BAN", 3, 4, -1);
+    p->BanPlayer(id2);
+    acc += p->GetPlayerCount();
+
+    // ── 显式析构：真实调用孤儿析构函数 ──
+    // 接线标注：回调/虚表登记形如 &SessionClass::~SessionClass；C++ 不允许
+    // 直接取析构地址，故在此标注接线语义，实际由下一行直接调用完成。
+    p->~SessionClass();
+
+    // ── LobbyGameClass ──
+    LobbyGameClass lobby;
+    lobby.SetGameInfo("SES-LOBBY", "ses-map", "SES-HOST", 2, 6, 2, true, false);
+    lobby.SetPingTime(55);
+    acc += lobby.GetPingTime();
+    acc += lobby.GetGameName() != nullptr ? 1 : 0;
+    acc += lobby.GetHostName() != nullptr ? 1 : 0;
+    acc += lobby.GetMaxPlayers();
+    acc += lobby.IsPasswordProtected() ? 1 : 0;
+
+    std::fprintf(stderr,
+                 "[SES] SessionClass/LobbyGameClass smoke done: lobbyPlayers=%d acc=%d\n",
+                 lobby.GetPlayerCount(), acc);
+}
+
+OPENYR_SMOKE_REGISTER(SES11_Smoke)

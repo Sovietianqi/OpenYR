@@ -6,9 +6,14 @@
 #include "../Rules/RulesClass.h"
 #include "../Map/MapClass.h"
 #include "../Math/Timer.h"
+#include <Core/SmokeRegistry.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+
+// OPENYR_LOCO10_SMOKE=1：Loco10 受控接线场景的进程级门控；默认路径恒 false。
+static bool s_loco10Smoke = (std::getenv("OPENYR_LOCO10_SMOKE") != nullptr);
 
 // ============================================================================
 // RocketLocomotionClass - V3 / 无畏 / 潜射导弹的火箭移位器。
@@ -294,9 +299,15 @@ bool RocketLocomotionClass::ProcessIdle()
     ResolveSpawnerElite();
 
     CurrentPitch = rocket->PitchInitial * static_cast<float>(kPi / 2.0);
-    MaxSpeed = static_cast<double>(rocket->RaiseRate);
-    Acceleration = static_cast<double>(rocket->Acceleration);
-    Thrust = rocket->Acceleration;
+    if (s_loco10Smoke) {
+        // 接回 SetThrust：按火箭参数一次性写入推力/上限/加速度（与原三行等价）。
+        SetThrust(rocket->Acceleration, static_cast<double>(rocket->RaiseRate),
+                  static_cast<double>(rocket->Acceleration));
+    } else {
+        MaxSpeed = static_cast<double>(rocket->RaiseRate);
+        Acceleration = static_cast<double>(rocket->Acceleration);
+        Thrust = rocket->Acceleration;
+    }
 
     if (rocket->PauseFrames != 0) {
         MissionState = 1;
@@ -393,14 +404,25 @@ bool RocketLocomotionClass::ProcessTrack()
 
     const int32 dist = CurrentCoord.DistanceFrom(MovingDestination);
 
+    // 接回 CheckImpact：巡航段先做撞击判定，进入阈值即转引爆态。
+    if (s_loco10Smoke && CheckImpact()) {
+        ProcessImpact();
+        return false;
+    }
+
     // 到达目标 → 引爆。
     if (dist <= 0) {
         ProcessImpact();
         return false;
     }
 
-    Do_Turn(CoordMath::DirectionTo(CurrentCoord, MovingDestination));
-    UpdatePitchToTarget();
+    if (s_loco10Smoke) {
+        // 接回 UpdateTrajectory：巡航段每帧刷新弹道（转向 + 俯仰）。
+        UpdateTrajectory();
+    } else {
+        Do_Turn(CoordMath::DirectionTo(CurrentCoord, MovingDestination));
+        UpdatePitchToTarget();
+    }
 
     int32 step = static_cast<int32>(CurrentSpeed);
     if (step < 1) {
@@ -603,12 +625,23 @@ void RocketLocomotionClass::UpdateTrajectory()
         Do_Turn(CoordMath::DirectionTo(CurrentCoord, MovingDestination));
     }
     CalculateBallisticTrajectory(MovingDestination);
+    if (s_loco10Smoke) {
+        std::fprintf(stderr,
+            "[LOCO10] rocket UpdateTrajectory pitch=%.3f dest=(%d,%d,%d)\n",
+            static_cast<double>(CurrentPitch), MovingDestination.X,
+            MovingDestination.Y, MovingDestination.Z);
+    }
 }
 
 bool RocketLocomotionClass::CheckImpact()
 {
     const int32 dist = CurrentCoord.DistanceFrom(MovingDestination);
-    if (dist <= 64) {
+    const bool hit = (dist <= 64);
+    if (s_loco10Smoke) {
+        std::fprintf(stderr, "[LOCO10] rocket CheckImpact dist=%d hit=%d\n",
+                     dist, hit ? 1 : 0);
+    }
+    if (hit) {
         MissionState = 5;
         return true;
     }
@@ -620,6 +653,11 @@ void RocketLocomotionClass::SetThrust(double thrust, double maxSpeed, double acc
     Thrust = thrust;
     MaxSpeed = maxSpeed;
     Acceleration = accel;
+    if (s_loco10Smoke) {
+        std::fprintf(stderr,
+            "[LOCO10] rocket SetThrust thrust=%.1f max=%.1f accel=%.1f\n",
+            thrust, maxSpeed, accel);
+    }
 }
 
 int32 RocketLocomotionClass::Get_Status() const
@@ -642,3 +680,202 @@ float RocketLocomotionClass::GetPitch() const
 {
     return CurrentPitch;
 }
+
+// ============================================================================
+// RocketDrawMatrix - 火箭模型矩阵
+// asm: RocketLocomotionClass_ILocomotion_DrawMatrix  (asm:1263238, retn 0Ch)
+//
+//   void __stdcall DrawMatrix(RocketLocomotionClass* self, Matrix3D* out,
+//                             int32* pFacing)
+//
+//   ① 局部单位阵；② 取 LinkedTo+388h 的朝向，按 32 分度索引减 8，乘
+//      -PI/16 绕竖轴旋转（Matrix3D_5AF1A0，与基类同式）；③ 若
+//      CurrentPitch([esi+50h]) != 0，把 -CurrentPitch 送 sub_5AF080
+//      绕横轴叠加俯仰；④ 依载体类型在 V3Rocket(+4B0)/DMisl(+518)/
+//      CMisl(+4E4) 参数块间选一枚，用 PitchInitial/PitchFinal * PI/2
+//      与当前俯仰比对，给 *pFacing 打 0x20/0x40/-1 阶段标志；⑤ 末了
+//      再 OR 上朝向索引；⑥ rep movsd 12 dword 写回 outMatrix。
+//
+//   本工程不覆写基类虚函数（不改 vtable 顺序）：作为全新具名方法提供，
+//   由门控 smoke 场景接回真实入口验证。所有外部指针在使用前一律判空。
+// ============================================================================
+void RocketLocomotionClass::RocketDrawMatrix(Matrix3D& outMatrix, int32* pFacing) const
+{
+    Matrix3D mtx; // asm Matrix3D::Matrix3D -> 单位矩阵
+
+    // asm: [esi+8] = LinkedTo；朝向索引算法与基类 ILocomotion_DrawMatrix 一致。
+    const int32 facing16 = (LinkedTo != nullptr)
+        ? static_cast<int32>(LinkedTo->PrimaryFacing.Value) << 8
+        : 0;
+    const int32 idx = (((facing16 >> 10) + 1) >> 1) & 0x1F;
+    const int32 dir = idx - 8;
+
+    // asm: fild dir / fmul dbl_7E4408(-PI/16) / call Matrix3D_5AF1A0
+    const float facingAngle = static_cast<float>(dir) * -0.1963495408493621f;
+    const float fc = std::cos(facingAngle);
+    const float fs = std::sin(facingAngle);
+    for (int i = 0; i < 3; ++i)
+    {
+        const float m0 = mtx.row[i][0];
+        const float m1 = mtx.row[i][1];
+        mtx.row[i][0] = m0 * fc + m1 * fs;
+        mtx.row[i][1] = m1 * fc - m0 * fs;
+    }
+
+    // asm: fld [esi+50h] / fcomp 0.0 / jnz loc_663563 —— 俯仰为 0 不叠加。
+    if (CurrentPitch != 0.0f)
+    {
+        // asm: fld [esi+50h] / fchs / call sub_5AF080
+        //   sub_5AF080(-pitch) 对列 0/2 做 m0'=c*m0-s*m2, m2'=s*m0+c*m2。
+        const float theta = -CurrentPitch;
+        const float pc = std::cos(theta);
+        const float ps = std::sin(theta);
+        for (int i = 0; i < 3; ++i)
+        {
+            const float m0 = mtx.row[i][0];
+            const float m2 = mtx.row[i][2];
+            mtx.row[i][0] = pc * m0 - ps * m2;
+            mtx.row[i][2] = ps * m0 + pc * m2;
+        }
+
+        // asm: 依 LinkedTo->Type(+6C4h) 在 V3Rocket/DMisl/CMisl 参数块间选。
+        const RulesClass* rules = RulesClass::Instance;
+        const RocketStruct* rocket = nullptr;
+        if (rules != nullptr && LinkedTo != nullptr)
+        {
+            const ObjectTypeClass* t = LinkedTo->GetType();
+            if (SameType(t, rules->V3Rocket.Type))
+                rocket = &rules->V3Rocket;
+            else if (SameType(t, rules->DMisl.Type))
+                rocket = &rules->DMisl;
+            else
+                rocket = &rules->CMisl;
+        }
+
+        // asm: pFacing 空则只做矩阵；非空时按阶段打标志。
+        //   fcomp 以 C3 判等，忠实于原指令的浮点相等比较。
+        if (pFacing != nullptr && rocket != nullptr)
+        {
+            const float halfPi = static_cast<float>(kPi / 2.0);
+            const float angleInitial = rocket->PitchInitial * halfPi;
+            const float angleFinal = rocket->PitchFinal * halfPi;
+            if (angleInitial == CurrentPitch)
+                *pFacing |= 0x20;
+            else if (CurrentPitch == angleFinal)
+                *pFacing |= 0x40;
+            else
+                *pFacing = -1;
+        }
+    }
+
+    // asm loc_663563: pFacing 非空则末了 OR 上朝向索引（俯仰为 0 也做）。
+    if (pFacing != nullptr)
+        *pFacing |= idx;
+
+    // asm: rep movsd 12 dwords -> outMatrix。
+    outMatrix = mtx;
+}
+
+// ============================================================================
+// Loco10_Smoke - 火箭移动器受控接线场景。
+//   走真实入口 Move_To → Process(Idle/Track) 与本模块撞击判定入口，
+//   证明 SetThrust / UpdateTrajectory / CheckImpact 被生产逻辑消费。
+// ============================================================================
+static void Loco10_Smoke()
+{
+    if (std::getenv("OPENYR_LOCO10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    FootClass* pFoot = new FootClass();
+    RocketLocomotionClass* pRocket = static_cast<RocketLocomotionClass*>(
+        LocomotionClass::CreateInstance(LocomotionClass::CLSIDs::Rocket));
+    if (!pFoot || !pRocket) {
+        std::fprintf(stderr, "[LOCO10] rocket smoke skip alloc foot=%p loco=%p\n",
+                     static_cast<void*>(pFoot), static_cast<void*>(pRocket));
+        delete pRocket;
+        delete pFoot;
+        return;
+    }
+    pRocket->Link_To_Object(pFoot);
+    std::fprintf(stderr, "[LOCO10] rocket setup loco=%p foot=%p\n",
+                 static_cast<void*>(pRocket), static_cast<void*>(pFoot));
+
+    // ① Move_To → Process 状态 0：经 SetThrust 设火箭推力参数。
+    pRocket->Move_To(CoordStruct(3200, 3200, 0));
+    pRocket->Process();
+
+    // ② Process 状态 3（巡航）：经 UpdateTrajectory + CheckImpact（未命中）。
+    pRocket->MissionState = 3;
+    pRocket->CurrentCoord = CoordStruct(0, 0, 0);
+    pRocket->MovingDestination = CoordStruct(3200, 3200, 0);
+    pRocket->Process();
+
+    // ③ 近距离目标：撞击判定命中，验证 CheckImpact 的真实返回。
+    pRocket->MovingDestination = CoordStruct(32, 0, 0);
+    pRocket->CurrentCoord = CoordStruct(0, 0, 0);
+    const bool hit = pRocket->CheckImpact();
+    std::fprintf(stderr, "[LOCO10] rocket verify hit=%d thrust=%.1f pitch=%.3f\n",
+                 hit ? 1 : 0, pRocket->Thrust,
+                 static_cast<double>(pRocket->GetPitch()));
+
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pRocket;
+    delete pFoot;
+}
+OPENYR_SMOKE_REGISTER(Loco10_Smoke)
+
+// ============================================================================
+// Loco25_DrawMatrix_Smoke - 火箭绘制矩阵受控场景。
+//   门控 OPENYR_LOCO25_SMOKE + s_done 一次性；构造场景前对每个指针判空，
+//   覆盖 asm 的三条路径：俯仰为 0、俯仰非 0（含参数块选择）、pFacing 为空。
+// ============================================================================
+static void Loco25_DrawMatrix_Smoke()
+{
+    if (std::getenv("OPENYR_LOCO25_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    FootClass* pFoot = new FootClass();
+    RocketLocomotionClass* pRocket = static_cast<RocketLocomotionClass*>(
+        LocomotionClass::CreateInstance(LocomotionClass::CLSIDs::Rocket));
+    if (!pFoot || !pRocket) {
+        std::fprintf(stderr, "[LOCO25] skip alloc foot=%p loco=%p\n",
+                     static_cast<void*>(pFoot), static_cast<void*>(pRocket));
+        delete pRocket;
+        delete pFoot;
+        return;
+    }
+    pRocket->Link_To_Object(pFoot);
+
+    Matrix3D mtx;
+    int32 facingFlat = 0;
+    int32 facingPitched = 0;
+
+    // ① 俯仰为 0：只做朝向旋转 + OR 索引，不打阶段标志。
+    pRocket->CurrentPitch = 0.0f;
+    pRocket->RocketDrawMatrix(mtx, &facingFlat);
+
+    // ② 俯仰非 0：叠加俯仰旋转，并按参数块选择写阶段标志。
+    pRocket->CurrentPitch = 0.25f;
+    pRocket->RocketDrawMatrix(mtx, &facingPitched);
+
+    // ③ pFacing 为空：仅矩阵叠加，不写任何阶段标志（不得解引用空指针）。
+    pRocket->RocketDrawMatrix(mtx, nullptr);
+
+    std::fprintf(stderr,
+                 "[LOCO25] rocket drawmatrix facingFlat=%d facingPitched=%d "
+                 "m00=%.3f linkedTo=%p rules=%p\n",
+                 facingFlat, facingPitched, static_cast<double>(mtx.row[0][0]),
+                 static_cast<void*>(pRocket->LinkedTo),
+                 static_cast<void*>(RulesClass::Instance));
+
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pRocket;
+    delete pFoot;
+}
+OPENYR_SMOKE_REGISTER(Loco25_DrawMatrix_Smoke)

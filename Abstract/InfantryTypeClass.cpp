@@ -1144,6 +1144,8 @@ int32 InfantryTypeClass::GetSequenceRecordIndex(Sequence seq)
         case Sequence::DeployedIdle:  return 30;
         case Sequence::Undeploy:      return 31;
         case Sequence::Paradrop:      return 33;
+        // 原版独有、项目枚举无对应项的 Cheer 记录（asm Sequences[32]）。
+        case static_cast<Sequence>(CheerRecordIndex): return CheerRecordIndex;
         default:                      return 1;   // Guard
     }
 }

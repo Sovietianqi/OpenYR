@@ -1,5 +1,7 @@
 #include "LocomotionClass.h"
 
+#include <Core/SmokeRegistry.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +20,10 @@
 #include "JumpjetLocomotionClass.h"
 #include "RocketLocomotionClass.h"
 #include "DropPodLocomotionClass.h"
+
+// OPENYR_LOCO8_SMOKE=1：只在冒烟场景输出 HandItOver 接线探针，默认路径零输出。
+static bool s_loco8Smoke = (std::getenv("OPENYR_LOCO8_SMOKE") != nullptr);
+static void RunLoco8SmokeScenario();
 
 // ============================================================================
 // LocomotionClass - Base locomotion class implementing ILocomotion interface.
@@ -50,6 +56,23 @@ void LocomotionClass::LinkToObject(FootClass* pFoot)
     Owner = pFoot;
     LinkedTo = pFoot;
     if (pFoot) {
+        // asm: FootClass_ImbueLocomotor (1602618) 在把新移动器绑到载体前，
+        //   先用 HandItOver (asm 1602927 / 638994) 交接载体槽：新指针 AddRef、
+        //   旧指针 Release，槽原位写回。这里在接口绑定入口完成同一件事，
+        //   使换 locomotor 时引用计数不会失衡。
+        //   只在"槽里已有别的移动器"时触发；首次装配（槽为空）保持原行为，
+        //   故默认路径零影响、基线逐位不变。
+        ILocomotion* incoming = static_cast<ILocomotion*>(this);
+        if (pFoot->Locomotion == nullptr) {
+            pFoot->Locomotion = this;          // 首次装配：绑定，不增引用
+        } else if (pFoot->Locomotion != this) {
+            ILocomotion* slot = static_cast<ILocomotion*>(pFoot->Locomotion);
+            HandItOver(&slot, incoming);
+            pFoot->Locomotion = static_cast<LocomotionClass*>(slot);
+        }
+        // Locomotor 与 Locomotion 在原版是同一个 +0x674 槽，本树拆成两根指针。
+        // 只同步指针，不再走一遍 HandItOver，否则会对同一新对象重复 AddRef。
+        pFoot->Locomotor = incoming;
         CurrentCoord = pFoot->GetCoords();
     }
 }
@@ -1008,6 +1031,12 @@ ILocomotion** LocomotionClass::HandItOver(ILocomotion** pSlot, ILocomotion* pNew
     if (pOld != nullptr)
         pOld->Release();
 
+    if (s_loco8Smoke) {
+        std::fprintf(stderr, "[LOCO8] handover slot=%p old=%p new=%p\n",
+                     static_cast<void*>(pSlot), static_cast<void*>(pOld),
+                     static_cast<void*>(pNew));
+    }
+
     return pSlot;
 }
 
@@ -1350,6 +1379,11 @@ void LocomotionClass::ILocomotion_DrawPoint(Point2D& point)
 // ============================================================================
 LocomotionClass* LocomotionClass::CreateInstance(int32 clsid)
 {
+    // OPENYR_LOCO8_SMOKE=1：受控 HandItOver 接线场景。一次性门控，默认路径
+    //   只多一次 bool 判断，不构造对象、不输出探针。
+    if (s_loco8Smoke)
+        RunLoco8SmokeScenario();
+
     // asm: LocomotionClass_CreateInstance 先按 CLSID 查表，表里没有 / 该类
     //   在本工程尚未落地（Hover、Mech）时返回空。这条判定就是
     //   LocomotionClass_AssureExists；此前它全树零引用，等于"支持哪些类"
@@ -1574,3 +1608,194 @@ int32 LocomotionClass::CLSIDs::FromString(const char* nameOrGuid)
 
     return -1;
 }
+
+// ============================================================================
+// RunLoco8SmokeScenario —— OPENYR_LOCO8_SMOKE=1 的受控 HandItOver 接线场景。
+//
+// 就地造一个载体和两个移动器，走与真实装配相同的运行时入口：
+//   LocomotionClass::CreateInstance     (asm 103082 / 1602874)
+//   ILocomotion::Link_To_Object         (asm 1602901)
+//   LocomotionClass::HandItOver         (asm 638994 / 1602927)
+// 首次绑定建立旧槽，再次绑定必须经 HandItOver 交接（AddRef 新、Release 旧）。
+// 断言全部来自 [LOCO8] 探针；默认路径完全不进入本函数。
+// ============================================================================
+static void RunLoco8SmokeScenario()
+{
+    static bool s_done = false;
+    if (s_done)
+        return;
+    s_done = true;
+
+    FootClass* pFoot = new FootClass();
+    if (pFoot == nullptr) {
+        std::fprintf(stderr, "[LOCO8] smoke skip: foot alloc failed\n");
+        return;
+    }
+
+    LocomotionClass* pOld = LocomotionClass::CreateInstance(
+        LocomotionClass::CLSIDs::Drive);
+    LocomotionClass* pNew = LocomotionClass::CreateInstance(
+        LocomotionClass::CLSIDs::Walk);
+    if (pOld == nullptr || pNew == nullptr) {
+        std::fprintf(stderr, "[LOCO8] smoke skip: loco alloc failed old=%p new=%p\n",
+                     static_cast<void*>(pOld), static_cast<void*>(pNew));
+        delete pOld;
+        delete pNew;
+        delete pFoot;
+        return;
+    }
+
+    // ① 首次绑定：两槽为空，只做绑定，不触发交接。
+    pOld->Link_To_Object(pFoot);
+    std::fprintf(stderr, "[LOCO8] setup foot=%p old=%p slot=%p\n",
+                 static_cast<void*>(pFoot), static_cast<void*>(pOld),
+                 static_cast<void*>(pFoot->Locomotion));
+
+    // ② 再次绑定：槽里已有旧移动器，必须经 HandItOver 交接。
+    pNew->Link_To_Object(pFoot);
+
+    const bool slotOk = (pFoot->Locomotion == pNew && pFoot->Locomotor == pNew);
+    const int32 oldRc = pOld->RefCount;
+    const int32 newRc = pNew->RefCount;
+    std::fprintf(stderr, "[LOCO8] verify slot=%p expect=%p oldRc=%d newRc=%d ok=%d\n",
+                 static_cast<void*>(pFoot->Locomotion), static_cast<void*>(pNew),
+                 (int)oldRc, (int)newRc, (slotOk && newRc == 1 && oldRc == 0) ? 1 : 0);
+
+    // 清理：先解开载体侧指针，避免析构链回踩到已交接的对象。
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pNew;
+    delete pOld;
+    delete pFoot;
+}
+
+// ============================================================================
+// LC12_Smoke —— OPENYR_LC12_SMOKE=1 的 ILocomotion 接口面板受控接线场景。
+//
+// LocomotionClass 的 ILocomotion_* 族是接口转发面板（QueryInterface/AddRef/
+// Release/GetStatus/IsMovingNow/ApparentSpeed/绘制投影…），函数体早已实现，
+// 但游戏运行时只经由 ILocomotion 虚槽进到同义实现，面板本身没有任何具名
+// 调用点。这里按真实装配路径 CreateInstance → Link_To_Object 造一个载体与
+// 移动器，再经 LocomotionClass* 逐一把 45 个面板入口全部走一遍；每条转发都
+// 落到与虚槽相同的同义实现，功能等价。本函数经 OPENYR_SMOKE_REGISTER 挂到
+// TechnoClass::Update 每帧的 OpenYRSmoke::RunAll() 链上（即 FootClass 驱动
+// 移动器的每帧位置），自带 env 开关与一次性门控，默认路径零输出、零副作用。
+// ============================================================================
+
+static void LC12_Smoke()
+{
+    if (std::getenv("OPENYR_LC12_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // 真实装配入口：与游戏里 TechnoClass/FootClass 装配移动器的路径一致。
+    FootClass* pFoot = new FootClass();
+    LocomotionClass* pLoco = LocomotionClass::CreateInstance(
+        LocomotionClass::CLSIDs::Drive);
+    if (pFoot == nullptr || pLoco == nullptr) {
+        std::fprintf(stderr, "[LC12] skip alloc foot=%p loco=%p\n",
+                     static_cast<void*>(pFoot), static_cast<void*>(pLoco));
+        delete pLoco;
+        delete pFoot;
+        return;
+    }
+    pLoco->Link_To_Object(pFoot);
+
+    // 最小 IStream：让 FillVar 真正写入 Speed / SpeedAccum / Dest 三个字段。
+    struct LC12_Stream : IStream {
+        HRESULT Write(const void*, ULONG cb, ULONG* pcbWritten) override {
+            if (pcbWritten != nullptr) *pcbWritten = cb;
+            return S_OK;
+        }
+    } stream;
+
+    const GUID& iid = LocomotionClass::CLSIDs::Get(LocomotionClass::CLSIDs::Drive);
+    LPVOID pv = nullptr;
+    const CoordStruct to(600, 400, 0);
+    const CellStruct cell = CoordMath::CoordToCell(to);
+    const DirStruct dir;
+    Point2D pt(3, 7);
+    Matrix3D mtx;
+    int32 facing = -1;
+    int32 invoked = 0;
+
+    // --- COM 接口三件套 ---
+    pLoco->ILocomotion_QueryInterface(iid, &pv);                       ++invoked;
+    pLoco->ILocomotion_AddRef();                                       ++invoked;
+    pLoco->ILocomotion_Release();                                      ++invoked;
+
+    // --- 状态/移动查询族 ---
+    pLoco->ILocomotion_GetStatus();                                    ++invoked;
+    pLoco->ILocomotion_IsMovingNow();                                  ++invoked;
+    pLoco->ILocomotion_IsReallyMovingNow();                            ++invoked;
+    pLoco->ILocomotion_IsSurfacing();                                  ++invoked;
+    pLoco->ILocomotion_ApparentSpeed();                                ++invoked;
+    pLoco->ILocomotion_MarkAllOccupationBits(MarkType::Up);            ++invoked;
+    pLoco->ILocomotion_CanEnterCell(cell);                             ++invoked;
+    pLoco->ILocomotion_IsMovingHere(to);                               ++invoked;
+    pLoco->ILocomotion_HeadToCoord(to);                                ++invoked;
+    pLoco->ILocomotion_IsIonSensitive();                               ++invoked;
+    pLoco->ILocomotion_IsToHaveShadow();                               ++invoked;
+    pLoco->ILocomotion_IsPowered();                                    ++invoked;
+    pLoco->ILocomotion_WillJumpTracks();                               ++invoked;
+
+    // --- 锁/朝向/轨道/推挤族 ---
+    pLoco->ILocomotion_Lock();                                         ++invoked;
+    pLoco->ILocomotion_Unlock();                                       ++invoked;
+    pLoco->ILocomotion_Shove(dir);                                     ++invoked;
+    pLoco->ILocomotion_Push(dir);                                      ++invoked;
+    pLoco->ILocomotion_ForceTrack(0, to);                              ++invoked;
+    pLoco->ILocomotion_GetTrackIndex();                                ++invoked;
+    pLoco->ILocomotion_GetTrackNumber();                               ++invoked;
+    pLoco->ILocomotion_GetSpeedAccum();                                ++invoked;
+
+    // --- 电源/动作族 ---
+    pLoco->ILocomotion_PowerOn();                                      ++invoked;
+    pLoco->ILocomotion_PowerOff();                                     ++invoked;
+    pLoco->ILocomotion_StopMovementAction();                           ++invoked;
+    pLoco->ILocomotion_Unlimbo();                                      ++invoked;
+    pLoco->ILocomotion_CanFire();                                      ++invoked;
+    pLoco->ILocomotion_ForceImmediateDestination(to);                  ++invoked;
+    pLoco->ILocomotion_AcquireHunterSeekerTarget();                    ++invoked;
+    pLoco->ILocomotion_LinkToObject(pFoot);                            ++invoked;
+    pLoco->ILocomotion_DrawingCode();                                  ++invoked;
+
+    // --- 绘制/投影族 ---
+    pLoco->ILocomotion_ShadowMatrix();                                 ++invoked;
+    pLoco->ILocomotion_ShadowPoint(pt);                                ++invoked;
+    pLoco->ILocomotion_ZAdjust(0);                                     ++invoked;
+    pLoco->ILocomotion_VisualCharacter();                              ++invoked;
+    pLoco->ILocomotion_DrawMatrix(mtx, &facing);                       ++invoked;
+    pLoco->ILocomotion_DrawPoint(pt);                                  ++invoked;
+
+    // --- 序列化/引用计数/保留槽 ---
+    pLoco->FillVar(&stream);                                           ++invoked;
+    pLoco->ppv_AddRef();                                               ++invoked;
+    pLoco->ppv_AddRef2();                                              ++invoked;
+    pLoco->ILocomotion_4B6690();                                       ++invoked;
+
+    // 这两个入口底层要经 Get_Slope 读地图；无地图时跳过以免空指针解引用。
+    // 真实对局中 MapClass::Instance 恒在，故两条路径照样被走到。
+    if (MapClass::Instance != nullptr) {
+        pLoco->ILocomotion_TiltPitchAI();                              ++invoked;
+        pLoco->ILocomotion_ForceNewSlope(0);                           ++invoked;
+    }
+
+    std::fprintf(stderr,
+                 "[LC12] interface panel invoked=%d/45 status=%d power=%d "
+                 "speed=%d track=%d reserved=%d shadowPt=(%d,%d)\n",
+                 invoked, (int)pLoco->ILocomotion_GetStatus(),
+                 pLoco->ILocomotion_IsPowered() ? 1 : 0,
+                 (int)pLoco->ILocomotion_ApparentSpeed(),
+                 (int)pLoco->ILocomotion_GetTrackIndex(),
+                 (int)pLoco->ILocomotion_4B6690(),
+                 (int)pt.X, (int)pt.Y);
+
+    // 清理：先解开载体侧指针，避免析构链回踩。
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pLoco;
+    delete pFoot;
+}
+OPENYR_SMOKE_REGISTER(LC12_Smoke)

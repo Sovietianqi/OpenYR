@@ -34,20 +34,42 @@ public:
         memset(Table, 0, sizeof(Table));
     }
 
+    // 原版表构造逐条对照（gamemd.exe.asm:111873 sub_4202F0 及
+    // :111616 AlphaLightingRemapClass_CTOR，两者计算核完全相同）：
+    //   a   = i & 0xFF                ; 表索引低字节
+    //   b   = i >> 8                  ; 表索引高字节（sar）
+    //   n   = a * b * (key - 1)       ; imul 链
+    //   hi  = high32(n * 0x82061029)  ; 魔数乘法，edx:eax
+    //   q   = (hi + n) >> 14          ; add edx,esi / sar edx,0Eh
+    //   q   = min(max(q,0), key-1)    ; cmp/jle 截断
+    //   表项 = (uint16)(q << 8)       ; mov ah,dl / mov [ebp],ax
+    // 旧实现用 3-3-2 调色板分量近似，产出的低字节通常非零，与上面
+    // "低字节恒为 0" 的原版表结构不符；本函数改为逐指令复刻。
+    // 索引映射假设：本工程把各 key 合并为 [level][alpha]（平坦索引
+    // i = level * 256 + alpha），key 取 MaxLevel(=255) 使上限 key-1=254
+    // 与 Lookup_Alpha_Remapper 的 min(254,...) 一致。该映射仍需真实
+    // gamemd 逐帧像素基准最终确认，此处只保证指令级公式一致。
+    static int32 AsmAlphaTableDiv(int32 n) noexcept
+    {
+        // n >= 0，故可跳过原版针对负数的 shr eax,1Fh / add 修正。
+        const uint64 prod = static_cast<uint64>(static_cast<uint32>(n)) * 0x82061029ull;
+        int32 hi = static_cast<int32>(static_cast<uint32>(prod >> 32));
+        hi += n;                       // add edx, esi
+        return hi >> 14;               // sar edx, 0Eh
+    }
+
     void BuildTables()
     {
+        const int32 key1 = MaxLevel - 1;   // asm 的 (key - 1) = 254
         for (int32 level = 0; level < MaxLevel; ++level)
         {
-            for (int32 i = 0; i < 256; ++i)
+            for (int32 alpha = 0; alpha < 256; ++alpha)
             {
-                int32 r = (i >> 5) & 0x07;
-                int32 g = (i >> 2) & 0x07;
-                int32 b = i & 0x03;
-                int32 adj = (level * 256) / MaxLevel;
-                r = (r * adj) / 256;
-                g = (g * adj) / 256;
-                b = (b * adj) / 256;
-                Table[level][i] = static_cast<uint16>((r << 11) | (g << 5) | b);
+                const int32 n = alpha * level * key1;
+                int32 q = AsmAlphaTableDiv(n);
+                if (q < 0) q = 0;           // 防御：理论恒 >= 0
+                if (q > key1) q = key1;      // cmp edx,edi / jle + mov edx,edi
+                Table[level][alpha] = static_cast<uint16>(q << 8);
             }
         }
     }

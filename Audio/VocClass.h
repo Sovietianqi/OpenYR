@@ -343,6 +343,16 @@ public:
     static VocInstance* PlayIndexAtPos(int32 index, const CoordStruct* pPos,
                                        int32 argument = 0);
 
+    // 原版超武播报的全局音效入口（asm: VocClass_PlayGlobal）。全局音不带世界
+    // 坐标，内部转调 Sound_Effect(index, nullptr, nullptr)。请求侧的计数与
+    // 参数即使后端静音也可观测，供受控 smoke 断言"播放被请求"。
+    static void  PlayGlobal(int32 index, int32 priority, float volume);
+    static int32 GetPlayGlobalRequestCount();
+    static int32 GetLastPlayGlobalIndex();
+    static int32 GetLastPlayGlobalPriority();
+    static float GetLastPlayGlobalVolume();
+    static void  ResetPlayGlobalRequests();
+
     // -------------------------------------------------------------------
     // AudioBufferNewest —— 静态音效实例链表（asm 全局 dword_B1D3A8/AC 为
     // 当前条数与历史峰值）。这些入口只操作链表本身，不触碰声卡后端。
@@ -416,6 +426,14 @@ public:
     static void  Set_Sound_Effect_Enabled(bool on);
     static void* Sound_Effect(int32 index, const CoordStruct* pPos,
                               VocSoundAnchor* pAnchor);
+
+    // Sound_Effect 请求侧探针：即使后端静音也记录入口参数，供受控 smoke
+    // 断言"倒计时结束音效确实被请求到真实接口"。不参与 CRC。
+    static int32 GetSoundEffectRequestCount();
+    static int32 GetLastSoundEffectIndex();
+    static bool  GetLastSoundEffectHasPos();
+    static CoordStruct GetLastSoundEffectPos();
+    static void  ResetSoundEffectRequests();
 
     // -------------------------------------------------------------------
     // Sound definition list

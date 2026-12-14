@@ -7,6 +7,7 @@
 #include <Houses/HouseClass.h>
 #include <Core/Memory.h>
 #include <Core/Macros.h>
+#include <Objects/LineTrailClass.h>   // wp22: UseLineTrail 尾迹的建表/拆表
 #include <Game/Game.h>
 #include <Game/Externs.h>
 #include <Helpers/AsmMath.h>
@@ -407,6 +408,9 @@ bool ObjectClass::Limbo()
     if (IsInLimbo)
         return false;
 
+    // asm: 离场时把 +0xA8 的尾迹一并摘除。
+    DetachLineTrail(this);
+
     // asm: 被摘下前先取消选中——被摘出地图的对象不应继续留在选择圈里。
     if (IsSelected)
         Deselect();
@@ -472,8 +476,16 @@ bool ObjectClass::Unlimbo()
         return false;
     }
 
-    // asm: 尾部还会据类型上的 UseLineTrail 建一条 LineTrailClass 尾迹并挂到
-    //   +0xA8。本项目 TechnoType 未登记该字段，尾迹由渲染层负责，故略。
+    // asm: 尾部据类型的 UseLineTrail 建一条 LineTrailClass 尾迹并挂到 +0xA8。
+    //   本树用全局尾迹表承载同一状态；衰减步长来自 artmd.ini 的
+    //   LineTrailColorDecrement，经 SetDecrement 按机器档位换算。
+    {
+        const ObjectTypeClass* pType = GetType();
+        if (pType != nullptr && pType->UseLineTrail) {
+            AttachLineTrail(this, pType->LineTrailColorDecrement,
+                            pType->LineTrailColor, Location);
+        }
+    }
 
     // asm: L1049805-1049806 —— 落位成功后把 this 登记进 vec_Logics。
     //   原版在 Session 为 0/5 时直接 Add，其余会话下先做一次 FindIndex

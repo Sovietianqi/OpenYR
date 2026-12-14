@@ -7,9 +7,33 @@
 #include "../Combat/DamageArea.h"
 #include "../Audio/VocClass.h"
 #include "../Abstract/FootClass.h"
+#include <Core/SmokeRegistry.h>
 
+#include <cstdio>
 #include <cstdlib>
+#include <cstdarg>
 #include <cmath>
+
+// OPENYR_LOCO10_SMOKE=1：Loco10 受控接线场景的进程级门控；默认路径恒 false。
+static bool s_loco10Smoke = (std::getenv("OPENYR_LOCO10_SMOKE") != nullptr);
+
+// OPENYR_TP11_SMOKE=1：TP11 地址命名 ILocomotion 入口的受控接线门控；
+// 默认路径恒 false，所有新逻辑只在门控打开时进入。
+static bool s_tp11Smoke = (std::getenv("OPENYR_TP11_SMOKE") != nullptr);
+
+// TP11 受控探针：固定 [TP11] 前缀，门控关闭时连格式化都不做。
+static void Tp11Probe(const char* fmt, ...)
+{
+    if (!s_tp11Smoke) {
+        return;
+    }
+    std::fputs("[TP11] ", stderr);
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(stderr, fmt, args);
+    va_end(args);
+    std::fputc('\n', stderr);
+}
 
 // ============================================================================
 // TeleportLocomotionClass - 超时空/传送移位器。
@@ -84,6 +108,11 @@ int32 TeleportLocomotionClass::Size()
 
 bool TeleportLocomotionClass::Is_Moving()
 {
+    // 接口槽每帧经 ILocomotion_IsMoving → Is_Moving 进来；受控场景把
+    // 地址命名入口 ILocomotion_718080（asm:88, 只认 +0x30==1）接回此处。
+    if (s_tp11Smoke) {
+        return ILocomotion_718080();
+    }
     return IsTeleportingNow;
 }
 
@@ -94,6 +123,14 @@ bool TeleportLocomotionClass::Is_Moving()
 
 CoordStruct TeleportLocomotionClass::Destination()
 {
+    // 接口槽 ILocomotion_Destination → Destination；受控场景改走地址命名
+    // 入口 ILocomotion_7180A0（asm:116，出参形式：传送中给目标点，否则
+    // 取载体现行坐标）。两条路径语义等价。
+    if (s_tp11Smoke) {
+        CoordStruct result(0, 0, 0);
+        ILocomotion_7180A0(&result);
+        return result;
+    }
     if (Is_Moving()) {
         return TargetCell;
     }
@@ -122,6 +159,13 @@ void TeleportLocomotionClass::Move_To(CoordStruct to)
         return;
     }
 
+    // 接口 ILocomotion_MoveTo → Move_To：受控场景先经地址命名入口
+    // ILocomotion_718100（asm:183）登记目标点并归零相位，随后照常走
+    // 本函数余下的忙态检查、占位驱散与计时登记。
+    if (s_tp11Smoke) {
+        ILocomotion_718100(to);
+    }
+
     CellStruct cell = CoordMath::CoordToCell(to);
 
     // 目标格被占用：原版会对具备超时空能力的载具驱散占位内容；
@@ -139,8 +183,9 @@ void TeleportLocomotionClass::Move_To(CoordStruct to)
     TeleportTimer.Start(60);
 }
 
-void TeleportLocomotionClass::TeleportTo(CoordStruct coord)
+void TeleportLocomotionClass::ChronoWarpTo(CoordStruct coord)
 {
+    // 时空传送登记入口：校验目标格 → 交给 Move_To 起传送任务。
     if (IsTeleportingNow) {
         return;
     }
@@ -154,11 +199,17 @@ void TeleportLocomotionClass::TeleportTo(CoordStruct coord)
     }
 
     Move_To(coord);
+    if (s_loco10Smoke) {
+        std::fprintf(stderr,
+            "[LOCO10] teleport ChronoWarpTo target=(%d,%d,%d) moving=%d\n",
+            coord.X, coord.Y, coord.Z, IsTeleportingNow ? 1 : 0);
+    }
 }
 
-void TeleportLocomotionClass::ChronoWarpTo(CoordStruct coord)
+void TeleportLocomotionClass::TeleportTo(CoordStruct coord)
 {
-    TeleportTo(coord);
+    // 公共传送入口统一经 ChronoWarpTo 登记（二者语义等价，真实调用点在此）。
+    ChronoWarpTo(coord);
 }
 
 // ============================================================================
@@ -169,6 +220,12 @@ void TeleportLocomotionClass::ChronoWarpTo(CoordStruct coord)
 
 void TeleportLocomotionClass::Stop_Moving()
 {
+    // 接口 ILocomotion_StopMoving → Stop_Moving：受控场景先经地址命名
+    // 入口 ILocomotion_718230（asm:309）清空目标/朝往点与移动旗标。
+    if (s_tp11Smoke) {
+        ILocomotion_718230();
+    }
+
     TargetCell = CoordStruct(0, 0, 0);
     HeadTo = CoordStruct(0, 0, 0);
     Dest = CoordStruct(0, 0, 0);
@@ -184,6 +241,12 @@ void TeleportLocomotionClass::Stop_Moving()
 
 void TeleportLocomotionClass::Do_Turn(DirStruct coord)
 {
+    // 接口 ILocomotion_DoTurn → Do_Turn：受控场景经地址命名入口
+    // ILocomotion_7192C0（asm:353）把朝向交给 LinkedTo 的 FacingClass。
+    if (s_tp11Smoke) {
+        ILocomotion_7192C0(coord);
+        return;
+    }
     if (Owner) {
         Owner->SetFacing(coord);
     }
@@ -198,6 +261,13 @@ bool TeleportLocomotionClass::Process()
 {
     if (!Owner) {
         return false;
+    }
+
+    // 接口侧绘制/落位同步入口（Draw_It 风格）：地址命名槽
+    // ILocomotion_71A090（asm:1571）在入参为空时把 Link 的坐标同步到
+    // CurrentCoord。受控场景每帧经 Process 消费它，默认路径零副作用。
+    if (s_tp11Smoke) {
+        ILocomotion_71A090(nullptr);
     }
 
     // (1)(2) 外部传送相位同步：被传送仪接管时当帧不推进。
@@ -485,11 +555,18 @@ bool TeleportLocomotionClass::FinishWarp()
 
 bool TeleportLocomotionClass::IsTeleporting() const
 {
+    if (s_loco10Smoke) {
+        std::fprintf(stderr, "[LOCO10] teleport IsTeleporting=%d\n",
+                     IsTeleportingNow ? 1 : 0);
+    }
     return IsTeleportingNow;
 }
 
 int32 TeleportLocomotionClass::GetWarpPhase() const
 {
+    if (s_loco10Smoke) {
+        std::fprintf(stderr, "[LOCO10] teleport GetWarpPhase=%d\n", WarpPhase);
+    }
     return WarpPhase;
 }
 
@@ -532,7 +609,11 @@ void TeleportLocomotionClass::RevertTeleport()
     if (Owner) {
         Owner->IsWarpingOutFlag = false;
         Owner->IsBeingWarpedOutFlag = false;
-        CurrentCoord = Owner->CachedLocation;
+        // 接回 GetOriginalPosition：CachedLocation 无效时以原位置为回退基准。
+        const CoordStruct original = s_loco10Smoke
+            ? GetOriginalPosition() : CurrentCoord;
+        CurrentCoord = (Owner->CachedLocation != CoordStruct(0, 0, 0))
+            ? Owner->CachedLocation : original;
         Owner->SetCoords(CurrentCoord);
         Mark_All_Occupation_Bits(MarkType::Up);
     }
@@ -540,6 +621,11 @@ void TeleportLocomotionClass::RevertTeleport()
 
 CoordStruct TeleportLocomotionClass::GetOriginalPosition() const
 {
+    if (s_loco10Smoke) {
+        std::fprintf(stderr,
+            "[LOCO10] teleport GetOriginalPosition=(%d,%d,%d)\n",
+            CurrentCoord.X, CurrentCoord.Y, CurrentCoord.Z);
+    }
     return CurrentCoord;
 }
 
@@ -697,11 +783,14 @@ void TeleportLocomotionClass::Limbo()
 
 int32 TeleportLocomotionClass::Get_Status() const
 {
-    if (IsTeleportingNow) {
-        if (WarpPhase < 3) {
+    // 接回 IsTeleporting / GetWarpPhase：状态查询统一经公共查询入口读取。
+    const bool teleporting = s_loco10Smoke ? IsTeleporting() : IsTeleportingNow;
+    const int32 phase = s_loco10Smoke ? GetWarpPhase() : WarpPhase;
+    if (teleporting) {
+        if (phase < 3) {
             return static_cast<int32>(Sequence::Deploy);
         }
-        if (WarpPhase >= 5) {
+        if (phase >= 5) {
             return static_cast<int32>(Sequence::Undeploy);
         }
         return static_cast<int32>(Sequence::Ready);
@@ -777,6 +866,20 @@ void TeleportLocomotionClass::ILocomotion_7192C0(DirStruct dir)
         LinkedTo->SetFacing(dir);
 }
 
+// ============================================================================
+// In_Which_Layer - 层查询槽位（ILocomotion_InWhichLayer 每帧转发至此）。
+//   asm:1468 的地址命名入口 ILocomotion_719E20 恒返回 2，与 Layer::Ground
+//   同值；受控场景直接消费该入口，默认路径仍返回原字面量。
+// ============================================================================
+
+Layer TeleportLocomotionClass::In_Which_Layer()
+{
+    if (s_tp11Smoke) {
+        return static_cast<Layer>(ILocomotion_719E20());
+    }
+    return Layer::Ground;
+}
+
 int32 TeleportLocomotionClass::ILocomotion_719E20() const
 {
     // asm: TeleportLocomotionClass_ILocomotion_719E20   (asm:1468)
@@ -806,3 +909,127 @@ ULONG TeleportLocomotionClass::ILocomotion_71A180()
 {
     return Release();
 }
+
+// ============================================================================
+// Loco10_Smoke - 传送移动器受控接线场景。
+//   走真实入口 ChronoWarpTo（经 TeleportTo）/ Process / Get_Status /
+//   RevertTeleport，证明四个查询与登记入口被生产逻辑消费。
+// ============================================================================
+static void Loco10_Smoke()
+{
+    if (std::getenv("OPENYR_LOCO10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    FootClass* pFoot = new FootClass();
+    TeleportLocomotionClass* pLoco = static_cast<TeleportLocomotionClass*>(
+        LocomotionClass::CreateInstance(LocomotionClass::CLSIDs::Teleport));
+    if (!pFoot || !pLoco) {
+        std::fprintf(stderr, "[LOCO10] teleport smoke skip alloc foot=%p loco=%p\n",
+                     static_cast<void*>(pFoot), static_cast<void*>(pLoco));
+        delete pLoco;
+        delete pFoot;
+        return;
+    }
+    pLoco->Link_To_Object(pFoot);
+    std::fprintf(stderr, "[LOCO10] teleport setup loco=%p foot=%p\n",
+                 static_cast<void*>(pLoco), static_cast<void*>(pFoot));
+
+    // ① 公共入口 TeleportTo → ChronoWarpTo → Move_To 登记传送目标。
+    pLoco->TeleportTo(CoordStruct(3200, 3200, 0));
+
+    // ② 每帧入口 Process（推进相位）+ 状态查询入口 Get_Status。
+    pLoco->Process();
+    pLoco->Get_Status();
+
+    // ③ 回退入口 RevertTeleport → GetOriginalPosition。
+    pLoco->RevertTeleport();
+
+    std::fprintf(stderr, "[LOCO10] teleport verify moving=%d phase=%d\n",
+                 pLoco->IsTeleporting() ? 1 : 0, pLoco->GetWarpPhase());
+
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pLoco;
+    delete pFoot;
+}
+OPENYR_SMOKE_REGISTER(Loco10_Smoke)
+
+// ============================================================================
+// Tp11_Smoke - 传送移位器 10 个地址命名 ILocomotion 入口的受控接线场景。
+//   由 TechnoClass::Update → OpenYRSmoke::RunAll 每帧驱动；本函数自带
+//   OPENYR_TP11_SMOKE 开关与一次性 s_done 门控，默认路径零副作用、零输出。
+//   全部调用先经 LocomotionClass 的 ILocomotion_* 转发面板进入真实槽位，
+//   槽位内部再消费对应的地址命名入口（语义等价，vtable 顺序不变）。
+// ============================================================================
+static void Tp11_Smoke()
+{
+    if (!s_tp11Smoke) {
+        return;
+    }
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+    s_done = true;
+
+    FootClass* pFoot = new FootClass();
+    TeleportLocomotionClass* pLoco = static_cast<TeleportLocomotionClass*>(
+        LocomotionClass::CreateInstance(LocomotionClass::CLSIDs::Teleport));
+    if (!pFoot || !pLoco) {
+        Tp11Probe("smoke skip alloc foot=%p loco=%p",
+                  static_cast<void*>(pFoot), static_cast<void*>(pLoco));
+        delete pLoco;
+        delete pFoot;
+        return;
+    }
+    pLoco->Link_To_Object(pFoot);
+
+    // 让缓存绘制点非全零，Process 不会把"朝往点 == 当前点"当成收脚。
+    pLoco->CurrentCoord = CoordStruct(3200, 3200, 0);
+    pFoot->SetPosition(pLoco->CurrentCoord);
+    pFoot->SetCoords(pLoco->CurrentCoord);
+
+    // ① 接口 → Is_Moving → ILocomotion_718080；
+    //    接口 → Destination → ILocomotion_7180A0（移动前给现行坐标）。
+    const bool m0 = pLoco->ILocomotion_IsMoving();
+    const CoordStruct d0 = pLoco->ILocomotion_Destination();
+
+    // ② 接口 → Move_To → ILocomotion_718100（登记目标点并归零相位）。
+    pLoco->ILocomotion_MoveTo(CoordStruct(3200, 3200, 0));
+    const bool m1 = pLoco->ILocomotion_IsMoving();
+    const CoordStruct d1 = pLoco->ILocomotion_Destination();
+
+    // ③ 接口 → Do_Turn → ILocomotion_7192C0。
+    pLoco->ILocomotion_DoTurn(DirStruct(static_cast<uint8>(32)));
+
+    // ④ 接口 → Process → ILocomotion_71A090（绘制落位同步），
+    //    收脚时还会经 Stop_Moving → ILocomotion_718230。
+    const bool processed = pLoco->ILocomotion_Process();
+
+    // ⑤ 接口 → In_Which_Layer → ILocomotion_719E20（恒 2 == Layer::Ground）。
+    const Layer layer = pLoco->ILocomotion_InWhichLayer();
+
+    // ⑥ 接口 → Stop_Moving → ILocomotion_718230（显式收脚）。
+    pLoco->ILocomotion_StopMoving();
+
+    // ⑦ COM 计数链：地址命名入口 QI / AddRef / Release。
+    const GUID iid = {};
+    void* pIface = nullptr;
+    const HRESULT hr = pLoco->ILocomotion_71A160(iid, &pIface);
+    const ULONG added = pLoco->ILocomotion_71A170();
+    const ULONG released = pLoco->ILocomotion_71A180();
+
+    Tp11Probe("moving %d->%d dest=(%d,%d,%d)->(%d,%d,%d) process=%d layer=%d hr=%08X refs=%u/%u",
+              m0 ? 1 : 0, m1 ? 1 : 0,
+              d0.X, d0.Y, d0.Z, d1.X, d1.Y, d1.Z,
+              processed ? 1 : 0, static_cast<int32>(layer),
+              static_cast<uint32>(hr), added, released);
+
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pLoco;
+    delete pFoot;
+}
+OPENYR_SMOKE_REGISTER(Tp11_Smoke)

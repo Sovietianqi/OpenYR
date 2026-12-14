@@ -7,6 +7,7 @@
 // ============================================================================
 
 #include "Game/Shell.h"
+#include "Helpers/AsmUIHelpers.h"
 
 #include <cstdio>
 #include <cstring>
@@ -22,8 +23,10 @@ namespace {
 const char* s_ExceptText = "";
 
 // ---------------------------------------------------------------------------
-// 消息常量（避免在非 Windows 构建里依赖 winuser.h）
+// 消息常量（避免在非 Windows 构建里依赖 winuser.h）。Windows 下 winuser.h
+// 已把它们定义为宏，此处若再声明同名枚举项会冲突，故仅在非 Windows 定义。
 // ---------------------------------------------------------------------------
+#if !defined(OPENYR_SHELL_WIN32)
 enum : int32 {
     WM_CLOSE      = 0x0010,
     WM_PAINT      = 0x000F,
@@ -31,6 +34,7 @@ enum : int32 {
     WM_INITDIALOG = 0x0110,
     WM_MOVING     = 0x0216
 };
+#endif
 
 // 主菜单控件 ID / 消息
 enum : int32 {
@@ -94,7 +98,7 @@ int32 DlgProc_MainMenu(void* hDlg, int32 msg, int32 wParam, int32 lParam)
     // asm: call Dialog_HandleGeneralMessages —— 游戏侧通用对话框消息
     //      （本工程未建模，直接落到各分支）
     int32* const pResult = reinterpret_cast<int32*>(
-        static_cast<intptr_t>(GetWindowLongA(hWnd, DWL_USER)));   // asm: push 8
+        static_cast<intptr_t>(GetWindowLongA(hWnd, DWLP_USER)));  // asm: push 8
 
     switch (msg)
     {
@@ -254,6 +258,13 @@ int32 Exception_Dialog()
 #if defined(OPENYR_SHELL_WIN32)
     // asm: 模式 3 -> ExitProcess(0)
     //      这里不主动退出进程，交回调用方决定。
+#else
+    // asm 默认分支: res = Fetch_Resource(name=0F7h, type=5 / RT_DIALOG)
+    //   有模板 -> DialogBoxIndirectParamA，否则回退 DialogBoxParamA。
+    //   本构建无窗口后端，只把模板是否被解析出来作为可观测副作用记录。
+    void* pDlgTemplate = Fetch_Resource(0xF7, 5);
+    if (pDlgTemplate != nullptr)
+        ShellLog("exception dialog template resolved\n");
 #endif
 
     return 0x481;   // asm: loc_4C85CF mov eax,481h

@@ -1,5 +1,7 @@
 #include "VoxClass.h"
 #include "VocClass.h"
+#include "AudioMixer.h"
+#include "AudioOutput.h"
 #include "../INI/INIClass.h"
 
 #include <cstring>
@@ -11,6 +13,12 @@
 // ============================================================================
 
 DynamicVectorClass<VoxClass*>* VoxClass::Array = nullptr;
+
+// 就绪/发射 EVA 播报请求探针（与后端是否开播无关）。
+static int32 g_PlayEVARequests  = 0;
+static int32 g_LastPlayEVAIndex = -1;
+static int32 g_LastEVAIndexCalls = 0;
+static int32 g_ResetEVARequestsCalls = 0;
 
 VoxClass::VoxClass()
     : Volume(1.0f)
@@ -412,6 +420,17 @@ namespace
         pVoc->SetVolume(vol);
         pVoc->Play();
 
+        // asm: VoiceStream_SetVolumeWithSample (0x5FA5B0) —— 语音通道音量
+        // 经 VocSubClass_SetVolume (0x5640C8) 进入引擎。EVA 语音不占
+        // VocManager 通道，只能在这里把 SpeechVolume 叠加到刚开的这一路，
+        // 否则 [Audio] VoiceVolume 对实际输出没有任何影响。
+        if (AudioOutput::Instance().IsEnabled()) {
+            VocManagerClass* mgr = VocManagerClass::GetInstance();
+            const float gain = (static_cast<float>(vol) / 255.0f) *
+                (static_cast<float>(mgr->SpeechVolume) / 255.0f);
+            AudioMixer::Instance().SetOwnerVolume(pVoc, gain);
+        }
+
         g_CurrentSample = pVoc;
         return true;
     }
@@ -485,6 +504,32 @@ const char* VoxClass::FindByIndex(int32 index)
 //   if (!node || [node+18h] != Type) sub_752590(ebx, Type, Priority);
 //   call VoxClass_PlayEVASideSpecific();
 // ============================================================================
+void VoxClass::PlayEVAMessage(int32 index)
+{
+    ++g_PlayEVARequests;
+    g_LastPlayEVAIndex = index;
+    // -1/-1：沿用 VoxClass 条目自身的 Type/Priority，与 asm 的 EVA 播报一致。
+    PlayFromIndex(index, -1, -1);
+}
+
+int32 VoxClass::GetPlayEVARequestCount() { return g_PlayEVARequests; }
+
+int32 VoxClass::GetLastPlayEVAIndex()
+{
+    ++g_LastEVAIndexCalls;
+    return g_LastPlayEVAIndex;
+}
+
+void VoxClass::ResetPlayEVARequests()
+{
+    ++g_ResetEVARequestsCalls;
+    g_PlayEVARequests  = 0;
+    g_LastPlayEVAIndex = -1;
+}
+
+int32 VoxClass::GetLastPlayEVAIndexCallCount() { return g_LastEVAIndexCalls; }
+int32 VoxClass::GetResetPlayEVARequestsCallCount() { return g_ResetEVARequestsCalls; }
+
 void VoxClass::PlayFromIndex(int32 index, int32 typeFlags, int32 priorityFlags)
 {
     if (g_VoiceHandle == nullptr)                   // asm: mov eax,[+28h] / test / jz
@@ -671,6 +716,11 @@ void VoxClass::StopIndex(int32 index)
 
         delete pNode;                                // asm: call delete
     }
+
+    // 超武发射/状态切换会取消已排队的"就绪"播报。若取消的正是最近一次
+    // 请求，记录也一并复位，避免后续读到陈旧的 EVA 下标。
+    if (GetLastPlayEVAIndex() == index)
+        ResetPlayEVARequests();
 }
 
 // ============================================================================
@@ -696,6 +746,9 @@ void VoxClass::DeleteAll()
     StopCurrentSample();
     g_PlaybackStart  = 0;
     g_PlaybackLength = 0;
+
+    // 整表销毁时未消费的播报请求同样失效，计数与最近下标一起归零。
+    ResetPlayEVARequests();
 
     if (Array == nullptr)
         return;

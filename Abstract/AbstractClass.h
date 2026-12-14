@@ -178,3 +178,12 @@ public:
     virtual HRESULT QueryInterface_0();
 
 };
+
+// ============================================================================
+// asm: AbstractDerivationID_GetID (0x40DCD0, int __fastcall(char *className))
+//   在推导类名表上逐项 _strcmpi，命中返回对应的 derivation id，未命中返回 0
+//   (AbstractType::None)。它与 GetClassName(AbstractType) 互为逆映射：原版两
+//   个函数共用同一张 name/id 表，本树直接复用 GetClassName 的表避免二份副本。
+//   唯一调用方是 INIClass_GetFactory（读取 Factory= 类别名后反查 AbstractType）。
+// ============================================================================
+AbstractType AbstractDerivationID_GetID(const char* pClassName);

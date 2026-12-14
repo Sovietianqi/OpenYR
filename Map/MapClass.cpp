@@ -24,9 +24,10 @@
 #include <Special/VeinholeMonsterClass.h>
 #include <Particles/ParticleSystemClass.h>
 #include <Particles/ParticleSystemTypeClass.h>
+#include <Objects/IsometricTileGlobals.h>
 #include <cstdarg>
 #include <cstdio>
-
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -39,7 +40,27 @@ static void WWDebugString(const char* pFormat, ...)
     std::vfprintf(stderr, pFormat, args);
     va_end(args);
 }
-#include <cmath>
+
+// OPENYR_MAP_SMOKE=1：受控地形/寻路链探针门。默认路径只多一次 getenv 判空。
+static bool MapSmokeEnabled()
+{
+    static const bool s_enabled = (std::getenv("OPENYR_MAP_SMOKE") != nullptr);
+    return s_enabled;
+}
+
+// 一次性受控场景执行期间为真；CellClass.cpp 的同名 extern 用它收窄探针，
+// 避免 Find_Path 在后续真实帧里把每个格都打出来。
+bool g_mapSmokeActive = false;
+
+// OPENYR_MAP8_SMOKE=1：wp6 受控道路/桥链探针门。默认路径只多一次 getenv 判空。
+static bool Map8SmokeEnabled()
+{
+    static const bool s_enabled = (std::getenv("OPENYR_MAP8_SMOKE") != nullptr);
+    return s_enabled;
+}
+
+// wp6 一次性场景执行期间为真；CellClass.cpp 的同名 extern 用它收窄 [MAP8] 探针。
+bool g_map8SmokeActive = false;
 
 // ============================================================================
 // MapClass.cpp - Map class implementation
@@ -355,12 +376,13 @@ void MapClass::Init_Waypoints()
 
 void MapClass::Init_Shroud()
 {
-    // Initialize shroud for all cells
-    for (int32 i = 0; i < CellCount; ++i) {
-        if (CellArray) {
-            // Shroud is initialized per-cell in the original game
-        }
-    }
+    // asm: MapClass_Init_CellRevealRelations —— 开局给整图的黑幕快照打基准，
+    //   逐格写 IsUnderShroud / FoggedCells 并清 GapsCoveringCell。
+    //   此前这里只有一个空循环，两份快照从没被初始化过。
+    Init_CellRevealRelations();
+
+    // asm: MapClass_Init_TempCell —— 越界格查询的临时落脚格复位到地图外。
+    Init_TempCell();
 }
 
 bool MapClass::Allocate_Cells(int32 maxX, int32 maxY)
@@ -653,8 +675,252 @@ void MapClass::Remove_Wall(int32 x, int32 y)
 //     * 蔓延只在"这一格已经长满"时才发生，且还要过 TiberiumClass 的
 //       Should_Spread 掷骰，避免一帧把全图铺满矿。
 // ============================================================================
+
+// ----------------------------------------------------------------------------
+// RunMapSmokeScenario —— OPENYR_MAP_SMOKE=1 的受控地形/寻路链路场景。
+//
+// 就地给 4 个真实格子挂上合成瓦片号（桥 / 坡 / 湿 / 绿），再走与实战完全
+// 相同的两个入口：
+//   MapClass::Can_Location_Be_Reached   (asm:781547，桥分支 asm:781667)
+//   MapClass::Find_Path -> MapPathGrid::Passable (asm:842085 / 842091)
+// CellClass::Is_Clear_To_Move 的坡道分支由前者的调用间接触发。
+// 场景只改 TileType / Field_140 / Slope 与若干 tile 序号全局量，返回前逐一
+// 还原，不掷随机源；默认路径完全不进入本函数。
+// ----------------------------------------------------------------------------
+static void RunMapSmokeScenario()
+{
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+    s_done = true;
+
+    MapClass* pMap = MapClass::Instance;
+    if (pMap == nullptr || pMap->CellArray == nullptr
+        || pMap->MapWidth < 8 || pMap->MapHeight < 8) {
+        std::fprintf(stderr, "[MAP] smoke skip: no usable map\n");
+        return;
+    }
+
+    // 合成瓦片号取在真实 theater 瓦片集范围之外，避免撞号。
+    const int32 kWater      = 900;
+    const int32 kBridge     = 920;
+    const int32 kWoodBridge = 940;
+    const int32 kRamp       = 960;
+    const int32 kGreen      = 1010;
+
+    struct OrdinalSlot { int32* slot; int32 original; int32 synthetic; };
+    OrdinalSlot ords[] = {
+        { &tile_WaterSet,        tile_WaterSet,        kWater },
+        { &tile_BridgeSet,       tile_BridgeSet,       kBridge },
+        { &tile_WoodBridgeSet,   tile_WoodBridgeSet,   kWoodBridge },
+        { &tile_RampBase,        tile_RampBase,        kRamp },
+        { &tile_RampSmooth,      tile_RampSmooth,      1000 },
+        { &tile_GreenTile,       tile_GreenTile,       kGreen },
+        { &tile_ClearToGreenLat, tile_ClearToGreenLat, -1 },
+        { &tile_ShorePieces,     tile_ShorePieces,     -1 },
+        { &tile_WaterfallEast,   tile_WaterfallEast,   -1 },
+        { &tile_WaterfallWest,   tile_WaterfallWest,   -1 },
+        { &tile_WaterfallSouth,  tile_WaterfallSouth,  -1 },
+        { &tile_WaterfallNorth,  tile_WaterfallNorth,  -1 },
+    };
+    const size_t ordCount = sizeof(ords) / sizeof(ords[0]);
+    for (size_t i = 0; i < ordCount; ++i) {
+        *ords[i].slot = ords[i].synthetic;
+    }
+
+    CellClass* pBridge = pMap->TryGetCellAt(2, 2);
+    CellClass* pRamp   = pMap->TryGetCellAt(3, 2);
+    CellClass* pWet    = pMap->TryGetCellAt(4, 2);
+    CellClass* pGreen  = pMap->TryGetCellAt(5, 2);
+    if (pBridge == nullptr || pRamp == nullptr
+        || pWet == nullptr || pGreen == nullptr) {
+        std::fprintf(stderr, "[MAP] smoke skip: null cell\n");
+        for (size_t i = 0; i < ordCount; ++i) {
+            *ords[i].slot = ords[i].original;
+        }
+        return;
+    }
+
+    g_mapSmokeActive = true;
+
+    struct CellState {
+        CellClass* cell; int32 tile; uint32 flags; int32 slope; int32 zoneIndex;
+    };
+    CellState states[4] = {
+        { pBridge, pBridge->TileType, pBridge->Field_140, pBridge->Slope, pBridge->ZoneIndex },
+        { pRamp,   pRamp->TileType,   pRamp->Field_140,   pRamp->Slope,   pRamp->ZoneIndex },
+        { pWet,    pWet->TileType,    pWet->Field_140,    pWet->Slope,    pWet->ZoneIndex },
+        { pGreen,  pGreen->TileType,  pGreen->Field_140,  pGreen->Slope,  pGreen->ZoneIndex },
+    };
+
+    pBridge->TileType = kBridge;
+    pBridge->Field_140 |= 0x0100u;      // 桥层标记，让桥分支可达
+    pBridge->ZoneIndex = 0;             // Can_Location_Be_Reached 传的 a5
+    pRamp->TileType = kRamp;
+    pRamp->Slope = 1;                   // 坡道必须有坡度
+    pRamp->ZoneIndex = 0;
+    pWet->TileType = kWater;
+    pGreen->TileType = kGreen;
+
+    // ① 真实可达性入口：桥分支 / 坡道分支持久化到 [MAP] reach 探针。
+    const bool bridgeReach = pMap->Can_Location_Be_Reached(
+        Math::CellToCoord(pBridge->MapCoords), true, 0);
+    const bool rampReach = pMap->Can_Location_Be_Reached(
+        Math::CellToCoord(pRamp->MapCoords), true, 0);
+
+    // ② 真实寻路入口：MapPathGrid::Passable 的湿/绿/坡分类落到探针。
+    Pathfind::Result path;
+    const bool pathFound = pMap->Find_Path(
+        CellStruct(static_cast<int16>(1), static_cast<int16>(2)),
+        CellStruct(static_cast<int16>(6), static_cast<int16>(2)),
+        MovementZone::Infantry, path, -1);
+
+    std::fprintf(stderr,
+                 "[MAP] smoke done bridge=%d wood=%d ramp=%d wet=%d green=%d"
+                 " reachBridge=%d reachRamp=%d path=%d/%d\n",
+                 pBridge->Tile_IsBridge() ? 1 : 0,
+                 pBridge->Tile_IsWoodBridge() ? 1 : 0,
+                 pRamp->Tile_IsRamp() ? 1 : 0,
+                 pWet->Tile_IsWet() ? 1 : 0,
+                 pGreen->Tile_IsGreen() ? 1 : 0,
+                 bridgeReach ? 1 : 0, rampReach ? 1 : 0,
+                 pathFound ? 1 : 0, path.Found ? 1 : 0);
+
+    for (size_t i = 0; i < 4; ++i) {
+        states[i].cell->TileType = states[i].tile;
+        states[i].cell->Field_140 = states[i].flags;
+        states[i].cell->Slope = states[i].slope;
+        states[i].cell->ZoneIndex = states[i].zoneIndex;
+    }
+    for (size_t i = 0; i < ordCount; ++i) {
+        *ords[i].slot = ords[i].original;
+    }
+    g_mapSmokeActive = false;
+}
+
+// ----------------------------------------------------------------------------
+// RunMap8SmokeScenario —— OPENYR_MAP8_SMOKE=1 的 wp6 受控道路/桥链场景。
+//
+// 就地为三个真实格子挂上合成瓦片号，再走与实战完全相同的真实入口：
+//   CellClass::Get_Movement_Cost  (Is_Clear_To_Build / Is_Clear_To_Move 代价源)
+//   MapClass::Can_Location_Be_Reached (asm:781547，桥分支 asm:781667)
+//     -> MapClass::RepairBridge_DirB (proc asm:792894，真实 call asm:620356)
+//     -> MapClass::RepairBridge_DirA (proc asm:786863)
+// 场景只改 TileType / Field_140 / ZoneIndex 与瓦片序号全局量，返回前逐一
+// 还原，不掷任何随机源；默认路径完全不进入本函数。
+// ----------------------------------------------------------------------------
+static void RunMap8SmokeScenario()
+{
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+    s_done = true;
+
+    MapClass* pMap = MapClass::Instance;
+    if (pMap == nullptr || pMap->CellArray == nullptr
+        || pMap->MapWidth < 10 || pMap->MapHeight < 6) {
+        std::fprintf(stderr, "[MAP8] smoke skip: no usable map\n");
+        return;
+    }
+
+    const int32 kBridge = 920;
+    const int32 kPave   = 1060;
+
+    struct OrdinalSlot { int32* slot; int32 original; int32 synthetic; };
+    OrdinalSlot ords[] = {
+        { &tile_BridgeSet,        tile_BridgeSet,        kBridge },
+        { &tile_WoodBridgeSet,    tile_WoodBridgeSet,    -1 },
+        { &tile_PaveTile,         tile_PaveTile,         kPave },
+        { &tile_MiscPaveTile,     tile_MiscPaveTile,     -1 },
+        { &tile_PavedRoads,       tile_PavedRoads,       -1 },
+        { &tile_PavedRoadEnds,    tile_PavedRoadEnds,    -1 },
+        { &tile_Medians,          tile_Medians,          -1 },
+        { &tile_RampBase,         tile_RampBase,         -1 },
+        { &tile_RampSmooth,       tile_RampSmooth,       -1 },
+        { &tile_WaterSet,         tile_WaterSet,         -1 },
+        { &tile_ShorePieces,      tile_ShorePieces,      -1 },
+        { &tile_WaterfallEast,    tile_WaterfallEast,    -1 },
+        { &tile_WaterfallWest,    tile_WaterfallWest,    -1 },
+        { &tile_WaterfallSouth,   tile_WaterfallSouth,   -1 },
+        { &tile_WaterfallNorth,   tile_WaterfallNorth,   -1 },
+        { &tile_ClearToGreenLat,  tile_ClearToGreenLat,  -1 },
+        { &tile_GreenTile,        tile_GreenTile,        -1 },
+    };
+    const size_t ordCount = sizeof(ords) / sizeof(ords[0]);
+    for (size_t i = 0; i < ordCount; ++i) {
+        *ords[i].slot = ords[i].synthetic;
+    }
+
+    CellClass* pPave    = pMap->TryGetCellAt(6, 2);
+    CellClass* pHit     = pMap->TryGetCellAt(7, 2);
+    CellClass* pTrigger = pMap->TryGetCellAt(8, 4);
+    if (pPave == nullptr || pHit == nullptr || pTrigger == nullptr) {
+        std::fprintf(stderr, "[MAP8] smoke skip: null cell\n");
+        for (size_t i = 0; i < ordCount; ++i) {
+            *ords[i].slot = ords[i].original;
+        }
+        return;
+    }
+
+    g_map8SmokeActive = true;
+
+    struct CellState {
+        CellClass* cell; int32 tile; uint32 flags; int32 zoneIndex;
+    };
+    CellState states[3] = {
+        { pPave,    pPave->TileType,    pPave->Field_140,    pPave->ZoneIndex },
+        { pHit,     pHit->TileType,     pHit->Field_140,     pHit->ZoneIndex },
+        { pTrigger, pTrigger->TileType, pTrigger->Field_140, pTrigger->ZoneIndex },
+    };
+
+    pPave->TileType = kPave;
+    pPave->ZoneIndex = 0;
+    pHit->TileType = kBridge;
+    pHit->SetFlag(CellFlags::Bridge, false);   // 未修复的桥面格
+    pTrigger->TileType = kBridge;
+    pTrigger->SetFlag(CellFlags::Bridge, false);
+    pTrigger->ZoneIndex = 0;
+
+    // ① 铺装路面代价：真实 Get_Movement_Cost 入口（铺装格 -> 1）。
+    const int32 paveCost = pPave->Get_Movement_Cost(1);
+    // ② 同一铺装格经真实可达性入口，间接再走一次 Get_Movement_Cost。
+    const bool paveReach = pMap->Can_Location_Be_Reached(
+        Math::CellToCoord(pPave->MapCoords), true, 0);
+    // ③ 未修复桥格触发真实可达性入口 -> RepairBridge_DirB 扫描邻域修复。
+    const bool repairReach = pMap->Can_Location_Be_Reached(
+        Math::CellToCoord(pTrigger->MapCoords), true, 0);
+
+    std::fprintf(stderr,
+                 "[MAP8] smoke done paveCost=%d paveReach=%d repairReach=%d"
+                 " repaired=%d\n",
+                 paveCost, paveReach ? 1 : 0, repairReach ? 1 : 0,
+                 pHit->HasFlag(CellFlags::Bridge) ? 1 : 0);
+
+    for (size_t i = 0; i < 3; ++i) {
+        states[i].cell->TileType = states[i].tile;
+        states[i].cell->Field_140 = states[i].flags;
+        states[i].cell->ZoneIndex = states[i].zoneIndex;
+    }
+    for (size_t i = 0; i < ordCount; ++i) {
+        *ords[i].slot = ords[i].original;
+    }
+    g_map8SmokeActive = false;
+}
+
 void MapClass::Update_Tiberium_Spread()
 {
+    // OPENYR_MAP_SMOKE=1：受控地形/寻路场景（函数内部一次性门控）。
+    if (std::getenv("OPENYR_MAP_SMOKE") != nullptr) {
+        RunMapSmokeScenario();
+    }
+
+    // OPENYR_MAP8_SMOKE=1：wp6 受控道路/桥链场景（函数内部一次性门控）。
+    if (Map8SmokeEnabled()) {
+        RunMap8SmokeScenario();
+    }
+
     if (ScenarioClass::Instance == nullptr)
         return;
     if (!ScenarioClass::Instance->TiberiumGrowthEnabled)
@@ -860,7 +1126,10 @@ bool MapClass::Remove_Crate(const CellStruct& coords)
         return false;
     }
 
-    OverlayTypeClass* pOverlayType = OverlayTypeClass::FindByIndex(pCell->Get_Overlay());
+    // asm: CellClass_Get_Overlay_Type —— 取覆盖物类型入口；与 Get_Overlay
+    //   同值，但这是移除箱子类调用的取法。
+    OverlayTypeClass* pOverlayType =
+        OverlayTypeClass::FindByIndex(pCell->Get_Overlay_Type());
     if (pOverlayType == nullptr || !pOverlayType->Crate) {
         return false;
     }
@@ -1330,11 +1599,57 @@ public:
     bool Passable(int32 x, int32 y) const override
     {
         const CellClass* pCell = map_.GetCellAt(x, y);
-        if (pCell == nullptr || !pCell->PassableFor(zone_)) {
+        if (pCell == nullptr) {
             return false;
         }
-        return TerrainSpeed(*pCell) > 0.0;
+
+        // asm 842085 / 842091（sub_58C800）与 842933 / 842939（sub_58CF90，
+        // 调用方 MapSeedClass_Generate+32F / asm:864483）：原版在把一格并入
+        // 地形传播前先用 Tile_IsWet / Tile_IsGreen 分型。这里的寻路 Grid 是
+        // 同一张地形图的消费端：湿地对地面移动区封锁，坡道（asm 890581）按
+        // 可踏坡面处理，草地保留规则表速度。三类判定在本树里都是原有 Land
+        // 判据的正交补充，默认 theater 未加载这些瓦片集时全部返回 false。
+        const bool wet   = pCell->Tile_IsWet();
+        const bool green = pCell->Tile_IsGreen();
+        // tile_RampBase == -1 时 asm 的 Tile_IsRamp 会把空格误判为坡道；
+        // 真实链路要求坡道瓦片集确实存在。
+        const bool ramp  = (tile_RampBase >= 0) && pCell->Tile_IsRamp();
+
+        if (wet && !IsWetCapableZone(zone_)) {
+            if (g_mapSmokeActive) {
+                std::fprintf(stderr,
+                             "[MAP] pass cell=(%d,%d) wet=%d green=%d ramp=%d"
+                             " zone=%d rc=0\n",
+                             x, y, wet ? 1 : 0, green ? 1 : 0, ramp ? 1 : 0,
+                             (int)zone_);
+            }
+            return false;
+        }
+
+        const bool stepOk = ramp || pCell->PassableFor(zone_);
+        const bool ok = stepOk && TerrainSpeed(*pCell) > 0.0;
+        if (g_mapSmokeActive && (wet || green || ramp)) {
+            std::fprintf(stderr,
+                         "[MAP] pass cell=(%d,%d) wet=%d green=%d ramp=%d"
+                         " zone=%d rc=%d\n",
+                         x, y, wet ? 1 : 0, green ? 1 : 0, ramp ? 1 : 0,
+                         (int)zone_, ok ? 1 : 0);
+        }
+        return ok;
     }
+
+private:
+    static bool IsWetCapableZone(MovementZone zone)
+    {
+        return zone == MovementZone::Water
+            || zone == MovementZone::WaterBeach
+            || zone == MovementZone::Amphibious
+            || zone == MovementZone::AmphibiousCrusher
+            || zone == MovementZone::AmphibiousDestroyer
+            || zone == MovementZone::Fly;
+    }
+
+public:
 
     int32 StepCost(int32 x, int32 y) const override
     {
@@ -1945,8 +2260,50 @@ bool MapClass::Can_Location_Be_Reached(const CoordStruct& coords, bool a3, int32
     if (pCell == nullptr)
         return false;
 
-    return pCell->Is_Clear_To_Move(1, a3, false, 0,
-                                   static_cast<MovementZone>(zone), 0, false);
+    // wp6：asm 里 MapClass_RepairBridge_DirB 由 InfantryClass_UpdatePosition
+    // （asm:620356）在单位踩上桥时触发。本工程的可达性入口是同一张桥面判定的
+    // 消费端：目标格已是桥瓦片但桥面标志尚缺时，就地经 DirB（proc asm:792894）
+    // 扫描邻域修复，再走下面的桥层判据。默认地图桥格已铺好，不会触发。
+    // 门控隔离：与 wp5 地形 smoke 共用瓦片序号，修复判据只在 wp6 场景内执行。
+    if (g_map8SmokeActive
+        && (pCell->Tile_IsBridge() || pCell->Tile_IsWoodBridge())
+        && !pCell->HasFlag(CellFlags::Bridge)) {
+        std::fprintf(stderr,
+                     "[MAP8] reach bridge-repair cell=(%d,%d) tile=%d\n",
+                     (int)cell.X, (int)cell.Y, (int)pCell->TileType);
+        this->RepairBridge_DirB(cell, nullptr);
+    }
+
+    // asm: MapClass_CanLocationBeReached+EC / asm:781667 —— 返回移动区表前
+    // 先问 CellClass_Tile_IsBridge，未命中再问 Tile_IsWoodBridge；桥面格
+    // 走"桥层"判据（a7 = LandByte+4, boo = true），其余格走地面判据。
+    const bool bridge = pCell->Tile_IsBridge();
+    const bool woodBridge = pCell->Tile_IsWoodBridge();
+    const bool ramp  = (tile_RampBase >= 0) && pCell->Tile_IsRamp();
+    const bool wet   = pCell->Tile_IsWet();
+    const bool green = pCell->Tile_IsGreen();
+
+    bool reached;
+    if (bridge || woodBridge) {
+        const int32 landByte =
+            static_cast<int32>(static_cast<int8>(pCell->LandByte));
+        reached = pCell->Is_Clear_To_Move(1, a3, false, 0,
+                                          static_cast<MovementZone>(zone),
+                                          landByte + 4, true);
+    } else {
+        reached = pCell->Is_Clear_To_Move(1, a3, false, 0,
+                                          static_cast<MovementZone>(zone), 0, false);
+    }
+
+    if (g_mapSmokeActive && (bridge || woodBridge || ramp || wet || green)) {
+        std::fprintf(stderr,
+                     "[MAP] reach cell=(%d,%d) bridge=%d wood=%d ramp=%d"
+                     " wet=%d green=%d zone=%d rc=%d\n",
+                     (int)cell.X, (int)cell.Y, bridge ? 1 : 0,
+                     woodBridge ? 1 : 0, ramp ? 1 : 0, wet ? 1 : 0,
+                     green ? 1 : 0, (int)zone, reached ? 1 : 0);
+    }
+    return reached;
 }
 
 // ----------------------------------------------------------------------------
@@ -2356,10 +2713,18 @@ void MapClass::LoopOverCells()
 {
     DynamicVectorClass<CellClass*> cells;
 
-    CellIterator_Reset();
-    for (CellClass* pCell = CellIterator_NextCell(); pCell != nullptr;
-         pCell = CellIterator_NextCell())
+    // asm 的 CellIterator 按 0x7FC 字节步长逆走原始 CellClass 数组；本树
+    //   CellClass 的布局与之不对应（Fill_In_Data 里同样的问题已按 CellArray
+    //   下标遍历处理），用那条游标会在第一格就走出数组。这里改为逐格按下标
+    //   遍历，语义仍是"整图每格恰好一次"。
+    if (CellArray == nullptr)
+        return;
+    for (int32 i = 0; i < CellCount; ++i)
     {
+        CellClass* pCell = &CellArray[i];
+        if (pCell == nullptr)
+            continue;
+
         if (static_cast<int32>(pCell->Overlay) != 0x7E)
             continue;
 
@@ -2662,7 +3027,14 @@ void MapClass::CreateFog(HouseClass* pHouse)
     for (int32 i = 0; i < this->CellCount; ++i) {
         CellClass* pCell = &this->CellArray[i];
 
-        const bool revealed = pCell->IsRevealed();
+        // asm: MapClass_CreateFog(asm:828402) 每格先测 +0x140 的位再调
+        //   CellClass_GetFogged(asm:307291)，本工程由 GetFogged 统一处理
+        //   "没开迷雾 / 已探明"两条早退。两个判据相与：
+        //     · 开了迷雾且未探明 → GetFogged=true → 仍被盖住；
+        //     · 没开迷雾或已探明 → GetFogged=false → 以全局探明标记为准。
+        //   与旧写法 IsRevealed() 在调用点上完全等价，但把黑幕判定收敛到
+        //   原版的 CellClass_GetFogged 入口。
+        const bool revealed = pCell->IsRevealed() && !pCell->GetFogged(pHouse);
         pCell->IsUnderShroud = !revealed;
 
         if (pFog != nullptr) {
@@ -2889,6 +3261,41 @@ bool MapClass::RepairBridge_DirA(const CellStruct& cell, HouseClass* pHouse)
 
 bool MapClass::RepairBridge_DirB(const CellStruct& cell, HouseClass* pHouse)
 {
+    if (this->CellArray == nullptr || !this->IsValidCell(cell.X, cell.Y)) {
+        return false;
+    }
+
+    // wp6：按 asm:792894 的真实控制流实现。原版以传入格为基准在
+    // [-2,0] x [-2,0] 邻域里找第一块桥瓦片（asm 比 [0xCD,0xE8]），命中后
+    // 调 sub_57F440（asm:792973）修复那一格。本工程改用与桥层分派同一套
+    // Tile_IsBridge/Tile_IsWoodBridge 判据，修复动作复用 DirA，避免在
+    // 不同 theater 的瓦片序号上硬编码 0xCD/0xE8。
+    for (int32 dy = -2; dy <= 0; ++dy) {
+        for (int32 dx = -2; dx <= 0; ++dx) {
+            const CellStruct probe(
+                static_cast<int16>(cell.X + dx),
+                static_cast<int16>(cell.Y + dy));
+            if (!this->IsValidCell(probe.X, probe.Y)) {
+                continue;
+            }
+            CellClass* pProbe = this->GetCellAt(probe);
+            if (pProbe == nullptr) {
+                continue;
+            }
+            if (!(pProbe->Tile_IsBridge() || pProbe->Tile_IsWoodBridge())) {
+                continue;
+            }
+            if (g_map8SmokeActive) {
+                std::fprintf(stderr,
+                             "[MAP8] bridge dirb cell=(%d,%d) hit=(%d,%d)\n",
+                             (int)cell.X, (int)cell.Y,
+                             (int)probe.X, (int)probe.Y);
+            }
+            return this->RepairBridge_DirA(probe, pHouse);
+        }
+    }
+
+    // asm loc_5735D7：邻域里没有桥瓦片时回退到中心格本身。
     return this->RepairBridge_DirA(cell, pHouse);
 }
 

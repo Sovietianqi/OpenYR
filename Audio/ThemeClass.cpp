@@ -1,4 +1,8 @@
 #include "ThemeClass.h"
+#include "Audio.h"
+#include "Audio9Smoke.h"
+#include "AudioOutput.h"
+#include "AudioSampleBank.h"
 #include "../INI/INIClass.h"
 #include "../Houses/HouseClass.h"
 #include "../Houses/HouseTypeClass.h"
@@ -42,6 +46,16 @@ static void WWDebugString(const char* pFormat, ...)
     va_end(args);
 }
 
+// 主题曲真正开流的门槛。此前只有音频冒烟场景（Audio9SmokeActive）才会开流，
+// 导致开着音频后端（OPENYR_AUDIO）跑真实游戏时，胜利/失败页的
+// `TheTheme->Play_Song("SCORE")` 只改了状态字段、不出声。这里把"已启用
+// 输出后端"也纳入门槛：默认（未设 OPENYR_AUDIO、非冒烟）仍为 false，
+// 默认路径逐位不变；探针 [AUDIO9] 仍只由冒烟场景打印，输出不改。
+static bool ThemeStreamEnabled()
+{
+    return Audio9SmokeActive() || AudioOutput::Instance().IsEnabled();
+}
+
 // ============================================================
 // Construction / destruction
 //
@@ -55,6 +69,7 @@ ThemeClass::ThemeClass()
     : Track(-1), Side(-1), Scenario(-1), Repeat(0xFF)
     , Unk10(false), Unk11(false), Unk12(false)
     , Items(nullptr), Count(0), Capacity(0x0A), SomeStream(nullptr)
+    , m_SongActive(false)
 {
 }
 
@@ -82,8 +97,10 @@ bool ThemeClass::Add(ThemeControl* pTheme)
     }
 
     // Grow the backing array in the original's 0x0A step when the vector is
-    // full; the vector starts with zero storage.
-    if (Count >= Capacity) {
+    // full; the vector starts with zero storage (ctor sets Capacity=0x0A but
+    // Items=nullptr). Guard the unallocated case so the first Add cannot write
+    // through a null Items pointer.
+    if (Items == nullptr || Count >= Capacity) {
         const int32 newCapacity = Capacity + 0x0A;
         ThemeControl** pNew = static_cast<ThemeControl**>(
             std::realloc(Items, sizeof(ThemeControl*) * static_cast<size_t>(newCapacity)));
@@ -402,6 +419,33 @@ void ThemeClass::Process(CCINIClass* pINI)
 }
 
 // ============================================================
+// ThemeClass::Scan
+//
+//   The original runs this immediately after Process in InitGame.  Each
+//   playlist record's Sound field is turned into a "<Sound>.WAV" name by
+//   Theme_File_Name and probed through CCFileClass::Is_Available (vtable slot
+//   5, which checks the MIX registry first and the disk second).  The verdict
+//   is written into the record's IsAvailable flag, which Is_Allowed / Next_Song
+//   later consult.  No stream is opened and nothing is played here.
+// ============================================================
+void ThemeClass::Scan()
+{
+    for (int32 i = 0; i < Count; ++i) {
+        ThemeControl* pTheme = (Items != nullptr) ? Items[i] : nullptr;
+        if (pTheme == nullptr) {
+            continue;
+        }
+
+        pTheme->IsAvailable = false;
+
+        CCFileClass file(Theme_File_Name(i));
+        if (file.Is_Available(1)) {
+            pTheme->IsAvailable = true;
+        }
+    }
+}
+
+// ============================================================
 // ThemeClass::Next_Song - asm 0x720989
 //
 //   Picks the next song ordinal for the requested side.  A non-negative
@@ -495,12 +539,54 @@ void ThemeClass::Queue_Song(int32 index)
 // ============================================================
 void ThemeClass::Play_Song(int32 index)
 {
-    if (index == -1 || index == -2) {
+    if (index == -1) {
+        return;
+    }
+    if (index == -2) {
+        // wp7/audio9：-2 是"上一首"哨兵，交给 Previous 解析。
+        if (Audio9SmokeActive())
+            Previous();
         return;
     }
 
     Track = index;
     Scenario = -2;
+    m_SongActive = false;
+
+    if (!ThemeStreamEnabled())
+        return;
+
+    // 主题曲切换真正开一路流。原版由 SomeStream 持有流句柄；
+    // 这里经 AudioManager 创建/释放，音量取自音乐通道，文件缺失时从
+    // audio.bag 取 WAV 走内存流，功能等价。
+    AudioManager* pManager = AudioManager::Instance();
+    if (SomeStream != nullptr) {
+        pManager->ReleaseStream(static_cast<AudioStream*>(SomeStream));
+        SomeStream = nullptr;
+    }
+
+    AudioStream* pStream = pManager->CreateStream();
+    pStream->SetStreamVolume(pManager->GetMusicVolume());
+    pStream->SetStreamPanning(0x2000);
+
+    const char* pFileName = Audio9_Path(Theme_File_Name(index));
+    if (!pStream->PlayWAV(pFileName, false)) {
+        uint32 bytes = 0;
+        const ThemeControl* pTrack = GetItem(index);
+        const char* pName = (pTrack != nullptr) ? pTrack->Sound : Audio9_Path("AUDIO9TONE.WAV");
+        const uint8* pData = AudioSampleBank::Instance().Get(pName, &bytes);
+        if (pData != nullptr && bytes > 0)
+            pStream->PlayFromMemory(pData, bytes);
+    }
+
+    SomeStream = pStream;
+    // Only mark a song "active" when a stream really started.  A WAV that
+    // failed to load (and had no in-memory fallback) must not make the AI
+    // advance to the next track on every frame.
+    m_SongActive = pStream->IsPlaying();
+    Audio9Probe("theme song=%d stream buffered=%u size=%u playing=%d",
+                index, pStream->GetBufferedCount(), pStream->GetTotalBufferedSize(),
+                pStream->IsPlaying() ? 1 : 0);
 }
 
 // ============================================================
@@ -513,6 +599,18 @@ bool ThemeClass::Still_Playing() const
     if (SomeStream == nullptr) {
         return false;
     }
+
+    // 流后端接回后，按真实缓冲状态判定曲目是否仍在播。
+    if (ThemeStreamEnabled()) {
+        AudioStream* pStream = static_cast<AudioStream*>(SomeStream);
+        const bool active = pStream->IsPlaying() &&
+                            (pStream->GetBufferedCount() > 0 ||
+                             pStream->GetTotalBufferedSize() > 0);
+        if (Audio9SmokeActive())
+            Audio9Probe("theme still playing=%d", active ? 1 : 0);
+        return active;
+    }
+
     // Without the audio backend the stream is considered idle.
     return false;
 }
@@ -528,7 +626,11 @@ void ThemeClass::Play()
     }
 
     const int32 selected = Next_Song(Side);
-    Play_Song(selected);
+    // wp7/audio9：按曲目下标进入播放列表（PlayTrack 是原版的公开入口）。
+    if (Audio9SmokeActive())
+        PlayTrack(selected);
+    else
+        Play_Song(selected);
 }
 
 void ThemeClass::PlayTrack(int32 index)
@@ -541,9 +643,17 @@ void ThemeClass::PlayTrack(int32 index)
 
 void ThemeClass::Stop()
 {
+    if (ThemeStreamEnabled() && SomeStream != nullptr) {
+        AudioManager::Instance()->ReleaseStream(static_cast<AudioStream*>(SomeStream));
+        SomeStream = nullptr;
+        if (Audio9SmokeActive())
+            Audio9Probe("theme stop stream released");
+    }
+
     Track = -1;
     Scenario = -1;
     Unk11 = true;
+    m_SongActive = false;
 }
 
 void ThemeClass::Next()
@@ -565,4 +675,50 @@ void ThemeClass::Previous()
         ordinal = Count - 1;
     }
     Play_Song(ordinal);
+}
+
+// ============================================================
+// ThemeClass::Update - the theme AI service pass (wp17/theme)
+//
+//   The original calls this once per audio tick from the service loop
+//   (sub_406F70).  Two observable behaviours are modelled here:
+//
+//     1. A queued request (Queue_Song stores it in Scenario) takes priority:
+//        once a real ordinal (>= 0) is pending, play it.  Play_Song consumes
+//        the queue by resetting Scenario to -2.
+//     2. When a track that actually started has finished (Still_Playing()
+//        false) advance to the next allowed entry through Next().  Nothing is
+//        synthesized from silence: if no stream was ever started, or the
+//        output backend is off, this is a complete no-op.
+//
+//   Game-state driven switching (menu / battle / victory / defeat) lives in
+//   the original's ThemeClass::Process AI, whose disassembly is not present
+//   in asm_export; only its call sites (ScoreScreenClass -> From_Name("SCORE")
+//   -> Play_Song, already wired, and TeamClass::PlayTheme -> Queue_Song) are
+//   available, so no state machine is guessed here.
+// ============================================================
+void ThemeClass::Update()
+{
+    // Default path (no audio backend, no smoke): zero state change, zero output.
+    if (!ThemeStreamEnabled()) {
+        return;
+    }
+
+    // (1) Pending trigger / option request wins over the normal rotation.
+    if (Scenario >= 0) {
+        const int32 queued = Scenario;
+        Play_Song(queued);   // resets Scenario to -2 and re-arms m_SongActive
+        return;
+    }
+
+    // (2) Only advance a track that really started and has now ended.
+    if (!m_SongActive || SomeStream == nullptr) {
+        return;
+    }
+    if (Still_Playing()) {
+        return;
+    }
+
+    m_SongActive = false;
+    Next();                  // guards Count <= 0; Play_Song re-arms m_SongActive
 }

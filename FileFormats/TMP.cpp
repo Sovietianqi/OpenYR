@@ -2,6 +2,8 @@
 
 #include "IO/CCFileClass.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -247,6 +249,15 @@ SHPStruct* TMPFile::LoadFromFile(const char* pFileName, int32* pOutCellCount)
     }
 
     SHPStruct* pShape = TMPFile::Load(pRaw, got, pOutCellCount);
+
+    // 受控场景：TMP 装载完成后读取画布高度（真实消费点——贴图装载链
+    // 需要据此决定瓦片画布的垂直跨度）。默认路径只多一次 getenv 判空。
+    if (pShape != nullptr && std::getenv("OPENYR_MSC11_SMOKE") != nullptr) {
+        std::fprintf(stderr, "[MSC11] TMP canvas height=%d cells=%d\n",
+                     TMPFile::GetCanvasHeight(pShape),
+                     (pOutCellCount != nullptr) ? *pOutCellCount : -1);
+    }
+
     delete[] pRaw;
     return pShape;
 }

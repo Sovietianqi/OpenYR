@@ -16,6 +16,8 @@
 
 #include "Rendering/ScreenOutput.h"
 #include "Rendering/Surface.h"
+#include "Rendering/RenderSmoke.h"
+#include "Rendering/Render9Smoke.h"
 #include "Game/GameInput.h"
 
 #include <cerrno>
@@ -558,6 +560,14 @@ void Present(Surface* pSource)
     if (pSource->Width <= 0 || pSource->Height <= 0) return;
 
     InitBackends();
+
+    // 渲染链接线（OPENYR_RENDER_SMOKE=1）：只在真实呈现入口跑一次受控场景。
+    // 默认路径仅一次 getenv 判空，不构造对象、不写像素、不输出探针。
+    RenderSmoke::Maybe_Run(pSource);
+
+    // 显示 / 调色板 / 字体 / 显示模式查询链（OPENYR_RENDER9_SMOKE=1）：
+    // 与上面的 RENDER_SMOKE 互不复用开关，默认路径零副作用。
+    Render9Smoke::Maybe_Run(pSource);
 
     ++s_Frames;
 

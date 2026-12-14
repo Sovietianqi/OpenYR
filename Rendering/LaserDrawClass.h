@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Definitions.h"
+#include "Containers/DynamicVectorClass.h"
 
 // ============================================================================
 // LaserDrawClass - 激光束的绘制描述块
@@ -35,6 +36,20 @@ struct LaserDrawTimer
 class LaserDrawClass
 {
 public:
+    // asm: LaserDrawClass_CTOR (0x54FECC / asm:727802, thiscall)
+    //   把两端点、颜色、时长铺进本结构并登记进 vec_LaserDraw。颜色参数的
+    //   交叉装载（InnerColor<-OuterColour, OuterColor<-InnerColour）照抄 asm。
+    LaserDrawClass(int32 x1, int32 y1, int32 z1,
+                   int32 x2, int32 y2, int32 z2,
+                   int32 a8, uint8 a9,
+                   uint32 outerColour, uint32 innerColour, uint32 outerSpread,
+                   int32 laserDuration,
+                   uint8 a14, uint8 a15,
+                   float phaseStart, int32 phaseEnd);
+
+    // asm: vec_LaserDraw
+    static DynamicVectorClass<LaserDrawClass*>* Array;
+
     // asm: LaserDrawClass_Draw_InHouseColor (0x5508C0, thiscall)
     //   在已存的两对坐标之间按 InnerColor 画锯齿激光；首调用惰性建锯齿
     //   方向表（见 .cpp 的 JagTable()）。

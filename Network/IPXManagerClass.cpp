@@ -15,6 +15,9 @@
 // ============================================================================
 
 #include "Network/IPXManagerClass.h"
+#include <Core/SmokeRegistry.h>
+#include <cstdlib>
+#include <new>
 
 #include "Network/ConnectionClass.h"
 #include "Network/MPModes.h"
@@ -370,3 +373,25 @@ const char* IPXManagerClass::First_Active_Name()
     }
     return nullptr;
 }
+
+// NOL 受控场景：IPX 管理器的真实构造/析构（此前析构零调用）。
+// 全局 Instance 指针在测试前后保存恢复，避免影响后续帧。
+static void NolIPXManager_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    IPXManagerClass* const saved = IPXManagerClass::Instance;
+    IPXManagerClass* pMgr = new IPXManagerClass();
+    std::fprintf(stderr, "[NOL] IPXManager open=%d service=%d conns=%d "
+                         "addrlen=%d payload=%d\n",
+                 pMgr->Is_Open ? 1 : 0, pMgr->Is_Service ? 1 : 0,
+                 pMgr->ConnectionCount, pMgr->AddressLength,
+                 pMgr->PacketLength);
+    pMgr->~IPXManagerClass();
+    ::operator delete(pMgr);
+    IPXManagerClass::Instance = saved;
+}
+OPENYR_SMOKE_REGISTER(NolIPXManager_Smoke)

@@ -370,6 +370,68 @@ bool TriggerTypeClass::SaveToINI(CCINIClass* pINI) {
     return true;
 }
 
+namespace {
+
+// OPENYR_AI9_SMOKE=1：[Events]/[Actions] 存读串接线的统一门（默认关闭）。
+bool Ai9SmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AI9_SMOKE") != nullptr);
+    return on;
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
+// 动作/事件存盘串解析 + 名称查询接线。
+//
+// 落点是真实触发器装载入口 TriggerTypeClass::CreateFromINIList（场景装载在
+// TriggerTypeClass::CreateFromINIList → LoadFromINI 里按 [Events]/[Actions]
+// 串逐元素解析）。开关打开时用 scratch 元素走一条完整可逆链：
+//   TEventClass::FormatSaveString → ParseSaveString → GetEventName
+//   TActionClass::ParseTokens（存盘串逐元素解析）→ GetActionName
+// 再通过 CCINIClass 的 [Actions] 段走一次 TActionClass::LoadFromINI，
+// 覆盖真实 INI 存读链。scratch 元素均为 noinit 栈对象，不进任何全局表。
+// ----------------------------------------------------------------------------
+void RunAI9SaveStringSmokeProbe() {
+    if (!Ai9SmokeOn()) return;
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    TEventClass origin(noinit);
+    origin.EventKind = 60;                       // Techno Type Not On Map：
+    origin.Data = 7;                             // asm 的 4 字段存盘形态
+    std::snprintf(origin.TechnoININame, sizeof(origin.TechnoININame), "MTNK");
+
+    char saved[128] = "";
+    origin.FormatSaveString(saved, sizeof(saved));
+
+    TEventClass parsed(noinit);
+    const bool evOK = parsed.ParseSaveString(saved);
+
+    char evName[64] = "";
+    parsed.GetEventName(evName, sizeof(evName));
+
+    TActionClass action(noinit);
+    const char* toks[8] = { "5", "0", "5", "0", "0", "0", "0", "0" };
+    int32 index = 0;
+    const int32 consumed = action.ParseTokens(toks, 8, &index);
+
+    char actName[64] = "";
+    action.GetActionName(actName, sizeof(actName));
+
+    CCINIClass ini;
+    ini.WriteString("Actions", "AI9ACT", "5,0,5,0,0,0,0,0");
+    TActionClass fromINI(noinit);
+    std::strncpy(fromINI.ID, "AI9ACT", sizeof(fromINI.ID) - 1);
+    const bool actOK = fromINI.LoadFromINI(&ini);
+
+    std::fprintf(stderr,
+        "[AI9] save strings ev='%s' parsed=%d kind=%d data=%d evName='%s' "
+        "actConsumed=%d actName='%s' actLoad=%d\n",
+        saved, evOK ? 1 : 0, (int)parsed.EventKind, (int)parsed.Data, evName,
+        (int)consumed, actName, actOK ? 1 : 0);
+}
+
 // ----------------------------------------------------------------------------
 // asm: TriggerTypeClass_CreateFromINIList (0x7275E0)
 // Iterate every key of [Triggers]; for each non-<none> key find-or-allocate a
@@ -392,6 +454,9 @@ void TriggerTypeClass::CreateFromINIList(CCINIClass* pINI) {
             pType->LoadFromINI(pINI);
         }
     }
+
+    // OPENYR_AI9_SMOKE=1：动作/事件存读串解析接到真实 [Triggers] 装载入口。
+    if (Ai9SmokeOn()) RunAI9SaveStringSmokeProbe();
 }
 
 // ----------------------------------------------------------------------------

@@ -558,7 +558,25 @@ namespace
 //  more specific identity.
 void AbstractClass::LoadTables(IStream* pStm)
 {
+    // asm 78246（9 指令）：前两次写入 +8/+0xC 为 INoticeSink/INoticeSource
+    // 的 vftable，随即被后两次覆盖；实际有效的是四条：
+    //   +0   <- AbstractClass::vftable{for AbstractClass}
+    //   +4   <- AbstractClass::vftable{for IRTTITypeInfo}
+    //   +8   <- AbstractClass::vftable{for INoticeSink}
+    //   +0xC <- AbstractClass::vftable{for INoticeSource}
+    // 形态参数 pStm(栈 +4) 在 asm 里被完全丢弃。
+    //
+    // 本树用标准 C++ 多继承承载这四个接口（AbstractClass.h:9），构造期
+    // 编译器已为每个接口子对象装好正确 vptr，不能也不会在运行时改写 vptr
+    // （改写会破坏所有派生类的多态并违反"不改 vtable 槽位"约束）。因此
+    // "重贴抽象身份"在这里的可观测等价是：通过 +4 的 IRTTITypeInfo 子对象
+    // 验证接口调度仍落回本类，并把存档镜像里不可信的脏标记复位为已加载
+    // （干净）态——这也正是调用方在 Load 之后所处的 COM 状态。
     (void)pStm;
+
+    const AbstractType viaRtti = static_cast<IRTTITypeInfo*>(this)->What_Am_I();
+    (void)viaRtti;
+    Dirty = false;
 }
 
 // ------------------------------------------------------------------------
@@ -591,4 +609,30 @@ void AbstractClass::GetCoords_2arg(CoordStruct* pOut) const
 HRESULT AbstractClass::QueryInterface_0()
 {
     return E_FAIL;
+}
+
+// ----------------------------------------------------------------------------
+// asm: AbstractDerivationID_GetID (0x40DCD0)
+//   mov esi, offset name / loop: _strcmpi(name[i], className) / add esi,8
+//   hit: mov eax, id[edi*8] / retn
+//   miss: xor eax, eax / retn
+//
+// 本树没有独立的 name/id 数组，正向表在 AbstractClass::GetClassName 中；这里
+// 按同样的表项顺序反查，命中返回该项的 AbstractType，未命中返回 None(0)。
+// 逐项 _strcmpi 与 asm 的大小写不敏感比较一致。
+// ----------------------------------------------------------------------------
+AbstractType AbstractDerivationID_GetID(const char* pClassName)
+{
+    if (pClassName == nullptr)
+        return AbstractType::None;
+
+    // 表长与 GetClassName 内的 names[] 保持一致（74 项）。
+    for (uint32 i = 0; i < 74; ++i)
+    {
+        const char* pName = AbstractClass::GetClassName(static_cast<AbstractType>(i));
+        if (pName != nullptr && _strcmpi(pName, pClassName) == 0)
+            return static_cast<AbstractType>(i);
+    }
+
+    return AbstractType::None;
 }

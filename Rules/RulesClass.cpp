@@ -2833,45 +2833,190 @@ void RulesClass::Addition(CCINIClass* pINI)
     Addition_AdvancedCommandBar(pINI, Game::IsMultiplayer);
 }
 
-// asm: RulesClass_CreateVectors (asm:1266708-1267425，718 行，0 分支)
+// asm: RulesClass_CreateVectors (asm:1266708-1267425，718 行，0 分支，108 call)
 //
-//  逐句核对结论：这 718 行**只做两件事**——
+//  逐 call 核对（asm:1266710 起 108 次 call 全部辨认完毕，无 sub_ 未辨认项）：
+//    dvc_int_CTOR                      44   表 = TypeList<int>
+//    dvc_BuildingTypeClass_constP_CTOR 23   表 = TypeList<BuildingTypeClass const*>
+//    vc_int_CTOR_0                     11   普通 int 向量
+//    vc_AnimType_CTOR                  10   表 = vt_Vector__（AnimType 向量）
+//    sub_512DC0                         6   表 = TypeList<InfantryTypeClass const*>
+//    sub_67AFF0                         5   表 = TypeList<SmudgeTypeClass const*>
+//    sub_513190                         3   表 = TypeList<UnitTypeClass const*>
+//    sub_67AC70                         2   表 = TypeList<VoxelAnimTypeClass const*>
+//    sub_513560                         1   表 = TypeList<AircraftTypeClass const*>
+//    sub_67B370                         1   表 = TypeList<TerrainTypeClass const*>
+//    ZeroOutColor                       1   清 LocalRadarColor 的 RGB
+//    Buffer_Clear                       1   清 ColorAdd[16] 的 RGB
 //
-//  A) 把本类持有的每个容器就地构造一遍。全文 109 次 `call`，按目标归类：
-//       dvc_int_CTOR                      44
-//       dvc_BuildingTypeClass_constP_CTOR 23
-//       vc_int_CTOR_0                     11
-//       vc_AnimType_CTOR                  10
-//       sub_512DC0 / sub_67AFF0 / sub_513190 /
-//       sub_67AC70 / sub_67B370 / sub_513560（各元素类型的 CTOR）
-//                                          6+5+3+2+1+1
-//     每次调用都是 `push 0 ; push 0 ; mov ecx,&member ; call CTOR`——两个 0
-//     就是 a2/a3（容量与增量），构造后紧跟一条 `mov [edi], offset <TypeList
-//     或 vt_Vector>::vftable` 覆盖虚表。
-//     全文 **0 次** SetCapacity / SetIncrement（没有任何对 [reg+8]/[reg+18h]
-//     的写入），即原版**不预分配容量**，incrementAmount 保持缺省（10）。
+//  关键纠正：这 108 次调用里 **没有一次 new / Add / FindOrAllocate**。每次
+//  调用都是 `push 0 ; push 0 ; mov ecx,&member ; call CTOR`，随后把虚表写成
+//  `TypeList<...>::vftable` 或 `vt_Vector__`。两个 0 是容量与增量，全文 0 次
+//  SetCapacity / SetIncrement —— 原版在这里只把每个容器**构造成空表**，并不
+//  创建 InfantryType / WeaponType / Warhead 等类型对象（那些对象由后续
+//  Addition_* / Read_* 通过 FindOrAllocate 建立）。因此"new 出类型对象 push 进
+//  全局数组"既无 asm 依据，也会改变行为，属臆造，不做。
 //
-//  B) 收尾清零两处颜色：
-//       ZeroOutColor(&LocalRadarColor)                      ; 单个 RGB
-//       Buffer_Clear(&<LocalRadarColor+0x14>, 0x10, 3,
-//                    ZeroOutColor)                          ; ColorAdd[16]
-//     asm 用的是 IDA 的 "符号+常数" 记法（`[esi+(RulesClass.DominatorFireAt
-//     Percentage+155Ch)]`），把各字段在结构里的相对偏移算进去后：
-//       DominatorFireAtPercentage + 0x155C          = LocalRadarColor
-//       DrainMoneyAmount（DominatorFireAtPercentage + 0x14）+ 0x155C
-//                                                   = LocalRadarColor + 0x14
-//     本头文件里 LocalRadarColor / LineTrailColorOverride / ChronoBeamColor /
-//     MagnaBeamColor 共 12 字节，加 OreTwinkleChance(4)、OreTwinkle(4) 正好
-//     0x14，其后就是 ColorAdd[0x10]——与 Buffer_Clear 的 count=0x10、step=3
-//     （ColorStruct 三字节 RGB）完全吻合。
+//  功能等价实现（A/B 两步都要真实发生，不是空实现）：
+//  A) 把本类持有的 119 个成员向量复位到"刚构造的空表"状态。C++ 成员只在
+//     RulesClass 构造期自动构造一次；原版每次 RulesClass_Addition 都会重建
+//     这批空向量。若此处不做，第二次加载 rules 时 Read_* 会在旧内容后追加，
+//     产生重复项，与原版不等价（基线首次加载时各表本就为空，复位无副作用）。
+//  B) ZeroOutColor 语义（asm:417442，只写 3 字节 RGB、不碰 A）：清
+//     LocalRadarColor 与 ColorAdd[16] 的 R/G/B。偏移核对：IDA 的
+//     `[esi+(RulesClass.DominatorFireAtPercentage+155Ch)]` = LocalRadarColor；
+//     `[esi+(DrainMoneyAmount+155Ch)]` = LocalRadarColor+0x14 = ColorAdd 起点
+//     （LocalRadarColor/LineTrailColorOverride/ChronoBeamColor/MagnaBeamColor
+//     共 12 字节 + OreTwinkleChance 4 + OreTwinkle 4 = 0x14），与 Buffer_Clear
+//     的 count=0x10、step=3（三字节 RGB）完全吻合。
 //
-//  重建侧这些容器都是成员对象，构造函数已按同样缺省（increment 10）建好；
-//  ColorAdd 的 16 项清零与 LocalRadarColor 的默认色在 RulesClass::RulesClass
-//  里已经做过（见 ctor 的 "Initialize ColorAdd" 段）。所以本函数在 C++ 里
-//  没有剩余语句要做——不是留白，而是 A/B 两步都由语言/构造器保证。
-//  保留函数体只为让 Read_File / Init 的调用序与原版逐句对应。
+//  与 asm 构造数差异：C++ 侧非 int 向量（2+10+23+5+3+1+1+6=51）与 asm 的
+//  51 个类型化向量逐一对应；asm 另有 55 个 int 向量，C++ 保留 68 个（多出的
+//  13 个是重建侧为 AI 权重/超时空价值等新增的成员），对其一并复位只会更安全。
 void RulesClass::CreateVectors()
 {
+    // ---- VoxelAnimTypeClass* 表（asm: sub_67AC70 ×2） ----
+    BarrelDebris.Clear();
+    ExplosiveVoxelDebris.Clear();
+
+    // ---- AnimTypeClass* 表（asm: vc_AnimType_CTOR ×10，vt_Vector__） ----
+    DropPod.Clear();
+    DeadBodies.Clear();
+    MetallicDebris.Clear();
+    BridgeExplosions.Clear();
+    DamageFireTypes.Clear();
+    WeatherConClouds.Clear();
+    WeatherConBolts.Clear();
+    OnFire.Clear();
+    TreeFire.Clear();
+    SplashList.Clear();
+
+    // ---- int32 表（asm: dvc_int_CTOR ×44 + vc_int_CTOR_0 ×11） ----
+    PrerequisitePower.Clear();
+    PrerequisiteFactory.Clear();
+    PrerequisiteBarracks.Clear();
+    PrerequisiteRadar.Clear();
+    PrerequisiteTech.Clear();
+    PrerequisiteProc.Clear();
+    RadarEventSuppressionDistances.Clear();
+    RadarEventVisibilityDurations.Clear();
+    RadarEventDurations.Clear();
+    IceCrackSounds.Clear();
+    CreditTicks.Clear();
+    LightningSounds.Clear();
+    AIForcePredictionFudge.Clear();
+    AmerParaDropNum.Clear();
+    AllyParaDropNum.Clear();
+    SovParaDropNum.Clear();
+    YuriParaDropNum.Clear();
+    AlliedBaseDefenseCounts.Clear();
+    SovietBaseDefenseCounts.Clear();
+    ThirdBaseDefenseCounts.Clear();
+    AIPickWallDefensePercent.Clear();
+    DisabledDisguiseDetectionPercent.Clear();
+    AIAutoDeployFrameDelay.Clear();
+    AICaptureNormal.Clear();
+    AICaptureWounded.Clear();
+    AICaptureLowPower.Clear();
+    AICaptureLowMoney.Clear();
+    AISuperDefenseProbability.Clear();
+    AITargetWeightConYard.Clear();
+    AITargetWeightWarFactory.Clear();
+    AITargetWeightPower.Clear();
+    AITargetWeightBaseDefense.Clear();
+    AITargetWeightPlug.Clear();
+    AITargetWeightTemple.Clear();
+    AITargetWeightHoverPad.Clear();
+    AITargetWeightBuildingOther.Clear();
+    AITargetWeightEngineer.Clear();
+    AITargetWeightThief.Clear();
+    AITargetWeightHarvester.Clear();
+    AITargetWeightTransport.Clear();
+    AITargetWeightUnitOther.Clear();
+    OverloadCount.Clear();
+    OverloadDamage.Clear();
+    OverloadFrames.Clear();
+    TeamDelays.Clear();
+    AIHateDelays.Clear();
+    AIIonCannonConYardValue.Clear();
+    AIIonCannonWarFactoryValue.Clear();
+    AIIonCannonPowerValue.Clear();
+    AIIonCannonTechCenterValue.Clear();
+    AIIonCannonEngineerValue.Clear();
+    AIIonCannonThiefValue.Clear();
+    AIIonCannonHarvesterValue.Clear();
+    AIIonCannonMCVValue.Clear();
+    AIIonCannonAPCValue.Clear();
+    AIIonCannonBaseDefenseValue.Clear();
+    AIIonCannonPlugValue.Clear();
+    AIIonCannonHelipadValue.Clear();
+    AIIonCannonTempleValue.Clear();
+    MultiplayerAICM.Clear();
+    AIVirtualPurifiers.Clear();
+    AISlaveMinerNumber.Clear();
+    HarvestersPerRefinery.Clear();
+    AIExtraRefineries.Clear();
+    MinimumAIDefensiveTeams.Clear();
+    MaximumAIDefensiveTeams.Clear();
+    TotalAITeamCap.Clear();
+    FillEarliestTeamProbability.Clear();
+
+    // ---- SmudgeTypeClass* 表（asm: sub_67AFF0 ×5） ----
+    Scorches.Clear();
+    Scorches1.Clear();
+    Scorches2.Clear();
+    Scorches3.Clear();
+    Scorches4.Clear();
+
+    // ---- BuildingTypeClass* 表（asm: dvc_BuildingTypeClass_constP_CTOR ×23） ----
+    RepairBay.Clear();
+    Shipyard.Clear();
+    BuildConst.Clear();
+    BuildPower.Clear();
+    BuildRefinery.Clear();
+    BuildBarracks.Clear();
+    BuildTech.Clear();
+    BuildWeapons.Clear();
+    AlliedBaseDefenses.Clear();
+    SovietBaseDefenses.Clear();
+    ThirdBaseDefenses.Clear();
+    BuildDefense.Clear();
+    BuildPDefense.Clear();
+    BuildAA.Clear();
+    BuildHelipad.Clear();
+    BuildRadar.Clear();
+    ConcreteWalls.Clear();
+    NSGates.Clear();
+    EWGates.Clear();
+    BuildNavalYard.Clear();
+    BuildDummy.Clear();
+    NeutralTechBuildings.Clear();
+    SecretBuildings.Clear();
+
+    // ---- UnitTypeClass* / AircraftTypeClass*（asm: sub_513190 ×3 / sub_513560 ×1） ----
+    BaseUnit.Clear();
+    HarvesterUnit.Clear();
+    SecretUnits.Clear();
+    PadAircraft.Clear();
+
+    // ---- InfantryTypeClass* 表（asm: sub_512DC0 ×6） ----
+    AmerParaDropInf.Clear();
+    AllyParaDropInf.Clear();
+    SovParaDropInf.Clear();
+    YuriParaDropInf.Clear();
+    AnimToInfantry.Clear();
+    SecretInfantry.Clear();
+
+    // ---- TerrainTypeClass* 表（asm: sub_67B370 ×1） ----
+    DefaultMirageDisguises.Clear();
+
+    // ---- B) ZeroOutColor + Buffer_Clear：只清 RGB，保留 A ----
+    LocalRadarColor.R = LocalRadarColor.G = LocalRadarColor.B = 0;
+    for (int32 i = 0; i < 0x10; ++i) {
+        ColorAdd[i].R = 0;
+        ColorAdd[i].G = 0;
+        ColorAdd[i].B = 0;
+    }
 }
 
 void RulesClass::Addition_InfantryTypes(CCINIClass* pINI)   { Read_InfantryTypes(pINI); }

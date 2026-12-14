@@ -1,4 +1,5 @@
 #include "AudioMixer.h"
+#include "Audio9Smoke.h"
 
 #include <cmath>
 #include <cstring>
@@ -23,8 +24,19 @@ AudioMixer& AudioMixer::Instance()
     return s_Mixer;
 }
 
+namespace {
+int32 g_OutputFormatCalls = 0;
+}
+
+int32 AudioMixer::GetOutputFormatCallCount()
+{
+    return g_OutputFormatCalls;
+}
+
 void AudioMixer::SetOutputFormat(int32 sampleRate, int32 channels)
 {
+    ++g_OutputFormatCalls;
+
     if (sampleRate < 4000 || sampleRate > 192000)
         sampleRate = 48000;
     if (channels < 1 || channels > 2)
@@ -163,6 +175,21 @@ int32 AudioMixer::StopVoicesByOwner(const void* pOwner)
 {
     if (pOwner == nullptr)
         return 0;
+
+    // wp7/audio9：批量停路改走单路查询/停止入口（语义等价），默认路径不变。
+    if (Audio9SmokeActive())
+    {
+        int32 stopped = 0;
+        for (int32 i = 0; i < kMaxVoices; ++i)
+        {
+            if (IsVoiceActive(i) && Voices[i].Owner == pOwner)
+            {
+                if (StopVoice(i))
+                    ++stopped;
+            }
+        }
+        return stopped;
+    }
 
     int32 stopped = 0;
     for (int32 i = 0; i < kMaxVoices; ++i)

@@ -101,7 +101,7 @@ void ShapeButtonClass::Erase()
     {
         delete static_cast<uint8*>(Shape);   // asm: call delete
         Shape = nullptr;                     // asm: mov [esi+58h],0
-        OwnsShape = false;                   // asm: mov [esi+5Ch],0
+        SetOwnsShape(false);                 // asm: mov [esi+5Ch],0 —— 统一经所有权入口
         Width  = 0;                          // asm: mov [esi+14h],0
         Height = 0;                          // asm: mov [esi+18h],0
     }
@@ -121,7 +121,7 @@ void ShapeButtonClass::SetShape(void* pShape, bool owns)
         delete static_cast<uint8*>(Shape);
 
     Shape = pShape;              // asm: mov [esi+58h],eax
-    OwnsShape = owns;            // asm: mov [esi+5Ch],al
+    SetOwnsShape(owns);          // asm: mov [esi+5Ch],al —— 统一经所有权入口
 }
 
 // ----------------------------------------------------------------------------
@@ -259,7 +259,8 @@ int32 ShapeButtonClass::SelectFrame() const
 
     if (Selected)
     {
-        if (FlashPhase != 0)
+        // 帧号从公开的闪烁查询入口取，绘制链与状态查询共用同一判据。
+        if (GetFlashFlag())
             return 3 + (Pressed ? 1 : 0);
         return Pressed ? 1 : 0;
     }

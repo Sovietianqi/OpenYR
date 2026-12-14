@@ -186,6 +186,11 @@ public:
     // ------------------------------------------------------------------------
     static int32 GetSequenceRecordIndex(Sequence seq);
 
+    // 原版 Sequences 表中 Cheer 的记录下标（见上表序号 32）。项目 Sequence
+    // 枚举没有对应项，但 asm HouseClass_AllCheer (0x50C8C0) 会对每个己方
+    // Techno 调虚表 +0x388 (Cheer) 触发它，故以此下标直接驱动 PlayAnim。
+    static constexpr int32 CheerRecordIndex = 32;
+
     // One 0x24 byte record per entry of the Sequences table.  The original
     // keeps the block at +SequenceData and straddles it with a 0x24 stride.
     //

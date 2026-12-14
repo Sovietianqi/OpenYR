@@ -1,4 +1,5 @@
 #include "AudioOutput.h"
+#include "Audio9Smoke.h"
 #include "AudioMixer.h"
 
 #include <cstdio>
@@ -103,6 +104,11 @@ bool AudioOutput::InitFromEnv()
     }
 
     Enabled = true;
+
+    // asm: InitSound 的"设输出格式"一步。本工程 WAV 头、SDL 请求与混音器
+    // 共用同一组输出参数；后端成功打开后下发给混音器，采样率/声道变化时
+    // 会先 Reset 旧播放位置（见 AudioMixer::SetOutputFormat）。
+    AudioMixer::Instance().SetOutputFormat(48000, 2);
 
     if (FixedFrames != 0)
     {
@@ -348,6 +354,10 @@ void AudioOutput::PumpFrames(uint32 frames)
 
 void AudioOutput::Pump()
 {
+    // wp7/audio9：每帧音频滴答驱动受控场景（门控内自查，默认路径零副作用）。
+    // 放在后端启用检查之前，无 OPENYR_AUDIO 后端时同样能验证加载/播放链。
+    Audio9_RunTick();
+
     if (!Enabled)
         return;
 

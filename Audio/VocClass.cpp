@@ -1,9 +1,11 @@
 #include "VocClass.h"
 #include "AudFile.h"
 #include "Audio.h"
+#include "Audio9Smoke.h"
 #include "AudioMixer.h"
 #include "AudioOutput.h"
 #include "AudioSampleBank.h"
+#include "SampleQuery.h"
 #include "../IO/CCFileClass.h"
 #include "../IO/FileSystem.h"
 #include "../INI/INIClass.h"
@@ -12,6 +14,33 @@
 #include <cstdlib>
 #include <cmath>
 #include <vector>
+
+namespace {
+
+// 一声效的最终增益：自身音量 × SFX 通道 × 环境通道。
+// 放在一处，Play / SetVolume（含 3D 距离衰减）才不会互相覆盖。
+float SfxChannelGain(int32 volume)
+{
+    VocManagerClass* mgr = VocManagerClass::GetInstance();
+    return (static_cast<float>(volume) / 255.0f) *
+           (static_cast<float>(mgr->SFXVolume) / 255.0f) *
+           (static_cast<float>(mgr->AmbientVolume) / 255.0f);
+}
+
+// 全局播报请求探针：记录 OnReady/Launch 的请求，与后端是否真正出声无关。
+static int32 g_PlayGlobalRequests     = 0;
+static int32 g_LastPlayGlobalIndex    = -1;
+static int32 g_LastPlayGlobalPriority = 0;
+static float g_LastPlayGlobalVolume   = 0.0f;
+
+// 倒计时结束音效请求探针：记录 Sound_Effect 的请求与参数，与后端是否
+// 真正出声无关，供受控 smoke 断言"音效被请求"。
+static int32 g_SoundEffectRequests    = 0;
+static int32 g_LastSoundEffectIndex   = -1;
+static bool  g_LastSoundEffectHasPos  = false;
+static CoordStruct g_LastSoundEffectPos;
+
+} // namespace
 
 // ============================================================
 // SoundDefinition
@@ -79,7 +108,8 @@ bool SoundDefinition::AddSample(const char* pName)
     while (*pName == '$' || *pName == '#')                     // asm: loc_4064C7
         ++pName;
 
-    int32 index = Audio_FindSampleIndex(pName);                // asm: call Audio_FindSampleIndex
+    // asm: call Audio_FindSampleIndex —— 经受控查询门面进入同一张索引表。
+    int32 index = SampleQuery::FindSampleIndex(pName);
     if (index == -1) {
         Valid = false;                                         // asm: [edi+0Ch] = 0
         return true;
@@ -353,20 +383,25 @@ bool VocClass::LoadFromAudioBank(const char* pName)
 
 bool VocClass::LoadFromAudioBankByIndex(int32 index)
 {
-    uint32 bytes = 0;
-    const uint8* p = AudioSampleBank::Instance().GetByIndex(index, &bytes);
-    if (p == nullptr || bytes == 0)
+    // asm sub_401C00：先按索引取采样描述块，再从当前样本读满请求长度，
+    // 两步都成功才把字节交给解码器。这里经 SampleQuery 门面走同一条链。
+    AudioSampleInformation info;
+    if (!SampleQuery::GetSampleInformation(index, &info) || info.DataSize <= 0)
         return false;
 
+    std::vector<uint8> raw(static_cast<size_t>(info.DataSize));
+    if (!SampleQuery::ReadCurrentSampleData(index, raw.data(), info.DataSize))
+        return false;
+
+    const int32 n = info.DataSize;
     Unload();
 
-    const int32 n = static_cast<int32>(bytes);
-    if (IsWAVFile(p, n))
-        return ParseWAV(p, n);
-    if (IsVOCFile(p, n))
-        return ParseVOC(p, n);
-    if (IsAUDFile(p, n))
-        return ParseAUD(p, n);
+    if (IsWAVFile(raw.data(), n))
+        return ParseWAV(raw.data(), n);
+    if (IsVOCFile(raw.data(), n))
+        return ParseVOC(raw.data(), n);
+    if (IsAUDFile(raw.data(), n))
+        return ParseAUD(raw.data(), n);
 
     return false;
 }
@@ -510,7 +545,8 @@ void VocClass::Play() {
     AudioMixer& mixer = AudioMixer::Instance();
 
     // Volume 0..255、Pan 0..128（64 为正中）→ 0..1 增益、-1..1 声像。
-    const float gain = static_cast<float>(Volume) / 255.0f;
+    // 增益含 SFX/环境通道，确保选项里的音量滑条对实际输出有效。
+    const float gain = SfxChannelGain(Volume);
     const float pan  = static_cast<float>(Pan) / 64.0f - 1.0f;
 
     mixer.AddVoice(this, VocData, static_cast<uint32>(VocSize),
@@ -576,8 +612,9 @@ void VocClass::SetVolume(int32 volume) {
     if (Volume > 255) Volume = 255;
 
     // 播放中改音量要立刻反映到混音器，否则要等下一次 Play 才生效。
+    // 3D 距离衰减也走这里，必须保留 SFX/环境通道增益。
     if (IsPlaying && AudioOutput::Instance().IsEnabled())
-        AudioMixer::Instance().SetOwnerVolume(this, static_cast<float>(Volume) / 255.0f);
+        AudioMixer::Instance().SetOwnerVolume(this, SfxChannelGain(Volume));
 }
 
 void VocClass::SetPan(int32 pan) {
@@ -741,6 +778,35 @@ bool VocClass::Is3DVoc() const {
 
 static VocManagerClass* g_VocManagerInstance = nullptr;
 
+namespace {
+
+// asm: SoundStream_SetVolumeWithSample (0x5FA4F0)
+//   fld volume / fmul ds:num_16384 / call Float_To_Int_Floor
+//   mov ecx, SoundStream / mov edx, eax / call VocSubClass_SetVolume
+// asm: VocSubClass_SetVolume (0x5640C8)
+//   shl edx, 10h / mov [ecx+8], edx
+// 引擎音量是 1/16384 定点。GameOptionsClass::Apply_Audio_Settings 传进来的
+// 正是 volume*16384；原来的 0..255 钳位把 1.0 截成 255，音量滑条因此无效。
+int32 Units16384To255(int32 units)
+{
+    if (units <= 0) return 0;
+    if (units >= 16384) return 255;
+    return (units * 255) / 16384;
+}
+
+// 主音量/全局音量/静音三者合并后落到唯一的混音总线增益上。
+// 未开启输出后端时不碰混音器，保持无音频环境的回归结果不变。
+void ApplyMixerMaster(int32 globalVolume, int32 masterVolume, bool mute)
+{
+    if (!AudioOutput::Instance().IsEnabled()) return;
+    const float gain = mute ? 0.0f :
+        (static_cast<float>(globalVolume) / 255.0f) *
+        (static_cast<float>(masterVolume) / 255.0f);
+    AudioMixer::Instance().SetMasterVolume(gain);
+}
+
+} // namespace
+
 VocManagerClass::VocManagerClass()
     : ActiveCount(0), ChannelCount(MAX_VOC_CHANNELS), GlobalVolume(255), GlobalMute(false)
     , MasterVolume(255), SFXVolume(255), SpeechVolume(255), AmbientVolume(255)
@@ -784,7 +850,10 @@ int32 VocManagerClass::Play(VocClass* voc, int32 priority) {
     Channels[channel].Frequency = voc->Frequency;
 
     voc->SetChannel(channel);
+    // voc->Play() 内部已用 SfxChannelGain 把 SFX/环境通道增益算进去
+    // （asm: VocSubClass_SetVolume，0x5640C8），这里不再重复写混音器。
     voc->Play();
+
     ++ActiveCount;
     return channel;
 }
@@ -843,6 +912,15 @@ void VocManagerClass::UpdateAll() {
             if (!Channels[i].Voc->IsPlaying) {
                 Stop(i);
             } else if (Channels[i].Voc->Is3D) {
+                // wp7/audio9：每帧 3D 跟随听者时把定位/距离入口接回真实链。
+                // 写入的是当前值，等价无副作用的刷新。
+                if (Audio9SmokeActive()) {
+                    VocClass* p3D = Channels[i].Voc;
+                    p3D->Set3D(true);
+                    p3D->Set3DPosition(p3D->SourcePosition.X, p3D->SourcePosition.Y,
+                                       p3D->SourcePosition.Z);
+                    p3D->Set3DDistance(p3D->MinDistance, p3D->MaxDistance);
+                }
                 Channels[i].Voc->Calculate3DVolumeAndPan(ListenerPosition);
                 Channels[i].Volume = Channels[i].Voc->Volume;
                 Channels[i].Pan = Channels[i].Voc->Pan;
@@ -876,37 +954,50 @@ void VocManagerClass::SetFrequency(int32 channel, int32 frequency) {
 }
 
 void VocManagerClass::SetGlobalVolume(int32 volume) {
-    GlobalVolume = volume;
-    if (GlobalVolume < 0) GlobalVolume = 0;
-    if (GlobalVolume > 255) GlobalVolume = 255;
+    GlobalVolume = Units16384To255(volume);
+    ApplyMixerMaster(GlobalVolume, MasterVolume, GlobalMute);
 }
 
 void VocManagerClass::SetMasterVolume(int32 volume) {
-    MasterVolume = volume;
-    if (MasterVolume < 0) MasterVolume = 0;
-    if (MasterVolume > 255) MasterVolume = 255;
+    MasterVolume = Units16384To255(volume);
+    ApplyMixerMaster(GlobalVolume, MasterVolume, GlobalMute);
 }
 
 void VocManagerClass::SetSFXVolume(int32 volume) {
-    SFXVolume = volume;
-    if (SFXVolume < 0) SFXVolume = 0;
-    if (SFXVolume > 255) SFXVolume = 255;
+    SFXVolume = Units16384To255(volume);
+    // 已在播放的路也要立刻跟上音量变化，否则要等下一次 Play 才生效。
+    if (AudioOutput::Instance().IsEnabled()) {
+        for (int32 i = 0; i < MAX_VOC_CHANNELS; ++i) {
+            if (Channels[i].IsActive && Channels[i].Voc)
+                AudioMixer::Instance().SetOwnerVolume(
+                    Channels[i].Voc, SfxChannelGain(Channels[i].Voc->Volume));
+        }
+    }
 }
 
 void VocManagerClass::SetSpeechVolume(int32 volume) {
-    SpeechVolume = volume;
-    if (SpeechVolume < 0) SpeechVolume = 0;
-    if (SpeechVolume > 255) SpeechVolume = 255;
+    SpeechVolume = Units16384To255(volume);
+    // EVA 语音不占 VocManager 通道，由 VoxClass 在起播时读取 SpeechVolume。
 }
 
 void VocManagerClass::SetAmbientVolume(int32 volume) {
-    AmbientVolume = volume;
-    if (AmbientVolume < 0) AmbientVolume = 0;
-    if (AmbientVolume > 255) AmbientVolume = 255;
+    AmbientVolume = Units16384To255(volume);
+    if (AudioOutput::Instance().IsEnabled()) {
+        for (int32 i = 0; i < MAX_VOC_CHANNELS; ++i) {
+            if (Channels[i].IsActive && Channels[i].Voc)
+                AudioMixer::Instance().SetOwnerVolume(
+                    Channels[i].Voc, SfxChannelGain(Channels[i].Voc->Volume));
+        }
+    }
 }
 
 void VocManagerClass::SetMute(bool mute) {
     GlobalMute = mute;
+    ApplyMixerMaster(GlobalVolume, MasterVolume, GlobalMute);
+
+    // wp7/audio9：全局静音同时下发给 AudioManager，覆盖流/样本总线。
+    if (Audio9SmokeActive())
+        AudioManager::Instance()->MuteAll(mute);
 }
 
 void VocManagerClass::SetListenerPosition(int32 x, int32 y, int32 z) {
@@ -1456,6 +1547,13 @@ void VocClass::DeleteAll()
     // asm: VocClass_DeleteAll 先清 AudioBufferNewest 实例链（asm:1629..），
     // 再逐个删除声音定义，避免实例上的 Owner 变成悬垂指针。
     ResetInstances();
+
+    // wp7/audio9：声音定义重建时一并丢掉按名/按下标缓存的共享样本，
+    // 避免旧定义的 PCM 在重新解析后继续被复用。
+    if (Audio9SmokeActive()) {
+        ClearSharedCache();
+        Audio9Probe("delete all shared cache cleared");
+    }
 
     if (!g_pSoundDefinitions)
         return;
@@ -2035,6 +2133,28 @@ void Play_Definition_Sample(SoundDefinition* pDef, int32 gainUnits, int32 pan)
     pSample->SetVolume(vol);
     pSample->SetPan(pan / 128);        // 0..0x4000 -> 0..128
     pSample->Play();
+
+    // wp7/audio9：真实 SFX 事件同时驱动 AudioManager 的样本生命周期。
+    // 同一份 PCM 经 LoadSampleFromMemory 复制进 AudioSample，由 PlaySample
+    // 施加总线音量/声像；结束后的对象由 AudioManager::Shutdown 统一释放。
+    // 只接前 4 次，避免每帧重复触发的音效把冒烟日志刷爆。
+    if (Audio9SmokeActive() && AudioSampleBank::Instance().IsOpen()) {
+        static int32 s_Audio9Wired = 0;
+        if (s_Audio9Wired < 4) {
+            ++s_Audio9Wired;
+            AudioSampleData data;
+            data.Data = pSample->VocData;              // 非拥有，LoadSampleFromMemory 会复制
+            data.DataSize = static_cast<uint32>(pSample->VocSize);
+            data.SampleRate = static_cast<uint32>(pSample->SampleRate);
+            data.NumChannels = static_cast<uint32>(pSample->Channels);
+            data.BitsPerSample = static_cast<uint32>(pSample->BitsPerSample);
+            data.BytesPerSample = static_cast<uint32>(pSample->BitsPerSample / 8);
+            data.Format = 1;
+            AudioSample* pManaged = AudioManager::Instance()->LoadSampleFromMemory(data);
+            if (pManaged != nullptr)
+                AudioManager::Instance()->PlaySample(pManaged, gain, pan / 128);
+        }
+    }
 }
 }
 
@@ -2048,9 +2168,52 @@ void VocClass::Set_Sound_Effect_Enabled(bool on)
     g_SoundEffectEnabled = on;
 }
 
+void VocClass::PlayGlobal(int32 index, int32 priority, float volume)
+{
+    ++g_PlayGlobalRequests;
+    g_LastPlayGlobalIndex    = index;
+    g_LastPlayGlobalPriority = priority;
+    g_LastPlayGlobalVolume   = volume;
+
+    // 全局音：无监听器坐标。走 PlayIndexAtPos 接回真实实例链，
+    // ReadySoundPriority 作为实例 argument（与 asm 全局播放同构）。
+    PlayIndexAtPos(index, nullptr, priority);
+}
+
+int32 VocClass::GetPlayGlobalRequestCount() { return g_PlayGlobalRequests; }
+int32 VocClass::GetLastPlayGlobalIndex() { return g_LastPlayGlobalIndex; }
+int32 VocClass::GetLastPlayGlobalPriority() { return g_LastPlayGlobalPriority; }
+float VocClass::GetLastPlayGlobalVolume() { return g_LastPlayGlobalVolume; }
+void VocClass::ResetPlayGlobalRequests()
+{
+    g_PlayGlobalRequests     = 0;
+    g_LastPlayGlobalIndex    = -1;
+    g_LastPlayGlobalPriority = 0;
+    g_LastPlayGlobalVolume   = 0.0f;
+}
+
+int32 VocClass::GetSoundEffectRequestCount() { return g_SoundEffectRequests; }
+int32 VocClass::GetLastSoundEffectIndex()   { return g_LastSoundEffectIndex; }
+bool  VocClass::GetLastSoundEffectHasPos()  { return g_LastSoundEffectHasPos; }
+CoordStruct VocClass::GetLastSoundEffectPos() { return g_LastSoundEffectPos; }
+void VocClass::ResetSoundEffectRequests()
+{
+    g_SoundEffectRequests   = 0;
+    g_LastSoundEffectIndex  = -1;
+    g_LastSoundEffectHasPos = false;
+    g_LastSoundEffectPos    = CoordStruct();
+}
+
 void* VocClass::Sound_Effect(int32 index, const CoordStruct* pPos,
                              VocSoundAnchor* pAnchor)
 {
+    // 请求侧取证：无论后端静音与否都记录本次入口参数。
+    ++g_SoundEffectRequests;
+    g_LastSoundEffectIndex = index;
+    g_LastSoundEffectHasPos = (pPos != nullptr);
+    if (pPos != nullptr)
+        g_LastSoundEffectPos = *pPos;
+
     // asm: mov al,byte_8464AC / test al,al / jnz loc_7509F2
     if (!g_SoundEffectEnabled)
         return nullptr;

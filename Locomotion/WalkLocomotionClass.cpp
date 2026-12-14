@@ -52,6 +52,17 @@ inline bool IsDefaultPos(const CoordStruct& c)
 // 高度容差：同格判定时 Z 之差不超过它即视为"就在此地"。
 constexpr int32 kCellZTolerance = 128;
 constexpr int32 kLeptonPerCell = 256;
+
+// asm: sub_4B0F20 (Drive 的每帧仿真，Walk 共用同一速度单位) 里
+//   `var_C8 = 旧余量 + FootClass_GetCurrentSpeed()`，跨格门限是 7，
+//   位移用 `sub_75F540(..., var_C8 * dbl_7E7FA8)` 插值，而
+//   dbl_7E7FA8 = 1/7、一格 = 256 lepton。
+//   即 GetCurrentSpeed() 的 1 个单位 = 1/7 格 = 256/7 lepton。
+//   旧实现直接把它当 lepton/帧用，步兵因此只有 asm 速度的 7/256。
+constexpr int32 SpeedUnitsToLepton(int32 units)
+{
+    return (units * kLeptonPerCell) / 7;
+}
 } // namespace
 
 WalkLocomotionClass::WalkLocomotionClass()
@@ -565,7 +576,7 @@ bool WalkLocomotionClass::Process()
     Do_Turn(CoordMath::DirectionTo(CurrentCoord, target));
 
     // ---- 逐格推进 ----
-    const int32 effectiveSpeed = GetCurrentSpeed();
+    const int32 effectiveSpeed = SpeedUnitsToLepton(GetCurrentSpeed());
     SpeedAccum += (effectiveSpeed > 0) ? effectiveSpeed : 1;
 
     IsReallyMovingNow = false;
@@ -624,7 +635,7 @@ void WalkLocomotionClass::UpdatePosition()
     CoordStruct cellCenter = CoordMath::CellToCoord(aimCell);
 
     // 水平插值：按速度向前推进，不允许越过格中心。
-    const int32 speed = GetCurrentSpeed();
+    const int32 speed = SpeedUnitsToLepton(GetCurrentSpeed());
     int32 dx = cellCenter.X - CurrentCoord.X;
     int32 dy = cellCenter.Y - CurrentCoord.Y;
     const int32 dist = static_cast<int32>(std::sqrt(

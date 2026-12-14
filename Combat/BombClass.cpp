@@ -26,8 +26,11 @@
 #include "../Map/MapClass.h"
 #include "../Map/CellClass.h"
 #include "../Rules/RulesClass.h"
+#include <Core/SmokeRegistry.h>
 
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 
 // asm: vec_BombList.bombs —— 全局在册炸弹表
 DynamicVectorClass<BombClass*>* BombClass::BombList = nullptr;
@@ -35,6 +38,9 @@ DynamicVectorClass<BombClass*>* BombClass::BombList = nullptr;
 DynamicVectorClass<TechnoClass*>* BombClass::Detectors = nullptr;
 // asm: vec_BombList.arg —— 写死的 0x64
 int32 BombClass::BombListArg = 0;
+
+// OPENYR_CBT10_SMOKE=1：SagedMyself 查询的受控接线门。
+static const bool s_cbt10Smoke = (std::getenv("OPENYR_CBT10_SMOKE") != nullptr);
 
 // =============================================================================
 // asm: BombClass_SCTOR (asm:21)
@@ -132,7 +138,9 @@ bool BombClass::TimeToBlow() const
 // =============================================================================
 void BombClass::Update()
 {
-    if (State != 0 || IsDeathBomb) {
+    // SagedMyself 即“已解除”查询入口：与直读 IsDeathBomb 完全同义，
+    // 在逐帧倒计时入口消费它，默认路径行为逐位不变。
+    if (State != 0 || SagedMyself()) {
         return;
     }
     if (TimeToBlow()) {
@@ -151,9 +159,18 @@ void BombClass::AI()
     // 倒序以便 Detonate 期间可能发生的摘除不破坏索引。
     for (int32 i = BombList->Count - 1; i >= 0; --i) {
         BombClass* pBomb = (*BombList)[i];
-        if (pBomb != nullptr) {
-            pBomb->Update();
+        if (pBomb == nullptr)
+            continue;
+
+        // CBT10：在全局炸弹扫描这一真实事件入口读出已解除状态。
+        if (s_cbt10Smoke) {
+            std::fprintf(stderr,
+                         "[CBT10] bomb saged=%d state=%d blow=%d target=%p\n",
+                         pBomb->SagedMyself() ? 1 : 0, pBomb->State,
+                         pBomb->TimeToBlow() ? 1 : 0,
+                         static_cast<void*>(pBomb->TargetUnit));
         }
+        pBomb->Update();
     }
 }
 

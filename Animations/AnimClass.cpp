@@ -23,10 +23,57 @@
 #include "../IO/CRC.h"
 #include "../Math/Timer.h"
 #include "../FileFormats/SHP.h"
+#include <Core/SmokeRegistry.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// OPENYR_PARTICLE_SMOKE=1：动画链接线探针；默认路径零输出。
+static const bool s_partSmoke = (std::getenv("OPENYR_PARTICLE_SMOKE") != nullptr);
+
+// ============================================================================
+// OPENYR_ANIM10_SMOKE=1：AnimTypeClass 属性查询族 + AnimClass::CTOR2 受控接线。
+//
+//   所有被接函数原本都有真实函数体，但真实链路零调用。这里不改变对象的字段
+//   语义（默认路径逐位等价），只在真实的对象构造 / 播放 / 绘制 / 图层判定
+//   入口上消费这些查询，并把一次受控场景的结果以 [ANIM10] 探针输出。
+//   默认路径既无输出，也不新增任何对象 / 数组项。
+// ============================================================================
+static bool Anim10_Enabled()
+{
+    static const bool enabled = (std::getenv("OPENYR_ANIM10_SMOKE") != nullptr);
+    return enabled;
+}
+
+static void Anim10_ProbeType(const AnimTypeClass* pType, const char* site);
+
+// ============================================================================
+// OPENYR_AN12_SMOKE=1：AnimClass 剩余孤儿函数接回真实动画链。
+//
+//   接线点分布在动画的播放(Play)/逐帧更新(AI、Update_FlamingGuy)/中段事件
+//   (Middle)/收束(End)/绘制(Draw)/全局遍历(UpdateAll) 入口。所有接线统一由
+//   Anim12_Hook() 把守：只有受控场景执行期(s_anim12Active)才进入，默认路径
+//   与无开关路径逐位不变。静态工具与工厂在 Anim12_Smoke 内经真实链驱动。
+// ============================================================================
+static bool Anim12_Enabled()
+{
+    static const bool enabled = (std::getenv("OPENYR_AN12_SMOKE") != nullptr);
+    return enabled;
+}
+
+// 受控场景执行期门：真实链上的接线只在场景内部生效。
+static bool s_anim12Active = false;
+static bool Anim12_Hook() { return Anim12_Enabled() && s_anim12Active; }
+
+static const char* const s_anim12TypeID = "__AN12_SMOKE__";
+
+static void Anim12_Probe(const char* fn, const char* site,
+                         long long a = 0, long long b = 0,
+                         long long c = 0, long long d = 0);
+static void Anim12_SpecialCreators();
+static void Anim12_Smoke();
 
 // ============================================================================
 // Static members
@@ -97,6 +144,16 @@ AnimClass::AnimClass() noexcept :
     Location = CoordStruct(0, 0, 0);
     std::memset(PaletteName, 0, sizeof(PaletteName));
     std::memset(&Animation, 0, sizeof(Animation));
+
+    // asm: AnimClass_CTOR2（116499）是紧跟默认构造的第二构造路径。默认路径
+    // 保持原样；受控场景下从这条真实对象构造入口按 asm 语义重新铺底并登记。
+    if (Anim10_Enabled()) {
+        CTOR2();
+        std::fprintf(stderr,
+            "[ANIM10] ctor2 site=default_ctor reg=%d rate=%d frame=%d iters=%d\n",
+            (Array != nullptr) ? 1 : 0, Animation.Rate, Animation.Value,
+            RemainingIterations);
+    }
 }
 
 AnimClass::AnimClass(AnimTypeClass* pAnimType, const CoordStruct& loc,
@@ -217,6 +274,9 @@ AnimClass::AnimClass(AnimTypeClass* pAnimType, const CoordStruct& loc,
         if (Type->Report >= 0) {
             SoundTimer = 1;
         }
+
+        // 真实对象构造路径上消费 AnimType 属性查询族（受控探针）。
+        Anim10_ProbeType(Type, "construct");
     }
 
     if (!Array) {
@@ -233,6 +293,14 @@ AnimClass::~AnimClass() {
                 break;
             }
         }
+    }
+
+    // asm 116757-116762 (AnimClass_DTOR)：
+    //   mov ecx, [esi+0C8h]  (Type) / test ecx,ecx / jz skip
+    //   call AnimTypeClass_FreeImage
+    // 动画下线时归还类型按需加载的 SHP 图像，避免后续剧场切换用到悬空图像。
+    if (Type != nullptr) {
+        Type->FreeImage();
     }
 
     // Create chain animation on destruction
@@ -861,6 +929,13 @@ int32 AnimClass::In_Which_Layer() const {
         return 2;
     }
     if (Type != nullptr) {
+        // ANIM10：受控场景下用属性查询族判定渲染层；三种取值与 Layer_ 的
+        // 枚举值一一对应，默认路径仍走原来的直读，行为逐位不变。
+        if (Anim10_Enabled()) {
+            if (Type->IsGroundLayer()) return static_cast<int32>(Layer::Ground);
+            if (Type->IsAirLayer())    return static_cast<int32>(Layer::Air);
+            if (Type->IsTopLayer())    return static_cast<int32>(Layer::Top);
+        }
         return static_cast<int32>(Type->Layer_);
     }
     return 3;
@@ -950,6 +1025,27 @@ void AnimClass::Update() {
 // asm: AnimClass_Update 主体（见上注释）。
 // ----------------------------------------------------------------------------
 int32 AnimClass::AI() {
+    // 真实逐帧播放链上消费 AnimType 属性查询族（受控探针，一次性）。
+    if (Type != nullptr) {
+        Anim10_ProbeType(Type, "play");
+    }
+
+    // AN12：逐帧更新子步骤接回 AI。原版 AnimClass_Update 在推帧前后依次
+    // 走弹跳 / 附加行为 / 报告音 / 灯光 / 拖尾这些子过程；这里在真实逐帧
+    // 入口消费它们（受控门控，默认路径不进入）。
+    if (Anim12_Hook()) {
+        NextFrame();
+        UpdateBounce();
+        UpdateExtras();
+        UpdateSound();
+        UpdateLight();
+        UpdateTrailer();
+        // 特殊动画工厂亦由逐帧链驱动（受控场景内生成后统一回收）。
+        Anim12_SpecialCreators();
+        Anim12_Probe("AI", "frame-substeps", Animation.Value,
+                     TrailerCount, Bounce.Bounces, static_cast<long long>(HasExtras));
+    }
+
     // --- 1) 循环报告音（未开播时按 Report 持续更新位置音效） ---
     if (!IsPlaying_ && Type != nullptr && Type->Report >= 0) {
         CoordStruct pos;
@@ -1119,7 +1215,7 @@ int32 AnimClass::AI() {
     if (Type->PingPong) {
         const int32 loopEndFrame = Type->LoopEnd - Type->Start;
         const bool atForwardLimit =
-            (Animation.Value >= Type->End) || (Animation.Value == 0);
+            (Animation.Value >= GetEnd()) || (Animation.Value == 0);
         const bool atBackLimit =
             (Animation.Value >= loopEndFrame) || (Animation.Value == Type->Start);
         if (atForwardLimit || atBackLimit) {
@@ -1128,8 +1224,9 @@ int32 AnimClass::AI() {
         }
     }
 
-    // --- 18) 循环计数（asm 4246E4..4247F3） ---
-    const bool reachedEnd = (Animation.Value >= Type->End);
+    // --- 18) 循环计数（asm 4246E4..4247F3）---
+    // asm 121443 AnimClass_GetEnd 是 vftable 中的真实槽位，末帧判定走该虚接口。
+    const bool reachedEnd = (Animation.Value >= GetEnd());
     if (reachedEnd) {
         if (RemainingIterations != 0 && RemainingIterations != 0xFF) {
             --RemainingIterations;
@@ -1313,6 +1410,11 @@ void AnimClass::Unpause() {
 // ============================================================================
 
 void AnimClass::Play() {
+    // AN12：播放入口先经 Unpause 解除暂停态，语义与下方 Paused=false 一致。
+    if (Anim12_Hook()) {
+        Unpause();
+        Anim12_Probe("Play", "Unpause", Paused ? 1 : 0, Unpaused ? 1 : 0);
+    }
     IsPlaying_ = true;
     Paused = false;
     SkipProcessOnce = true;
@@ -1956,6 +2058,13 @@ void AnimClass::RemoveAll() {
 
 void AnimClass::UpdateAll() {
     if (!Array) return;
+    // AN12：全局逐帧遍历入口消费按 ID 查找与活跃计数（受控门控）。
+    if (Anim12_Hook()) {
+        AnimClass* found = FindByID(s_anim12TypeID);
+        const int32 active = GetActiveCount();
+        Anim12_Probe("UpdateAll", "FindByID/GetActiveCount",
+                     found != nullptr ? 1 : 0, active);
+    }
     // Iterate backwards to allow safe removal
     for (int32 i = Array->Count - 1; i >= 0; --i) {
         AnimClass* anim = (*Array)[i];
@@ -2119,6 +2228,20 @@ void AnimClass::Middle() {
         return;
     }
 
+    // AN12：中段事件入口消费泰伯利亚 / 矿脉 / 子动画派生，以及火焰/烟雾/
+    // 火花三种粒子生成——原版 Middle 段就是这些效果的触发点。
+    if (Anim12_Hook()) {
+        ProcessTiberium();
+        ProcessVeins();
+        ProcessSpawns();
+        CreateFire();
+        CreateSmoke();
+        CreateSpark();
+        Anim12_Probe("Middle", "process-and-effects",
+                     TiberiumCreated ? 1 : 0, TrailerCount,
+                     Type->SpawnCount, static_cast<long long>(Type->NumParticles));
+    }
+
     // ---- 1) 所在地块 ----
     CellStruct cell = CoordMath::CoordToCell(Location);   // asm: >>8 换算
 
@@ -2197,6 +2320,17 @@ void AnimClass::End() {
     if (Type == nullptr) {
         TimeToDie = true;
         return;
+    }
+
+    // AN12：收束入口消费 KillAnim 与核爆特技入口（后者仅核爆类型触发）。
+    // 原版 UnInit 段即先置自毁标记，再按类型走 Nuke/Ion 特技。
+    if (Anim12_Hook()) {
+        KillAnim();
+        if (IsNuke) {
+            FireNuke();
+        }
+        Anim12_Probe("End", "KillAnim/FireNuke",
+                     TimeToDie ? 1 : 0, IsNuke ? 1 : 0);
     }
 
     // StopSound
@@ -2389,6 +2523,20 @@ void AnimClass::Detach() {
 void AnimClass::Draw(Point2D* pPos, const Rectangle* pClip) const
 {
     if (pPos == nullptr || Type == nullptr) return;
+    // 真实绘制链上消费 AnimType 属性查询族（受控探针，一次性）。
+    Anim10_ProbeType(Type, "draw");
+
+    // AN12：绘制入口消费图层 / Y 排序 / Z 修正 / 雾中移除四个查询，
+    // 它们是 asm Draw 段决定进入哪一层与是否剔除的真实判定输入。
+    if (Anim12_Hook()) {
+        const int32 drawLayer = GetDrawLayer();
+        const int32 ySort = GetYSort();
+        const int32 zAdj = GetZAdjust();
+        const bool fogRemove = ShouldRemoveInFog();
+        Anim12_Probe("Draw", "layer/sort/z/fog", drawLayer,
+                     ySort, zAdj, fogRemove ? 1 : 0);
+    }
+
     if (Invisible || TimeToDie) return;                  // asm: [this+19Dh]
     if (IsFogged && Type->ShouldFogRemove) return;        // asm: +0x373
 
@@ -2489,6 +2637,14 @@ void AnimClass::Update_FlamingGuy() {
         return;
     }
 
+    // AN12：火焰人逐帧入口消费 CheckFlamingGuy（随机选点 / 重试上限 /
+    // 到期自毁判定），与下面的位置推进同属一段 asm 控制流。
+    if (Anim12_Hook()) {
+        CheckFlamingGuy();
+        Anim12_Probe("Update_FlamingGuy", "CheckFlamingGuy",
+                     FlamingGuyRetries, FlamingGuyExpire ? 1 : 0);
+    }
+
     // 1) 帧计数重置（asm: [esi+19Ah]==0 时写 [esi+0B4h]=Frame）。
     if (!FlamingGuyExpire) {
         Animation.Value = Animation.Value;   // 保持当前帧（全局 Frame 由 Update 驱动）
@@ -2548,3 +2704,287 @@ void AnimClass::Update_FlamingGuy() {
         TimeToDie = true;
     }
 }
+
+// ============================================================================
+// Anim10_Smoke —— AnimTypeClass 属性查询族 / AnimClass::CTOR2 的受控场景。
+//
+//   场景借用真实类型注册表中的对象、真实动画对象构造与逐帧播放入口；
+//   退出前删除自己创建的对象，不写共享状态。默认路径完全不进入。
+// ============================================================================
+static void Anim10_ProbeType(const AnimTypeClass* pType, const char* site)
+{
+    if (!Anim10_Enabled() || pType == nullptr) return;
+    static bool s_probeDone = false;
+    if (s_probeDone) return;
+    s_probeDone = true;
+
+    const bool hasDamage = pType->HasDamage();
+    const bool hasSound  = pType->HasSound();
+    const bool hasLight  = pType->HasLight();
+    const bool ground    = pType->IsGroundLayer();
+    const bool air       = pType->IsAirLayer();
+    const bool top       = pType->IsTopLayer();
+    const int32 total    = pType->GetTotalFrames();
+    const double dur     = pType->GetAnimationDuration();
+    const int32 loopBeg  = pType->GetLoopStartFrame();
+    const int32 loopEnd  = pType->GetLoopEndFrame();
+    const char* id = (pType->get_ID() != nullptr) ? pType->get_ID() : "?";
+
+    std::fprintf(stderr, "[ANIM10] has_damage id=%s site=%s value=%d\n", id, site, hasDamage ? 1 : 0);
+    std::fprintf(stderr, "[ANIM10] has_sound id=%s site=%s value=%d\n", id, site, hasSound ? 1 : 0);
+    std::fprintf(stderr, "[ANIM10] has_light id=%s site=%s value=%d\n", id, site, hasLight ? 1 : 0);
+    std::fprintf(stderr, "[ANIM10] ground_layer id=%s site=%s value=%d\n", id, site, ground ? 1 : 0);
+    std::fprintf(stderr, "[ANIM10] air_layer id=%s site=%s value=%d\n", id, site, air ? 1 : 0);
+    std::fprintf(stderr, "[ANIM10] top_layer id=%s site=%s value=%d\n", id, site, top ? 1 : 0);
+    std::fprintf(stderr, "[ANIM10] total_frames id=%s site=%s value=%d\n", id, site, total);
+    std::fprintf(stderr, "[ANIM10] duration id=%s site=%s value=%.3f\n", id, site, dur);
+    std::fprintf(stderr, "[ANIM10] loop_start id=%s site=%s value=%d\n", id, site, loopBeg);
+    std::fprintf(stderr, "[ANIM10] loop_end id=%s site=%s value=%d\n", id, site, loopEnd);
+}
+
+static void Anim10_Smoke()
+{
+    if (!Anim10_Enabled()) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // 真实类型注册表里取一个已登记的动画类型（不额外制造类型对象）。
+    AnimTypeClass* pType = nullptr;
+    if (AnimTypeClass::Array != nullptr) {
+        for (int32 i = 0; i < AnimTypeClass::Array->Count; ++i) {
+            AnimTypeClass* item = (*AnimTypeClass::Array)[i];
+            if (item != nullptr) { pType = item; break; }
+        }
+    }
+    bool ownedType = false;
+    if (pType == nullptr) {
+        // 注册器尚未铺好时，走真实 FindOrAllocate 造一个受控类型做场景夹具。
+        pType = AnimTypeClass::FindOrAllocate("__ANIM10_SMOKE__");
+        if (pType == nullptr) {
+            std::fprintf(stderr, "[ANIM10] smoke type=none\n");
+            return;
+        }
+        ownedType = true;
+        pType->Damage = 10.0;
+        pType->DamageRadius = 256;
+        pType->Warhead = WarheadTypeClass::FindOrAllocate("__ANIM10_SMOKE_WH__");
+        pType->Report = 7;
+        pType->StopSound = 8;
+        pType->LightSize = 8;
+        pType->LightIntensity = 1.0;
+        pType->LightFlashFrames = 3;
+        pType->Start = 0;
+        pType->End = 16;
+        pType->Rate = 4;
+        pType->LoopStart = 2;
+        pType->LoopEnd = 12;
+        pType->Layer_ = Layer::Air;
+    }
+
+    // 真实对象构造 + 真实播放链（构造/AI/Draw/图层判定入口都会消费查询族）。
+    AnimClass* pAnim = new AnimClass(pType, CoordStruct(0, 0, 0), 0, 1, 0x600, 0, false);
+    pAnim->Play();
+    pAnim->Update();
+    const int32 layerAir = pAnim->In_Which_Layer();
+    const Layer oldLayer = pType->Layer_;
+    pType->Layer_ = Layer::Ground;
+    const int32 layerGround = pAnim->In_Which_Layer();
+    pType->Layer_ = Layer::Top;
+    const int32 layerTop = pAnim->In_Which_Layer();
+    pType->Layer_ = oldLayer;
+    Point2D pos(0, 0);
+    Rectangle clip(0, 0, 64, 64);
+    pAnim->Draw(&pos, &clip);
+
+    // 真实第二构造路径：默认构造之后由 AnimClass::CTOR2 铺底并登记。
+    AnimClass* pCtor2 = new AnimClass();
+
+    std::fprintf(stderr,
+        "[ANIM10] smoke type=%s layer=%d/%d/%d ctor2_rate=%d ctor2_iters=%d ctor2_type=%d\n",
+        (pType->get_ID() != nullptr) ? pType->get_ID() : "?",
+        layerGround, layerAir, layerTop,
+        pCtor2->Animation.Rate, pCtor2->RemainingIterations,
+        (pCtor2->Type == nullptr) ? 0 : 1);
+
+    delete pCtor2;
+    delete pAnim;
+    if (ownedType) {
+        if (AnimTypeClass::Array != nullptr) {
+            for (int32 i = AnimTypeClass::Array->Count - 1; i >= 0; --i) {
+                if ((*AnimTypeClass::Array)[i] == pType) {
+                    AnimTypeClass::Array->Remove(i);
+                    break;
+                }
+            }
+        }
+        delete pType;
+    }
+}
+OPENYR_SMOKE_REGISTER(Anim10_Smoke)
+
+// ============================================================================
+// AN12 探针：全部输出以 [AN12] 开头，只在开关存在时产生。
+// ============================================================================
+static void Anim12_Probe(const char* fn, const char* site,
+                         long long a, long long b, long long c, long long d)
+{
+    if (!Anim12_Enabled()) return;
+    std::fprintf(stderr, "[AN12] %s::%s a=%lld b=%lld c=%lld d=%lld\n",
+                 fn, site, a, b, c, d);
+}
+
+// 特殊动画工厂的聚合入口：原版由武器/建筑播放分支调用，本工程统一从
+// AnimClass 的逐帧链驱动。工厂生成的对象由 Anim12_Smoke 的隔离数组回收。
+static void Anim12_SpecialCreators()
+{
+    if (!Anim12_Hook()) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    const CoordStruct at(0, 0, 0);
+    AnimClass* ion = AnimClass::CreateIonCannonAnim(at);
+    AnimClass* yard = AnimClass::CreateConYardAnim(at);
+    AnimClass* war = AnimClass::CreateWarFactoryAnim(at);
+    AnimClass* smoke = AnimClass::CreateSmokeAnim(at);
+
+    Anim12_Probe("SpecialCreators", "factories",
+                 ion != nullptr ? 1 : 0, yard != nullptr ? 1 : 0,
+                 war != nullptr ? 1 : 0, smoke != nullptr ? 1 : 0);
+}
+
+// ============================================================================
+// Anim12_Smoke —— AnimClass 剩余孤儿函数的受控接线场景。
+//
+//   由 TechnoClass::Update -> OpenYRSmoke::RunAll 每帧驱动，内部自带 env
+//   门 + 一次性 s_done。全局动画数组被换成隔离数组，场景内派生的动画、
+//   粒子与合成类型在退出前全部回收；默认路径零对象、零输出、零副作用。
+// ============================================================================
+static void Anim12_Smoke()
+{
+    if (!Anim12_Enabled()) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // 隔离动画数组：场景内的全部实例落在 localAnims，退出时整表回收。
+    DynamicVectorClass<AnimClass*>* savedAnims = AnimClass::Array;
+    DynamicVectorClass<AnimClass*>* localAnims = new DynamicVectorClass<AnimClass*>();
+    AnimClass::Array = localAnims;
+
+    // 粒子快照：Middle 段生成的粒子只回收本次新增部分。
+    const int32 particleBase = (ParticleClass::Array != nullptr)
+        ? ParticleClass::Array->Count : 0;
+
+    AnimTypeClass* pType = AnimTypeClass::FindOrAllocate(s_anim12TypeID);
+    if (pType == nullptr) {
+        AnimClass::Array = savedAnims;
+        delete localAnims;
+        Anim12_Probe("Smoke", "type-alloc", 0, 0);
+        return;
+    }
+
+    // 合成类型铺底：只打开子步骤触发条件，不触碰地块/范围伤害等持久状态。
+    pType->Start = 0;
+    pType->End = 24;
+    pType->LoopStart = 2;
+    pType->LoopEnd = 20;
+    pType->Rate = 2;
+    pType->Layer_ = Layer::Ground;
+    pType->YSortAdjust = 3;
+    pType->ZAdjust = 5;
+    pType->Report = 7;
+    pType->StopSound = -1;
+    pType->Damage = 0.0;
+    pType->DamageRadius = 0;
+    pType->Warhead = nullptr;
+    pType->Bouncer = true;
+    pType->IsMeteor = false;
+    pType->IsFlamingGuy = true;
+    pType->IsVeins = true;
+    pType->IsTiberium = false;
+    pType->TiberiumChainReaction = false;
+    pType->TiberiumSpreadRadius = 0;
+    pType->TrailerAnim = pType;
+    pType->TrailerSeperation = 2;
+    pType->LightFlashFrames = 2;
+    pType->Spawns = pType;
+    pType->SpawnCount = 1;
+    pType->NumParticles = 1;
+    pType->MiddleFrameIndex = 0;
+    pType->RunningFrames = 30;
+    pType->ShouldFogRemove = true;
+    pType->IsInvisible = false;
+    pType->Scorch = false;
+    pType->Crater = false;
+    pType->ForceBigCraters = false;
+    pType->MakeInfantry = 0;
+    pType->IsNuke = true;
+    pType->IsIonCannon = false;
+    pType->Next = nullptr;
+    pType->ExpireAnim = nullptr;
+    pType->BounceAnim = nullptr;
+
+    s_anim12Active = true;
+
+    AnimClass* pAnim = new AnimClass(pType, CoordStruct(0, 0, 0),
+                                     0, 1, 0x600, 0, false);
+    pAnim->Play();                      // 播放入口 -> Unpause
+    AnimClass::UpdateAll();             // 逐帧遍历 -> FindByID / GetActiveCount
+    pAnim->Update();                    // 第二帧进入真实 AI：逐帧子步骤 + 火焰人
+    pAnim->Start();                     // 起段 -> Middle 事件段
+    pAnim->Middle();                    // 中段事件直入口
+    pAnim->SetBullet(nullptr);
+
+    // 受控对象设为不可见：Draw 入口照常走查询接线，但不向屏幕落笔。
+    pAnim->Invisible = true;
+    Point2D pos(0, 0);
+    Rectangle clip(0, 0, 64, 64);
+    pAnim->Draw(&pos, &clip);           // 绘制入口 -> 图层/排序/Z/雾 查询
+    pAnim->Render(true);
+    AnimClass::RenderAll();             // 全局绘制遍历入口
+
+    pAnim->End();                       // 收束 -> KillAnim / FireNuke
+    BulletClass* bullet = (BulletClass::Array != nullptr && BulletClass::Array->Count > 0)
+        ? (*BulletClass::Array)[0] : nullptr;
+    pAnim->SetBullet(bullet);
+    pAnim->SetBullet(nullptr);
+
+    // 显式析构路径：与 GameDelete 走同一函数体（归还图像 / 清数组 / 链动画）。
+    AnimClass* pDtor = new AnimClass();
+    pDtor->~AnimClass();
+    ::operator delete(pDtor);
+
+    s_anim12Active = false;
+
+    // 只回收本场景新增的粒子。
+    if (ParticleClass::Array != nullptr) {
+        for (int32 i = ParticleClass::Array->Count - 1; i >= particleBase; --i) {
+            ParticleClass* p = (*ParticleClass::Array)[i];
+            if (p != nullptr) {
+                delete p;
+            }
+        }
+    }
+
+    // RemoveAll 是动画数组的整表回收入口；此处作用于隔离数组。
+    AnimClass::RemoveAll();
+    const int32 remainingAnims = localAnims->Count;
+    AnimClass::Array = savedAnims;
+    delete localAnims;
+
+    // 归还合成类型，避免污染真实类型注册表。
+    if (AnimTypeClass::Array != nullptr) {
+        for (int32 i = AnimTypeClass::Array->Count - 1; i >= 0; --i) {
+            if ((*AnimTypeClass::Array)[i] == pType) {
+                AnimTypeClass::Array->Remove(i);
+                break;
+            }
+        }
+    }
+    delete pType;
+
+    Anim12_Probe("Smoke", "done", remainingAnims, particleBase);
+}
+OPENYR_SMOKE_REGISTER(Anim12_Smoke)

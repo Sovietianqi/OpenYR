@@ -11,6 +11,8 @@
 #include "BulletTypeClass.h"
 #include "WeaponTypeClass.h"
 #include "WarheadTypeClass.h"
+#include "RadBeamClass.h"
+#include <Core/SmokeRegistry.h>
 #include "../Abstract/TechnoClass.h"
 #include "../Abstract/TechnoTypeClass.h"
 #include "../Abstract/FootClass.h"
@@ -22,6 +24,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 
 // =============================================================================
 // Static instance initialization
@@ -43,6 +46,52 @@ static const int32 SCATTER_AIRCRAFT = 24;
 static const int32 SCATTER_BUILDING = 8;
 static const int32 BULLET_LIFETIME_FRAMES = 600;
 static const int32 BULLET_MAX_DISTANCE = 65535;
+
+// OPENYR_CBT10_SMOKE=1：辐射光束状态设置族的受控接线门。
+static const bool s_cbt10Smoke = (std::getenv("OPENYR_CBT10_SMOKE") != nullptr);
+
+// 光束参数包的真实消费者：开火事件里按弹道类型装配辐射光束。
+//   asm 中 RadBeam_Create 之后由 TechnoClass::Radiation_Beam 依次写入
+//   起止点/颜色/频率/振幅/相位参数；这里沿用同一入口顺序。
+//   默认路径直接返回，不改变任何开火行为。
+static void Cbt10_ConfigureRadBeam(WeaponTypeClass* pWeapon,
+                                   const CoordStruct& from,
+                                   const CoordStruct& to)
+{
+    if (!s_cbt10Smoke || pWeapon == nullptr || !pWeapon->IsRadBeam)
+        return;
+
+    RadBeamClass* pBeam = RadBeamClass::Create(1);
+    if (pBeam == nullptr) {
+        std::fprintf(stderr, "[CBT10] radbeam skip: create failed\n");
+        return;
+    }
+
+    pBeam->SetAnotherArg(pWeapon->Damage);
+    pBeam->SetCoords(from);
+    pBeam->SetCoordsTarget(to);
+    const ColorStruct beamColor(0xE0, 0x20, 0x20);
+    pBeam->SetColor(beamColor);
+    pBeam->SetFrequency(4);
+    pBeam->SetAmplitude(96.0);
+    // SetSomeMoreArg 的两个 dword 合起来是 double 系数（1.0 的位型）。
+    pBeam->SetSomeMoreArg(0x00000000, 0x3FF00000);
+    pBeam->SetEvenMoreArg(2);
+    pBeam->SetYetAnotherArg(3);
+    pBeam->SetStillAnotherArg(1);
+    pBeam->field_3C = 12;
+
+    std::fprintf(stderr,
+                 "[CBT10] radbeam from=(%d,%d,%d) to=(%d,%d,%d)"
+                 " rgb=%d,%d,%d amp=%.1f freq=%d a0=%d a2=%d a3=%d a4=%d"
+                 " period=%.1f\n",
+                 pBeam->From.X, pBeam->From.Y, pBeam->From.Z,
+                 pBeam->To.X, pBeam->To.Y, pBeam->To.Z,
+                 pBeam->Color.R, pBeam->Color.G, pBeam->Color.B,
+                 pBeam->Amplitude, pBeam->Frequency, pBeam->field_0C,
+                 pBeam->field_50, pBeam->field_54,
+                 static_cast<int32>(pBeam->field_58), pBeam->Period);
+}
 
 // =============================================================================
 // UpdateAll - Process every active bullet for one game frame
@@ -105,6 +154,9 @@ BulletClass* GlobalFiring::Fire(WeaponTypeClass* pWeapon, CoordStruct source,
 
     // Calculate the actual fire position (barrel offset).
     CoordStruct fireCoords = CalculateFireCoords(source, target, pWeapon);
+
+    // CBT10：辐射光束参数包在开火事件里装配（默认路径零副作用）。
+    Cbt10_ConfigureRadBeam(pWeapon, fireCoords, target);
 
     // Apply scatter for inaccurate weapons.
     if (!pWeapon->IsLaser && !pWeapon->IsElectric) {

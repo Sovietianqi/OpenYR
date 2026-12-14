@@ -1,14 +1,81 @@
 #include "LightningStormClass.h"
 #include "SuperClass.h"
+#include "../Combat/DamageArea.h"
+#include "../Combat/WarheadTypeClass.h"
 #include "../Map/CellClass.h"
+#include "../Map/MapClass.h"
+
+#include <cstdio>
+#include <cstdlib>
 
 // ------------------------------------------------------------------------
-// 根据游戏行为，可知延迟期查询看风暴是否仍在倒计时；落雷把世界
-// 坐标折算成格位后交给超武面处理；播报按参战方挑选文案。
+// LightningStormClass::StrikeArea —— 按 LightningCellSpread 逐格落雷。
+//
+//   super 武器每发落雷原版只在随机一格生成带电柱动画、由该动画的弹头结算
+//   伤害；LightningCellSpread 决定落点抖动半径。本树此前 DoLightningStrike
+//   也只在单格调一次 DamageArea，于是覆盖范围内其余单位完全吃不到伤害。
+//   这里按半径逐格展开，每格都走同一个 DamageArea::ApplyCellDamage 真实入口
+//   （弹头 CellSpread / Verses / 铁幕免伤全部沿用统一伤害链），并裁剪到地图
+//   边界。cellSpread<=0 / damage<=0 / 无弹头时零副作用返回 0。
+// ------------------------------------------------------------------------
+int32 LightningStormClass::StrikeArea(const CellStruct& center, int32 cellSpread,
+                                      int32 damage, WarheadTypeClass* pWarhead)
+{
+    if (cellSpread <= 0 || damage <= 0 || pWarhead == nullptr)
+        return 0;
+
+    MapClass* pMap = MapClass::Instance;
+    if (pMap == nullptr)
+        return 0;
+
+    int32 struck = 0;
+    const int32 radiusSq = cellSpread * cellSpread;
+
+    for (int32 dy = -cellSpread; dy <= cellSpread; ++dy)
+    {
+        for (int32 dx = -cellSpread; dx <= cellSpread; ++dx)
+        {
+            if (dx * dx + dy * dy > radiusSq)
+                continue;
+
+            CellStruct cell(static_cast<int16>(center.X + dx),
+                            static_cast<int16>(center.Y + dy));
+            if (cell.X < 0 || cell.Y < 0 ||
+                cell.X >= pMap->MapWidth || cell.Y >= pMap->MapHeight)
+                continue;
+
+            CoordStruct pos = CellClass::Cell2Coord(cell);
+            pos.Z = pMap->GetCellFloorHeight(pos);
+            DamageArea::ApplyCellDamage(pos, damage, nullptr, pWarhead,
+                                        true, nullptr);
+            ++struck;
+        }
+    }
+    return struck;
+}
+
+// ------------------------------------------------------------------------
+// asm 686402..686422 LightningStorm_HasDeferment：
+//   al = LightningStorm_Active; if (al) -> true
+//   eax = LightningStorm_LightningDeferment; if (eax > 0) -> true
+//   否则 false。
+// 原实现只读 Active，漏掉倒计时分支；这里按 asm 补齐。该函数在 asm
+// 1470254 被 SuperClass::Discharged 调用（CODE XREF: +187h），本轮通过
+// Discharged 的 smoke 分支把它接回真实链路。
 // ------------------------------------------------------------------------
 bool LightningStormClass::HasDeferment()
 {
-    return SuperClass::LightningStorm_Active;
+    const bool active = SuperClass::LightningStorm_Active;
+    const bool deferred = SuperClass::LightningStorm_LightningDeferment > 0;
+    const bool result = active || deferred;
+
+    if (std::getenv("OPENYR_SW_SMOKE") != nullptr) {
+        std::fprintf(stderr,
+                     "[SW-SMOKE] fn=HasDeferment defer=%d active=%d deferCount=%d\n",
+                     result ? 1 : 0, active ? 1 : 0,
+                     static_cast<int32>(SuperClass::LightningStorm_LightningDeferment));
+    }
+    return result;
 }
 
 // 世界坐标 → 格，再交给统一的落雷入口。SuperClass::LightningStorm_Strike

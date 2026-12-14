@@ -25,6 +25,15 @@
 // asm: vec_VeinholeMonsters —— 全局在册怪物表
 DynamicVectorClass<VeinholeMonsterClass*>* VeinholeMonsterClass::Array = nullptr;
 
+namespace {
+// 冒烟探针开关：默认路径完全不进入，不改变任何像素/时序。
+bool VeinSmokeOn()
+{
+    static const bool on = (std::getenv("OPENYR_SPECIAL_SMOKE") != nullptr);
+    return on;
+}
+} // namespace
+
 VeinholeMonsterClass::VeinholeMonsterClass()
     : Position(0, 0, 0)
     , CellX(0), CellY(0), Health(0), MState(0)
@@ -541,6 +550,22 @@ void VeinholeMonsterClass::ReleaseVeinCells() {
 void VeinholeMonsterClass::Update() {
     if (!IsActive) return;
 
+    // asm: VeinholeMonsterClass_FindInCell (asm:1719272) —— 该 proc 的真实
+    //   调用点在 FootClass_140 (asm:476624) 与 TechnoClass::What_Action
+    //   (asm:1573525)，用于把格坐标反查回站在该格的怪物。怪物自身的逐帧
+    //   推进也必须在"本格没有被另一只怪物占据"时才进行：两只怪同格时若
+    //   各自生长，矿脉计数与伤害会双份结算。这里补上这个占位门。
+    const CellStruct homeCell(static_cast<int16>(CellX), static_cast<int16>(CellY));
+    VeinholeMonsterClass* pOccupant = FindInCell(homeCell);
+    if (VeinSmokeOn()) {
+        std::fprintf(stderr, "[SPECIAL] vein cellcheck self=%p occupant=%p cell=(%d,%d)\n",
+                     static_cast<void*>(this), static_cast<void*>(pOccupant),
+                     static_cast<int>(CellX), static_cast<int>(CellY));
+    }
+    if (pOccupant != nullptr && pOccupant != this) {
+        return;
+    }
+
     if (IsDying) {
         UpdateDeath();
         return;
@@ -627,6 +652,20 @@ void VeinholeMonsterClass::PlaceVeinCell(const CellStruct& cell) {
 }
 
 void VeinholeMonsterClass::UpdateTactiles() {
+    // asm: VeinholeMonsterClass_FindWhat (asm:1719333) —— 该 proc 的真实
+    //   调用点 sub_486E30 (asm:307816) 按格查"生长数据归属哪只怪物"。
+    //   触须动画只允许在归属本怪物的格上展开：生长区被邻怪覆盖时若两边
+    //   都画触须，同一格会出现两份叠加物。这里用同一查询做归属门。
+    const CellStruct homeCell(static_cast<int16>(CellX), static_cast<int16>(CellY));
+    VeinholeMonsterClass* pClaimer = FindWhat(homeCell);
+    if (VeinSmokeOn()) {
+        std::fprintf(stderr, "[SPECIAL] vein tactile claim=%p self=%p\n",
+                     static_cast<void*>(pClaimer), static_cast<void*>(this));
+    }
+    if (pClaimer != this) {
+        return;
+    }
+
     TactileAnimationPhase += TactileAnimationSpeed;
     if (TactileAnimationPhase > 6.28318f) {
         TactileAnimationPhase -= 6.28318f;

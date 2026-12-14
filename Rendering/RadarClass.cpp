@@ -1753,6 +1753,14 @@ namespace {
 // ----------------------------------------------------------------------------
 #if defined(_WIN32) || defined(_WIN64)
     #define OPENYR_RADAR_WIN32 1
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+    #include <mmsystem.h>   // timeGetTime（winmm 已在 CMake 中链接）
 #endif
 
 void* Dlg_Get_Item(void* hDlg, int32 id)
@@ -2558,7 +2566,7 @@ void RenderRadarGadgetRect(RadarClass& radar)
 //   loc_6535FE: (x,y,w,h) = (ButtonLeft, OptionsTop, BtnW, BtnH)
 void ClampSidebarButtonRect(RadarClass& radar, RadarLayout& layout)
 {
-    Rectangle& rect = radar.unknown_rect_120C;
+    struct Rectangle& rect = radar.unknown_rect_120C;
 
     // 两个按钮共用同一形状，只换左右/上下的基准与尺寸。
     struct Bound { int32 Left, Top, Width, Height, ShapeDrawn; };

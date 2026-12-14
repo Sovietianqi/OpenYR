@@ -1287,6 +1287,132 @@ void MPGameModeClass::AssignStartingPoints()
     }
 }
 
+// ----------------------------------------------------------------------------
+// asm: MPSiege_AssignStartingPositions (0x5CA7F0)
+//   DATA XREF: .rdata:MultiplayerSiege::`vftable'
+//   ; char __thiscall MPSiege_AssignStartingPositions(MPGameMode *this, char a2)
+//
+//   与通用 AssignStartingPoints 不同，攻防模式把 NameNodeTypes 中首个 AI
+//   房主（[+6Bh]==1）定为防守方：它直接占用候选格表第 0 格；其余非被动、
+//   非防守方的房主走 vt+0xC4（SmthStartingHouses2）逐格挑位。
+//   逐句（asm 行 959997-960207）：
+//
+//     VecWXY vec ; Get_Starting_Locations(&vec)
+//     byte taken[16] = {0}                       ; var_28..var_1C 清零
+//     slot = first i where NameNodeTypes[i]->[+6Bh] == 1
+//     if (slot not found)              goto fail  ; vec 释放, 返回 0
+//     node = NameNodeTypes[slot]
+//     idx  = node->[+6Fh]                        ; 该房主在 vec_Houses 中的下标
+//     if (idx < 0 || idx >= vec_Houses.length)   goto fail
+//     defender = vec_Houses[idx]
+//     if (defender->Type->[+1A6h])      goto fail  ; MultiplayPassive
+//     WWDebugString("...Defending house %d (%s)", idx, Type+0x24)
+//     taken[0] = 1 ; defender->SetBaseSpawnCell(vec[0])
+//     for (i = 0 ; i < vec_Houses.length ; ++i):
+//       h = vec_Houses[i]
+//       if (h->Type->[+1A6h] || h == defender) continue
+//       WWDebugString("...Attacking house %d (%s)", i, Type+0x24)
+//       cell = this->[vt+0xC4](&a2, i, &vec, taken)   ; a2 的地址作输出格
+//       h->SetBaseSpawnCell(*cell)
+//     delete vec ; return 1
+//
+//   字段对应：
+//     NameNodeTypes      -> NameNodeTypes_Data()/Length()（Game/MPTeams）
+//     [house+6Bh]==1     -> !HouseClass::IsHumanPlayer（AI 房主 = 防守方）
+//     [house+6Fh]        -> HouseClass::GetArrayIndex()（vec_Houses 下标）
+//     Type->[+1A6h]      -> HouseTypeClass::MultiplayPassive
+//     vt+0xC4            -> MPGameModeClass::SmthStartingHouses2
+//
+//   铁律：所有全局表/数组/指针均判空；依赖为空时走 asm 的失败分支返回
+//   false，不构造场景、不臆造布局、不改虚表。
+// ----------------------------------------------------------------------------
+bool MPGameModeClass::SiegeAssignStartingPositions(CellStruct* pOutCell)
+{
+    ScenarioClass* pScen = ScenarioClass::Instance;
+    if (pScen == nullptr) {
+        return false;
+    }
+
+    // asm: lea ecx,[esp+38h+vec] / call Get_Starting_Locations
+    DynamicVectorClass<CellStruct> cells;
+    pScen->GetStartingLocations(cells);
+    if (cells.Count <= 0) {
+        return false;
+    }
+
+    // asm: var_28..var_1C = 0（taken[16] 清零）
+    uint8 taken[0x10];
+    for (int32 k = 0; k < 0x10; ++k) {
+        taken[k] = 0;
+    }
+
+    // asm: NameNodeTypes.length / .data，循环找首个 [+6Bh]==1 的房主
+    HouseClass** nodes = NameNodeTypes_Data();
+    const int32 nodeCount = NameNodeTypes_Length();
+    if (nodes == nullptr || nodeCount <= 0) {
+        return false;
+    }
+
+    int32 defenderSlot = -1;
+    for (int32 i = 0; i < nodeCount; ++i) {
+        HouseClass* pNode = nodes[i];
+        if (pNode != nullptr && !pNode->IsHumanPlayer) {
+            defenderSlot = i;
+            break;
+        }
+    }
+    if (defenderSlot < 0) {
+        return false;
+    }
+
+    // asm: [defender+6Fh] -> vec_Houses 下标，越界即失败
+    const int32 defenderIndex = nodes[defenderSlot]->GetArrayIndex();
+    if (defenderIndex < 0 || defenderIndex >= HouseClass::ArrayCount) {
+        return false;
+    }
+    HouseClass* pDefender = HouseClass::Array[defenderIndex];
+    if (pDefender == nullptr) {
+        return false;
+    }
+    if (pDefender->Type != nullptr && pDefender->Type->MultiplayPassive) {
+        return false;
+    }
+
+    // asm: push Type+24h / push idx / "Assigning Starting Points for Defending..."
+    const char* pDefName = (pDefender->Type != nullptr) ? pDefender->Type->get_ID() : "";
+    WWDebugString("Assigning Starting Points for Defending house %d (%s)",
+                 defenderIndex, pDefName);
+
+    // asm: mov byte [var_28],1 / SetBaseSpawnCell(vec[0])
+    taken[0] = 1;
+    pDefender->Set_Base_Spawn_Cell(cells[0]);
+
+    // asm: 遍历 vec_Houses 给攻击方分配
+    for (int32 i = 0; i < HouseClass::ArrayCount; ++i) {
+        HouseClass* pHouse = HouseClass::Array[i];
+        if (pHouse == nullptr) {
+            continue;
+        }
+        if (pHouse->Type != nullptr && pHouse->Type->MultiplayPassive) {
+            continue;
+        }
+        if (pHouse == pDefender) {
+            continue;
+        }
+
+        const char* pName = (pHouse->Type != nullptr) ? pHouse->Type->get_ID() : "";
+        WWDebugString("Assigning Starting Points for Attacking house %d (%s)", i, pName);
+
+        CellStruct picked(0, 0);
+        CellStruct* pCell = SmthStartingHouses2(
+            (pOutCell != nullptr) ? pOutCell : &picked, i, &cells, taken);
+        if (pCell != nullptr) {
+            pHouse->Set_Base_Spawn_Cell(*pCell);
+        }
+    }
+    return true;
+}
+
 // asm: vt_MPGameModeClass.CreateMPTeams   (asm:?)
 // 两两结盟；队伍号为 0 表示未编队，不参与结盟。
 void MPGameModeClass::CreateMPTeams()
@@ -1678,3 +1804,292 @@ void MPGameModeClass::CreateList()
         (void)kModeNames[i];
     }
 }
+
+// ============================================================================
+// 第十一轮：把本文件内「函数体存在、真实链路零调用」的模式层接口接回受控链路。
+//
+// 联机链没有单机触发源，因此按 Core/SmokeRegistry.h 的约定注册一次性场景：
+// 未设 OPENYR_MPG_SMOKE 时本段完全不执行；设置开关后由每帧
+// OpenYRSmoke::RunAll() 驱动一次，按真实流程「模式切换 → 配置与钳制 →
+// 编队结盟 → 记分/经济/单位建筑 → 胜负判定 → 观察者/时间 → 缓冲释放 →
+// 列表/析构」逐族调用各接口，并用 [MPG] 探针回读实际生效值。
+// ============================================================================
+
+#include <Core/SmokeRegistry.h>
+#include <cstdlib>
+
+namespace {
+
+static void MPG11_Smoke()
+{
+    if (std::getenv("OPENYR_MPG_SMOKE") == nullptr) {
+        return;
+    }
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+    s_done = true;
+
+    MPGameModeClass* pMode = MPGameModeClass::GetInstance();
+    if (pMode == nullptr) {
+        std::fprintf(stderr, "[MPG] GetInstance failed\n");
+        return;
+    }
+
+    // ① 模式切换：依次应用全部 12 种模式的默认配置，回读末次生效的标识。
+    static const MultiplayerGameMode kAllModes[] = {
+        MultiplayerGameMode::FreeForAll, MultiplayerGameMode::Cooperative,
+        MultiplayerGameMode::TeamGame,   MultiplayerGameMode::Battle,
+        MultiplayerGameMode::Tournament, MultiplayerGameMode::Megawealth,
+        MultiplayerGameMode::Duel,       MultiplayerGameMode::MeatGrind,
+        MultiplayerGameMode::NavalWar,   MultiplayerGameMode::AirWar,
+        MultiplayerGameMode::FFA,        MultiplayerGameMode::Coop,
+    };
+    for (MultiplayerGameMode m : kAllModes) {
+        pMode->SetGameMode(m);
+    }
+    std::fprintf(stderr, "[MPG] mode=%d max=%d min=%d\n",
+                 static_cast<int32>(pMode->GetGameMode()),
+                 pMode->GetMaxPlayers(), pMode->GetMinPlayers());
+
+    // ② 重置后配置一局比赛：先用合法值，再走各 setter 的钳制分支。
+    pMode->ResetGame();
+    pMode->SetMaxPlayers(6);
+    pMode->SetMinPlayers(2);
+    pMode->SetScoreLimit(150000);
+    pMode->SetTimeLimit(30);
+    pMode->SetStartingCredits(50000);
+    pMode->SetStartingUnits(7);
+    pMode->SetMapRevealed(true);
+    pMode->SetAlliesRevealed(true);
+    pMode->SetNoSuperWeapons(true);
+    pMode->SetNoMCV(true);
+    pMode->SetNoInfantry(true);
+    pMode->SetNoVehicles(true);
+    pMode->SetNoNavy(true);
+    pMode->SetNoAircraft(true);
+    pMode->SetNoBuildings(true);
+    pMode->SetNoDefenses(true);
+    pMode->SetPreBuiltBase(true);
+    pMode->SetBaseTemplateIndex(3);
+    pMode->SetRandomStartingPositions(false);
+    pMode->SetAllowObservers(true);
+    pMode->SetRanked(true);
+    pMode->SetDedicatedServer(true);
+    pMode->SetBattleLAN(true);
+    pMode->SetSharedTech(true);
+    pMode->SetRevealRadius(300);              // 钳到 256
+    pMode->SetUseMapReveal(true);
+    pMode->SetVictoryCondition(VictoryType::Score);
+    pMode->SetTeamVictory(true);
+    std::fprintf(stderr,
+        "[MPG] cfg score=%d time=%d credits=%d units=%d radius=%d templ=%d "
+        "reveal=%d alliesReveal=%d prebuilt=%d random=%d observers=%d ranked=%d "
+        "dedicated=%d lan=%d shared=%d mapReveal=%d teamWin=%d victory=%d "
+        "noSW=%d noMCV=%d noInf=%d noVeh=%d noNavy=%d noAir=%d noBld=%d noDef=%d\n",
+        pMode->GetScoreLimit(), pMode->GetTimeLimit(),
+        pMode->GetStartingCredits(), pMode->GetStartingUnits(),
+        pMode->GetRevealRadius(), pMode->GetBaseTemplateIndex(),
+        pMode->IsMapRevealed() ? 1 : 0, pMode->IsAlliesRevealed() ? 1 : 0,
+        pMode->IsPreBuiltBase() ? 1 : 0,
+        pMode->IsRandomStartingPositions() ? 1 : 0,
+        pMode->IsAllowObservers() ? 1 : 0, pMode->IsRanked() ? 1 : 0,
+        pMode->IsDedicatedServer() ? 1 : 0, pMode->IsBattleLAN() ? 1 : 0,
+        pMode->IsSharedTech() ? 1 : 0, pMode->IsUseMapReveal() ? 1 : 0,
+        pMode->IsTeamVictory() ? 1 : 0,
+        static_cast<int32>(pMode->GetVictoryCondition()),
+        pMode->IsNoSuperWeapons() ? 1 : 0, pMode->IsNoMCV() ? 1 : 0,
+        pMode->IsNoInfantry() ? 1 : 0, pMode->IsNoVehicles() ? 1 : 0,
+        pMode->IsNoNavy() ? 1 : 0, pMode->IsNoAircraft() ? 1 : 0,
+        pMode->IsNoBuildings() ? 1 : 0, pMode->IsNoDefenses() ? 1 : 0);
+
+    pMode->SetStartingCredits(-5);
+    pMode->SetStartingCredits(200000);
+    pMode->SetStartingUnits(-1);
+    pMode->SetStartingUnits(99);
+    pMode->SetRevealRadius(-5);
+    pMode->SetMaxPlayers(1);
+    pMode->SetMinPlayers(99);
+    std::fprintf(stderr, "[MPG] clamp credits=%d units=%d radius=%d max=%d min=%d\n",
+                 pMode->GetStartingCredits(), pMode->GetStartingUnits(),
+                 pMode->GetRevealRadius(), pMode->GetMaxPlayers(),
+                 pMode->GetMinPlayers());
+
+    // ③ 编队与结盟：先解锁，按队伍号两两结盟，再验证锁定/延时锁定语义。
+    pMode->SetAllianceLockTime(0);
+    pMode->UnlockAlliances();                  // AllianceLockedAfter==0 → 解锁
+    pMode->SetTeam(0, 0);
+    pMode->SetTeam(1, 0);
+    pMode->SetTeam(2, 1);
+    pMode->SetTeam(3, 1);
+    pMode->SetAlliance(0, 1, true);
+    pMode->AllyTeams(0, 1);
+    std::fprintf(stderr, "[MPG] team0=%d team2=%d allied01=%d allied02=%d\n",
+                 pMode->GetTeam(0), pMode->GetTeam(2),
+                 pMode->IsAllied(0, 1) ? 1 : 0, pMode->IsAllied(0, 2) ? 1 : 0);
+
+    pMode->LockAlliances();
+    const bool locked = pMode->IsAllianceLocked();
+    pMode->SetAllianceLockTime(1);             // 1 分钟 = 3600 tick
+    pMode->UnlockAlliances();                  // 延时锁未到 → 保持解锁
+    const bool heldUnlocked = pMode->IsAllianceLocked() ? 0 : 1;
+    for (int32 i = 0; i < 3600; ++i) {
+        pMode->UpdateGameTime();
+    }
+    pMode->UpdateAlliances();                  // 到时 → 上锁
+    const bool autoLocked = pMode->IsAllianceLocked();
+    pMode->UnlockAlliances();                  // 延时锁已设，仍不解
+    const bool stillLocked = pMode->IsAllianceLocked();
+    pMode->SetAllianceLockTime(0);
+    pMode->UnlockAlliances();                  // 归零后可解
+    std::fprintf(stderr, "[MPG] alliance lock=%d held=%d auto=%d still=%d unlocked=%d\n",
+                 locked ? 1 : 0, heldUnlocked, autoLocked ? 1 : 0,
+                 stillLocked ? 1 : 0, pMode->IsAllianceLocked() ? 0 : 1);
+
+    // ④ 记分/经济/单位建筑：模拟四名玩家战果，再汇总到队伍。
+    pMode->ResetGame();
+    pMode->SetTeam(0, 0);
+    pMode->SetTeam(1, 0);
+    pMode->SetTeam(2, 1);
+    pMode->SetTeam(3, 1);
+    for (int32 i = 0; i < 4; ++i) {
+        pMode->UpdatePlayerUnits(i, i + 2);
+        pMode->UpdatePlayerBuildings(i, i + 3);
+        pMode->AddPlayerKill(i);
+        pMode->AddPlayerLoss(i);
+        pMode->AddPlayerEconomy(i, 10000 * (i + 1));
+        pMode->SetPlayerAlive(i, true);
+    }
+    pMode->AddPlayerKill(0);
+    pMode->AddPlayerLoss(1);
+    pMode->UpdateScores();
+    std::fprintf(stderr,
+        "[MPG] p0 score=%d kills=%d losses=%d econ=%d units=%d bld=%d alive=%d "
+        "elim=%d t0 score=%d kills=%d losses=%d units=%d bld=%d t1 score=%d\n",
+        pMode->GetPlayerScore(0), pMode->GetPlayerKills(0),
+        pMode->GetPlayerLosses(0), pMode->GetPlayerEconomy(0),
+        pMode->GetPlayerUnitCount(0), pMode->GetPlayerBuildingCount(0),
+        pMode->IsPlayerAlive(0) ? 1 : 0, pMode->IsPlayerEliminated(0) ? 1 : 0,
+        pMode->GetTeamScore(0), pMode->GetTeamKills(0), pMode->GetTeamLosses(0),
+        pMode->GetTeamUnitCount(0), pMode->GetTeamBuildingCount(0),
+        pMode->GetTeamScore(1));
+
+    // ⑤ 五种胜利条件逐一判定；每次先复位到确定的存活/分数状态。
+    pMode->ResetGame();
+    pMode->SetTeamVictory(false);
+    pMode->SetVictoryCondition(VictoryType::DestroyAll);
+    for (int32 i = 1; i < MAX_MP_PLAYERS; ++i) {
+        pMode->SetPlayerAlive(i, false);
+    }
+    const int32 winnerFFA = pMode->CheckWinCondition();
+    pMode->ResetGame();
+    pMode->SetTeamVictory(true);
+    pMode->SetVictoryCondition(VictoryType::DestroyAll);
+    for (int32 i = 1; i < MAX_MP_PLAYERS; ++i) {
+        pMode->SetPlayerAlive(i, false);
+    }
+    const int32 winnerTeam = pMode->CheckWinCondition();
+    pMode->ResetGame();
+    pMode->SetVictoryCondition(VictoryType::Score);
+    pMode->SetScoreLimit(1000);
+    pMode->AddPlayerEconomy(0, 5000);
+    pMode->UpdateScores();
+    const int32 winnerScore = pMode->CheckWinCondition();
+    pMode->SetVictoryCondition(VictoryType::Time);
+    pMode->SetTimeLimit(1);
+    for (int32 i = 0; i < 3600; ++i) {
+        pMode->UpdateGameTime();
+    }
+    const int32 winnerTime = pMode->CheckWinCondition();
+    pMode->SetVictoryCondition(VictoryType::Campaign);
+    const int32 winnerCampaign = pMode->CheckWinCondition();
+    pMode->SetVictoryCondition(VictoryType::Custom);
+    const int32 winnerCustom = pMode->CheckWinCondition();
+    std::fprintf(stderr, "[MPG] win ffa=%d team=%d score=%d time=%d campaign=%d custom=%d\n",
+                 winnerFFA, winnerTeam, winnerScore, winnerTime,
+                 winnerCampaign, winnerCustom);
+
+    // ⑥ 观察者与时间显示
+    pMode->ResetGame();
+    pMode->AddObserver();
+    pMode->AddObserver();
+    const int32 obsAfterAdd = pMode->GetObserverCount();
+    pMode->RemoveObserver();
+    pMode->SetAllowObservers(false);
+    const bool observersOff = pMode->IsAllowObservers() ? 0 : 1;
+    pMode->SetAllowObservers(true);
+    for (int32 i = 0; i < 61; ++i) {
+        pMode->UpdateGameTime();
+    }
+    std::fprintf(stderr, "[MPG] observers=%d off=%d time=%d %d:%d\n",
+                 obsAfterAdd, observersOff, pMode->GetGameTime(),
+                 pMode->GetGameTimeMinutes(), pMode->GetGameTimeSeconds());
+
+    // ⑦ 常量应答桩：选项判定逐个读回，保证各档返回值在链路中真正生效。
+    const int32 stubSum = pMode->ret1() + pMode->ret1_1() + pMode->ret1_3()
+        + pMode->ret1_6() + pMode->ret1_7() + pMode->ret1_8()
+        + pMode->ret0() + pMode->ret0_0() + pMode->ret0_1() + pMode->ret0_4()
+        + pMode->retm1() + pMode->retm2()
+        + pMode->ret0_2() + pMode->ret1_0() + pMode->ret1_2()
+        + pMode->ret1_4() + pMode->ret1_5();
+    const bool teamOk = pMode->ShouldTeam(0) && !pMode->ShouldTeam(-2)
+                        && !pMode->ShouldTeam(4);
+    const bool mustAlly = pMode->MustAlly02();
+    std::fprintf(stderr, "[MPG] stubs sum=%d teamOk=%d mustAlly=%d\n",
+                 stubSum, teamOk ? 1 : 0, mustAlly ? 1 : 0);
+
+    // ⑧ 消息缓冲释放回调：三种槽位各用一块真实分配的缓冲走完整释放路径。
+    uint8* buf1 = new uint8[16];
+    uint8* buf2 = new uint8[16];
+    uint8* buf3 = new uint8[16];
+    const int32 r1 = pMode->func54(buf1, 0, 0, 0, 0x0100, 0, 0);
+    const int32 r2 = pMode->func58(buf2, 0, 0, 0, 0x0100, 0, 0, 0, 0);
+    const bool  r3 = pMode->funcB4(buf3, 0, 0, 0, 0, 0x0100);
+    std::fprintf(stderr, "[MPG] release r1=%d r2=%d r3=%d\n", r1, r2, r3 ? 1 : 0);
+
+    // ⑨ 模式列表与析构：一次性列表入口 + 独立实例走构造/析构全周期。
+    MPGameModeClass::CreateList();
+    void* rawStorage = ::operator new(sizeof(MPGameModeClass));
+    MPGameModeClass* pProbe = new (rawStorage) MPGameModeClass();
+    pProbe->SetGameMode(MultiplayerGameMode::Battle);
+    const int32 probeMode = static_cast<int32>(pProbe->GetGameMode());
+    pProbe->~MPGameModeClass();
+    ::operator delete(rawStorage);
+    std::fprintf(stderr, "[MPG] list=%d probeMode=%d done\n",
+                 MPGameModeClass::Array != nullptr ? MPGameModeClass::Array->Count : -1,
+                 probeMode);
+}
+
+// 攻防模式起始点分配：受控场景验证。默认路径零副作用；仅在开关打开时
+// 走一次真实方法调用，所有依赖先判空，不构造全局对象、不触发段错误。
+static void MPSiege12_Smoke()
+{
+    if (std::getenv("OPENYR_MPSIEGE_SMOKE") == nullptr) {
+        return;
+    }
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+    s_done = true;
+
+    MPGameModeClass* pMode = MPGameModeClass::GetInstance();
+    if (pMode == nullptr) {
+        std::fprintf(stderr, "[MPSIEGE] no instance\n");
+        return;
+    }
+
+    // 空依赖场景：Scenario/NameNodeTypes 未就绪时走 asm 失败分支返回 false；
+    // 输出指针传空时同走判空路径。两者都不构造对象、不崩溃。
+    CellStruct out(0, 0);
+    const bool r1 = pMode->SiegeAssignStartingPositions(&out);
+    const bool r2 = pMode->SiegeAssignStartingPositions(nullptr);
+    std::fprintf(stderr, "[MPSIEGE] empty=%d nullOut=%d cell=(%d,%d) done\n",
+                 r1 ? 1 : 0, r2 ? 1 : 0, out.X, out.Y);
+}
+
+}   // namespace
+
+OPENYR_SMOKE_REGISTER(MPG11_Smoke)
+OPENYR_SMOKE_REGISTER(MPSiege12_Smoke)

@@ -783,6 +783,11 @@ AircraftTypeClass* AircraftTypeClass::FindOrAllocate(const char* pID)
         // asm: 类型构造末尾把"我在类型表里的下标"写进 +0x98（ArrayIndex）。
         //   缺这一步时 GetArrayIndex() 恒 0/-1，AI 选型、工厂索引全部错位。
         newItem->Set_ArrayIndex(Array->Count - 1);
+
+        // [AB10] 批量数据初始化入口：受控登记旋翼贴片。原版在类型批量
+        // 装载期一次性从混合文件查 LROTOR/RROTOR，这里复刻同一时机。
+        if (std::getenv("OPENYR_AB10_SMOKE") != nullptr)
+            LoadRotorArt();
     }
     return newItem;
 }
@@ -812,6 +817,18 @@ AircraftClass* AircraftTypeClass::CreateAircraft(HouseClass* pOwner)
     //   字段初始化不依赖 Type（Image/Shadow 由 Resolve_SHP_References 另行绑定）。
     AircraftClass* pAir = new AircraftClass(pOwner);
     if (pAir != nullptr)
+    {
         pAir->Type = this;
+
+        // [AB10] 受控接线：原版构造期已带上机型，故飞行属性按机型取；
+        // 本树构造函数在 Type 挂上前结束，工厂在这里补齐同样的初始化，
+        // 并通过 Is_Fighter() 查询消费机型战斗机分类。默认路径不变。
+        if (std::getenv("OPENYR_AB10_SMOKE") != nullptr)
+        {
+            pAir->IsFighter = Is_Fighter();
+            pAir->IsStrafe = IsStrafe();
+            pAir->LockedFlag = IsLocked();
+        }
+    }
     return pAir;
 }

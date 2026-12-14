@@ -5,6 +5,7 @@
 #include "Rendering/TacticalClass.h"
 #include "Helpers/AsmMath.h"
 #include "Helpers/AsmUIHelpers.h"
+#include "Game/GameInit.h"
 
 #include <cmath>
 
@@ -130,6 +131,69 @@ void FillTriangle(Surface* pSurface, const Rectangle& clip,
 }
 
 } // namespace
+
+DynamicVectorClass<LaserDrawClass*>* LaserDrawClass::Array = nullptr;
+
+// asm: 从打包 dword 取 RGBb —— asm 用 word ptr[+0] 取 R/G、byte ptr[+2] 取 B。
+inline static LaserDrawRGB RgbFromPacked(uint32 packed)
+{
+    return LaserDrawRGB{
+        static_cast<uint8>(packed & 0xFFu),
+        static_cast<uint8>((packed >> 8) & 0xFFu),
+        static_cast<uint8>((packed >> 16) & 0xFFu)
+    };
+}
+
+// ============================================================================
+// LaserDrawClass_CTOR (asm:727802)
+//
+//   asm 的最终落值（重复清零/重复写时间戳是 MSVC6 代码生成痕迹，取终值）：
+//     TimeElapsed=0, CreationFrame={Frame, Y1, 1}, field_14=1,
+//     TimeElapsedPerFrame=1, field_1C=1, IsHouseColor=0, field_21=0,
+//     (X1,Y1,Z1)/(X2,Y2,Z2)=入参, field_3C=a8, field_40=a9,
+//     InnerColor<-OuterColour, OuterColor<-InnerColour,
+//     OuterSpread<-OuterSpread, Duration=LaserDuration,
+//     BlinkState=0, Blinks=a14, field_52=a15,
+//     floatVal=phaseStart, field_58=phaseEnd, 最后 Add 进 vec_LaserDraw。
+//
+//   注意颜色参数在 asm 里是交叉装载的（InnerColor 取 OuterColour 参数的
+//   字节，OuterColor 取 InnerColour 参数的字节），这里如实复刻，不"修正"。
+// ============================================================================
+LaserDrawClass::LaserDrawClass(int32 x1, int32 y1, int32 z1,
+                               int32 x2, int32 y2, int32 z2,
+                               int32 a8, uint8 a9,
+                               uint32 outerColour, uint32 innerColour,
+                               uint32 outerSpread, int32 laserDuration,
+                               uint8 a14, uint8 a15,
+                               float phaseStart, int32 phaseEnd)
+    : TimeElapsed(0)
+    , field_4(0), field_5(0), field_6(0), field_7(0)
+    , CreationFrame{ CurrentFrame, y1, 1 }   // TimeStart=Frame, field_4=Y1, TimeLeft=1
+    , field_14(1)
+    , TimeElapsedPerFrame(1)
+    , field_1C(1)
+    , IsHouseColor(0), field_21(0), field_22(0), field_23(0)
+    , X1(x1), Y1(y1), Z1(z1)
+    , X2(x2), Y2(y2), Z2(z2)
+    , field_3C(a8)
+    , field_40(a9)
+    , InnerColor(RgbFromPacked(outerColour))
+    , OuterColor(RgbFromPacked(innerColour))
+    , OuterSpread(RgbFromPacked(outerSpread))
+    , field_4A(0), field_4B(0)
+    , Duration(laserDuration)
+    , Blinks(a14)
+    , BlinkState(0)
+    , field_52(a15)
+    , field_53(0)
+    , floatVal(phaseStart)
+    , field_58(phaseEnd)
+{
+    if (!Array) {
+        Array = new DynamicVectorClass<LaserDrawClass*>();
+    }
+    Array->Add(this);        // asm: vec_LaserDraw.length++ / data[len]=this
+}
 
 void LaserDrawClass::Draw_InHouseColor()
 {

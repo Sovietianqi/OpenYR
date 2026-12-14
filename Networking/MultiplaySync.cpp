@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "Networking/MultiplaySync.h"
+#include <Core/SmokeRegistry.h>
 
 #include "Abstract/AircraftClass.h"
 #include "Abstract/AircraftTypeClass.h"
@@ -82,6 +83,8 @@
 #include "UI/MonoScreenClass.h"
 
 #include <cerrno>
+#include <cstdlib>
+#include <new>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -1920,3 +1923,28 @@ void SyncLoggerClass::LogToSync_NoDebug(const SyncEventPacketClass* pEvent)
 
     std::fclose(pFile);
 }
+
+// ============================================================================
+// NOL 受控场景：两个 SYNC 日志写出实现 + 析构，真实落盘一次并打印探针。
+// pEvent 传空指针是 asm 正常帧的语义（见头文件契约），日志仍完整走完
+// 头/连接/CRC/槽位/对象/图层各段。默认路径零副作用。
+// ============================================================================
+static void NolSyncLogger_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    SyncLoggerClass* pLogger = new SyncLoggerClass();
+    pLogger->Store_Checksum(0, 0x130AB0A5u);
+    pLogger->LogToSync_MPDEBUG(0, nullptr);
+    pLogger->LogToSync_NoDebug(nullptr);
+    std::fprintf(stderr, "[NOL] SyncLogger slots=%d houses=%d checks=%u\n",
+                 SyncLoggerClass::MaxSlots, SyncLoggerClass::MaxHouses,
+                 pLogger->ChecksumTable[0]);
+
+    pLogger->~SyncLoggerClass();
+    ::operator delete(pLogger);
+}
+OPENYR_SMOKE_REGISTER(NolSyncLogger_Smoke)

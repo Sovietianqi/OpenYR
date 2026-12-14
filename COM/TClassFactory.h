@@ -55,3 +55,36 @@ public:
 
     ULONG RefCount;
 };
+
+// ============================================================================
+// COM 工厂注册表
+//
+//  原版把两组槽位填进 TClassFactory<...>::vftable，再由 CoRegisterClassObject
+//  注册；本树没有 Windows COM 运行时，这里用同样形状的槽位表（5 个函数指针）
+//  承载它们，并把工厂以 ClassFactoryView 的形式交给"客户端"。这样槽位方法
+//  不再只是定义：它们经槽位表被真实的激活链调用。
+//
+//  这是独立新增的视图对象，不改变 TClassFactory 的成员布局与虚表槽位。
+// ============================================================================
+namespace OpenYR_COM
+{
+    enum FactoryKind { SuperWeaponTypeFactory = 0, CStreamFactory = 1, FactoryKindCount = 2 };
+
+    class ClassFactoryView {
+    public:
+        // 槽位分派全部经 TClassFactory 的五个方法完成。
+        HRESULT QueryInterface(REFIID iid, LPVOID* ppvObject);
+        ULONG   AddRef();
+        ULONG   Release();
+        HRESULT CreateInstance(LPVOID pUnkOuter, REFIID iid, LPVOID* ppvObject);
+        HRESULT LockServer(BOOL fLock);
+
+        explicit ClassFactoryView(int kind) noexcept : Kind(kind) {}
+        int Get_Kind() const { return Kind; }
+    private:
+        int Kind;
+    };
+
+    // 注册表入口：按工厂种类取已登记的工厂视图（懒构造，进程内唯一）。
+    ClassFactoryView* GetClassFactory(int kind);
+}

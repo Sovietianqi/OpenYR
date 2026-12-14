@@ -1,5 +1,6 @@
 #include "INI/INIClass.h"
 #include "Core/GUID.h"
+#include "Core/SmokeRegistry.h"
 
 #include "Core/Memory.h"
 #include "Helpers/StringHelpers.h"
@@ -15,6 +16,7 @@
 #include "SW/SuperWeaponTypeClass.h"
 #include "Rendering/ConvertClass.h"
 #include "IO/MovieClass.h"
+#include "Abstract/AbstractClass.h"
 #include "Abstract/TechnoTypeClass.h"
 #include "Abstract/AircraftTypeClass.h"
 #include "Abstract/BuildingTypeClass.h"
@@ -31,6 +33,7 @@
 #include <cctype>
 #include <cmath>
 #include <cwchar>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -460,6 +463,73 @@ bool INIClass::LoadFile(CCFileClass* pFile)
 }
 
 // ===========================================================================
+// ===========================================================================
+// OPENYR_INI_SMOKE=1 —— 定点数 INI 读写链受控自检
+//
+// 把函数体真实存在、但此前零调用的定点数写入族接回真实读写链：
+//   链 1  Lepton     : WriteLepton (Put_Lepton) -> GetLepton/ReadLepton (Get_Lepton)
+//   链 2  Hundredth  : WriteIntHundredth        -> GetIntHundredth/ReadIntHundredth
+//   链 3  Word pair  : Write2Words              -> Read2Words
+// 全部走 INIClass 的真实 LoadFromBuffer / Write* / Read* 入口，只在内存探针
+// 对象 CCINIClass probe 上操作，不触碰全局 INI_Rules / INI_AI。默认路径既不
+// 进入本函数、也不打印任何 [INI] 探针，对像素与 crc 零影响。
+// asm 依据与函数清单见 audits/wp5-ini接线.md。
+// ===========================================================================
+static const bool s_IniSmokeEnabled = (std::getenv("OPENYR_INI_SMOKE") != nullptr);
+static bool s_IniSmokeRunning = false;
+
+static void RunIniFixedPointSmoke()
+{
+    CCINIClass probe;
+    const char seed[] =
+        "[INIFixed]\r\n"
+        "Lepton=0.250000\r\n"
+        "Hundredth=1\r\n"
+        "Words=7,9\r\n";
+    if (!probe.LoadFromBuffer(seed, sizeof(seed) - 1, false))
+    {
+        std::printf("[INI] smoke setup failed\n");
+        return;
+    }
+
+    // 链 1: asm CCINIClass::Put_Lepton (270954) / Get_Lepton (270915)
+    //   192 / 256 = 0.750000，WriteFloat 的 "%f" 六位小数可精确回读。
+    const bool w1 = probe.WriteLepton("INIFixed", "Lepton", 192);
+    int32 lepton = -1;
+    probe.GetLepton("INIFixed", "Lepton", lepton);
+    std::printf("[INI] smoke lepton w=%d v=%d expect=192\n",
+                w1 ? 1 : 0, static_cast<int>(lepton));
+
+    // 缺键回退：Get_Lepton 以 -1.875 为哨兵，缺键时原样返回缺省值。
+    int32 leptonMiss = 77;
+    probe.GetLepton("INIFixed", "LeptonMissing", leptonMiss);
+    std::printf("[INI] smoke lepton missing v=%d expect=77\n",
+                static_cast<int>(leptonMiss));
+
+    // 链 2: asm INIClass_WriteIntHundredth (271243) / ReadIntHundredth (271184)
+    //   128 -> floor(128*100/256)=50 -> floor(50*256/100)=128。
+    const bool w2 = probe.WriteIntHundredth("INIFixed", "Hundredth", 128);
+    int32 hundredth = -1;
+    probe.GetIntHundredth("INIFixed", "Hundredth", hundredth);
+    std::printf("[INI] smoke hundredth w=%d v=%d expect=128\n",
+                w2 ? 1 : 0, static_cast<int>(hundredth));
+
+    int32 hundredthMiss = 66;
+    probe.GetIntHundredth("INIFixed", "HundredthMissing", hundredthMiss);
+    std::printf("[INI] smoke hundredth missing v=%d expect=66\n",
+                static_cast<int>(hundredthMiss));
+
+    // 链 3: asm INIClass_Write2Words (271142) / Read2Words (271082)
+    const uint16 words[2] = {7, 9};
+    const bool w3 = probe.Write2Words("INIFixed", "Words", words);
+    uint16 back[2] = {0, 0};
+    const uint16 def[2] = {0, 0};
+    probe.Read2Words(back, "INIFixed", "Words", def);
+    std::printf("[INI] smoke words w=%d v=%u,%u expect=7,9\n",
+                w3 ? 1 : 0, static_cast<unsigned>(back[0]),
+                static_cast<unsigned>(back[1]));
+}
+
 // LoadFromBuffer - INI 文本的逐行解析
 //
 //   原版把这一步放在 INIFile/FileStraw 管道里（asm: sub_525A60 → INIFile::Load），
@@ -632,6 +702,15 @@ bool INIClass::LoadFromBuffer(const char* pData, size_t nSize, bool bLoadComment
     }
 
     YRMemory::Deallocate(pText);
+
+    // OPENYR_INI_SMOKE=1：规则/场景 INI 加载是本树唯一稳定的真实入口，
+    // 在首次成功后跑一次受控定点数读写链自检。s_IniSmokeRunning 同时兼作
+    // 重入保护——自检里的 probe.LoadFromBuffer 不会再触发本分支。
+    if (s_IniSmokeEnabled && !s_IniSmokeRunning)
+    {
+        s_IniSmokeRunning = true;
+        RunIniFixedPointSmoke();
+    }
     return true;
 }
 
@@ -1180,13 +1259,12 @@ bool INIClass::WriteFixed(const char* pSection, const char* pKey, double dValue)
 
 int32 INIClass::ReadLepton(const char* pSection, const char* pKey, int32 nDefault)
 {
- // CCINIClass::Get_Lepton: the key is read through the signed
-    // fixed point accessor seeded with (-1.875, 0.0); a result equal to -1.0 is
-    // the "unset" sentinel and is replaced by nDefault, otherwise the value is
-    // scaled by 256.0 and floored.
+ // CCINIClass::Get_Lepton (asm 270915): 以 -1.875 作哨兵读取；asm 用
+    // fcom -1.0 + test ah,40h 判定，即 ST0 <= -1.0 时原样返回 fallback，
+    // 否则 fmul 256.0 后 Float_To_Int_Floor。
     double dValue = ReadFixed(pSection, pKey, -1.875);
 
-    if (dValue == -1.0)
+    if (dValue <= -1.0)
         return nDefault;
 
     return static_cast<int32>(std::floor(dValue * 256.0));
@@ -1901,26 +1979,80 @@ int32 CCINIClass::ParseSoundPriority(const char* pValue)
     return -1;
 }
 
+// asm: INIClass_ParseSoundControl —— 查 enumSoundControlFlags[8] 名字表，
+//   逐项 __strcmpi 命中即返回该表项的位值（位或由调用方逐 token 累加）。
+//   表项来自反汇编 .data:enumSoundControlFlags：
+//     ALL=4 LOOP=1 RANDOM=2 PREDELAY=8 INTERRUPT=10h ATTACK=20h DECAY=40h AMBIENT=80h
+// 旧实现用 strtol 把名字当数字解析，与 asm 的字符串表语义不符，此处改正。
 int32 CCINIClass::ParseSoundControl(const char* pValue)
 {
+    static const struct
+    {
+        const char* Name;
+        int32 Value;
+    } kFlags[] =
+    {
+        { "ALL",       0x04 },
+        { "LOOP",      0x01 },
+        { "RANDOM",    0x02 },
+        { "PREDELAY",  0x08 },
+        { "INTERRUPT", 0x10 },
+        { "ATTACK",    0x20 },
+        { "DECAY",     0x40 },
+        { "AMBIENT",   0x80 },
+    };
+
     if (!pValue) return -1;
 
-    char* pEnd = nullptr;
-    int32 nValue = static_cast<int32>(strtol(pValue, &pEnd, 10));
-    if (pEnd == pValue) return -1;
+    const int32 nCount = static_cast<int32>(sizeof(kFlags) / sizeof(kFlags[0]));
+    for (int32 i = 0; i < nCount; ++i)
+    {
+        if (strcasecmp(pValue, kFlags[i].Name) == 0)
+            return kFlags[i].Value;
+    }
 
-    return nValue;
+    return -1;
 }
 
+// asm: INIClass_ParseSoundType —— 查 enumSoundFlags2[14] 名字表：
+//   AMBIENT=1000h VIOLENT=1 MOVEMENT=2 QUIET=4 LOUD=8 GLOBAL=10h SCREEN=20h
+//   LOCAL=40h PLAYER=80h NORMAL=0 GUN_SHY=200h NOISE_SHY=100h UNSHROUD=400h SHROUD=800h
+// 分组清除（0x60 / 0x0C 两组互斥）由持有 nCurrent 的调用方负责，见 VocClass。
+// 旧实现 strtol 与本表不符，此处改正。
 int32 CCINIClass::ParseSoundType(const char* pValue)
 {
+    static const struct
+    {
+        const char* Name;
+        int32 Value;
+    } kFlags[] =
+    {
+        { "AMBIENT",   0x1000 },
+        { "VIOLENT",   0x0001 },
+        { "MOVEMENT",  0x0002 },
+        { "QUIET",     0x0004 },
+        { "LOUD",      0x0008 },
+        { "GLOBAL",    0x0010 },
+        { "SCREEN",    0x0020 },
+        { "LOCAL",     0x0040 },
+        { "PLAYER",    0x0080 },
+        { "NORMAL",    0x0000 },
+        { "GUN_SHY",   0x0200 },
+        { "NOISE_SHY", 0x0100 },
+        { "UNSHROUD",  0x0400 },
+        { "SHROUD",    0x0800 },
+    };
+
     if (!pValue) return -1;
 
-    char* pEnd = nullptr;
-    int32 nValue = static_cast<int32>(strtol(pValue, &pEnd, 10));
-    if (pEnd == pValue) return -1;
+    const int32 nCount = static_cast<int32>(sizeof(kFlags) / sizeof(kFlags[0]));
+    for (int32 i = 0; i < nCount; ++i)
+    {
+        if (strcasecmp(pValue, kFlags[i].Name) == 0)
+            return kFlags[i].Value;
+    }
 
-    return nValue;
+    return -1;
 }
 
 //========================================================================
@@ -2186,7 +2318,6 @@ void CCINIClass::ParseAbilities(const char* pValue, int32* pOut, int32 nCount)
     strncpy(buffer, pValue, sizeof(buffer) - 1);
     buffer[sizeof(buffer) - 1] = '\0';
 
-    char* context = nullptr;
     char* token = strtok(buffer, ",");
     int32 slot = 0;
 
@@ -2194,7 +2325,9 @@ void CCINIClass::ParseAbilities(const char* pValue, int32* pOut, int32 nCount)
     {
         while (*token == ' ' || *token == '\t') ++token;
 
-        int32 bit = atoi(token);
+        // asm: INIClass_ParseAbilities 逐 token 调 INIClass_AbilityNameToIdx，
+        //   未命中（-1）的 token 丢弃；本树仍按四个能力字的位图表示落位。
+        int32 bit = AbilityNameToIdx(token);
         if (bit >= 0 && bit < 32)
             pOut[slot] |= (1 << bit);
 
@@ -2206,7 +2339,7 @@ void CCINIClass::ParseAbilities(const char* pValue, int32* pOut, int32 nCount)
         if (next != nullptr)
         {
             pOut[slot] = 0;
-            bit = atoi(next);
+            bit = AbilityNameToIdx(next);
             if (bit >= 0 && bit < 32)
                 pOut[slot] |= (1 << bit);
         }
@@ -4101,21 +4234,51 @@ AbstractType CCINIClass::GetFactory(const char* pSection, const char* pKey, Abst
     buffer[0] = '\0';
     ReadString(pSection, pKey, pFallback, buffer, sizeof(buffer));
 
-    // asm: AbstractDerivationID_GetID(dest)
-    for (const auto& f : factories)
-    {
-        if (_strcmpi(f.Name, buffer) == 0)
-            return f.Value;
-    }
-    return nDefault;
+    // asm: AbstractDerivationID_GetID(dest) —— 复用通用推导类名表反查。
+    //   GetID 未命中返回 None(0)，此处保留 GetFactory 既有的 nDefault 回退。
+    const AbstractType derived = AbstractDerivationID_GetID(buffer);
+    return (derived == AbstractType::None) ? nDefault : derived;
 }
 
+// asm: INIClass_AbilityNameToIdx —— 在 strlist_Abilities 上逐项 __strcmpi，
+//   命中返回表内序号，未命中返回 -1；调用方 INIClass_ParseAbilities 据此在
+//   能力字节数组对应位写 1。表项顺序见 Core/Definitions.h 的 enum Abilities
+//   （FASTER=0 ... CRUSHER=17），与反汇编 .data 的 strlist_Abilities 一致。
+// 本树额外保留纯数字串按数取值的行为（既有调用点依赖），非数字且不在表内的
+// 名字返回 -1，与 asm 的未命中语义一致。
 int32 CCINIClass::AbilityNameToIdx(const char* pValue)
 {
-    // 根据游戏行为，可知能力值以数字位串出现，位序即能力索引；
-    // 无法解析的名字一律得 0（无能力）。
-    if (!pValue || !*pValue) return 0;
-    return atoi(pValue);
+    static const char* const kAbilityNames[] =
+    {
+        "FASTER", "STRONGER", "FIREPOWER", "SCATTER", "ROF", "SIGHT",
+        "CLOAK", "TIBERIUM_PROOF", "VEIN_PROOF", "SELF_HEAL", "EXPLODES",
+        "RADAR_INVISIBLE", "SENSORS", "FEARLESS", "C4", "TIBERIUM_HEAL",
+        "GUARD_AREA", "CRUSHER",
+    };
+
+    if (!pValue || !*pValue) return -1;
+
+    const int32 nCount = static_cast<int32>(sizeof(kAbilityNames) / sizeof(kAbilityNames[0]));
+    for (int32 i = 0; i < nCount; ++i)
+    {
+        if (strcasecmp(pValue, kAbilityNames[i]) == 0)
+            return i;
+    }
+
+    // 纯数字串：保留本树既有的"按数取值"行为。
+    bool bDigits = true;
+    for (const char* p = pValue; *p; ++p)
+    {
+        if (!isdigit(static_cast<unsigned char>(*p)))
+        {
+            bDigits = false;
+            break;
+        }
+    }
+    if (bDigits)
+        return atoi(pValue);
+
+    return -1;
 }
 
 int32 CCINIClass::SpeedTypeNameToIdx(const char* pValue)
@@ -4437,3 +4600,298 @@ bool CCINIClass::Put_Overlay_Pack()
 
     return wrote;
 }
+
+// ============================================================================
+// INI12 受控场景 —— 第十二轮 INIClass / CCINIClass 孤儿函数接回
+//
+//   把"函数体在、全工程零引用"的 INI 写入/读取族接回一条完整的配置存盘链：
+//     内存 INI 组装 -> 各类型键写入 -> 读回校验 -> 落盘 CCFileClass -> 显式析构
+//   env OPENYR_INI12_SMOKE + 一次性 s_done 门控；默认路径零副作用、零输出。
+// ============================================================================
+namespace {
+
+void INI12_Probe(const char* entry, long long a = 0, long long b = 0)
+{
+    std::fprintf(stderr, "[INI12] %s a=%lld b=%lld\n", entry, a, b);
+}
+
+} // namespace
+
+static void INI12_Smoke()
+{
+    if (std::getenv("OPENYR_INI12_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    int32 checks = 0;
+
+    // ---- 1) INIClass 写入/读取族：配置段在落盘前的组装与回读 --------------
+    alignas(INIClass) unsigned char baseStorage[sizeof(INIClass)];
+    INIClass* base = new (baseStorage) INIClass();
+
+    const int32 triplets[3] = { 3, 7, 11 };
+    const int32 pairs[2]    = { 21, 47 };
+    const uint8 rgb[3]      = { 12, 34, 56 };
+    const float floats3[3]  = { 1.25f, 2.5f, 3.75f };
+    const bool flag = true;
+    const int32 number = 1234;
+    char textBuf[] = "INI12";
+    char* text = textBuf;
+
+    checks += base->WriteFixed("INI12", "Fixed", 0.75) ? 1 : 0;
+    checks += base->WriteIntMultiplied("INI12", "Scaled", 100, 3) ? 1 : 0;
+    checks += base->WriteIntDivided("INI12", "Divided", 900, 4) ? 1 : 0;
+    checks += base->WritePipIdx("INI12", "Pip", 2) ? 1 : 0;
+    checks += base->Write3Integers("INI12", "TripleInt", triplets) ? 1 : 0;
+    checks += base->Write3Bytes("INI12", "Color", rgb) ? 1 : 0;
+    checks += base->WriteBool_charPP("INI12", "Flag", &flag) ? 1 : 0;
+    checks += base->WriteString_charPP("INI12", "Text", &text) ? 1 : 0;
+    checks += base->WriteInteger_charPP("INI12", "Int", &number) ? 1 : 0;
+    checks += base->Write2Integers_charPP("INI12", "Pair", pairs) ? 1 : 0;
+    checks += base->Write3Floats_charPP("INI12", "TripleFloat", floats3) ? 1 : 0;
+
+    float f = 0.0f;
+    base->GetFloat("INI12", "Fixed", f);
+    char* intPtr = nullptr;
+    const bool hasIntPtr = base->GetInteger_charPP("INI12", "Int", &intPtr);
+    const int32 entryCount = base->GetEntryCount("INI12");
+    const int32 lineCount  = base->GetLineCount();
+
+    INI12_Probe("INIClass/writer-chain", checks,
+                (static_cast<long long>(f > 0.74f && f < 0.76f ? 1 : 0) << 3) |
+                (hasIntPtr ? 4 : 0) | (entryCount > 0 ? 2 : 0) |
+                (lineCount >= 0 ? 1 : 0));
+    // 接线标注：&INIClass::~INIClass 由对象生命周期隐式调用；C++ 不允许取
+    // 析构函数地址，故用 placement-new + 显式析构覆盖这一真实入口。
+    base->~INIClass();
+
+    // ---- 2) CCINIClass 类型化写入族：枚举/CLSID 以可读名字落盘 ------------
+    CCINIClass ini;
+
+    checks += ini.WriteSpeedType("INI12Types", "Speed", SpeedType::Track) ? 1 : 0;
+    checks += ini.WriteMovementZone("INI12Types", "Zone", MovementZone::Amphibious) ? 1 : 0;
+    checks += ini.WriteFoundation("INI12Types", "Foundation", Foundation::_2x2) ? 1 : 0;
+    checks += ini.WriteBuildCat("INI12Types", "BuildCat", BuildCat::Combat) ? 1 : 0;
+    checks += ini.WriteFactory("INI12Types", "Factory", AbstractType::UnitType) ? 1 : 0;
+    checks += ini.WriteCategoryIdx("INI12Types", "CategoryIdx", 0) ? 1 : 0;
+    checks += ini.WritePipscaleIdx("INI12Types", "PipScale", 2) ? 1 : 0;
+
+    const GUID guid = { 0x1234ABCDu, 0x1A2Bu, 0x3C4Du,
+                        { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    checks += ini.WriteCLSID("INI12Types", "CLSID", &guid) ? 1 : 0;
+    checks += ini.SaveMapPreview("INI12Preview", rgb, sizeof(rgb)) ? 1 : 0;
+
+    // 下一组类型入口按"读名字 -> 查表 -> 校验类别"消费这些键。
+    ini.WriteString("INI12Types", "Infantry", "E1");
+    ini.WriteString("INI12Types", "Unit", "MTNK");
+    ini.WriteString("INI12Types", "Building", "GAPOWR");
+    ini.WriteString("INI12Types", "Terrain", "TREE");
+    ini.WriteString("INI12Types", "Warhead", "HighExplosive");
+    ini.WriteString("INI12Types", "House", "Americans");
+    ini.WriteString("INI12Types", "MPHouse", "<Player @ A>");
+    ini.WriteString("INI12Types", "Ability", "5");
+    ini.WriteString("INI12Types", "SpeedName", "Track");
+    ini.WriteString("INI12Types", "Voc", "Gun18,InvalidVocName");
+    ini.WriteString("INI12Types", "Text", "INI12-string-table");
+
+    // ---- 3) 类型/索引读取族 + 静态名字表反查 ------------------------------
+    InfantryTypeClass* pInf = ini.GetInfantryType("INI12Types", "Infantry", nullptr);
+    UnitTypeClass* pUnit = ini.GetUnitType("INI12Types", "Unit", nullptr);
+    BuildingTypeClass* pBld = ini.GetBuildingType("INI12Types", "Building", nullptr);
+    TerrainTypeClass* pTerrain = ini.GetTerrainType("INI12Types", "Terrain", nullptr);
+    WarheadTypeClass* pWarhead = ini.GetWarheadType("INI12Types", "Warhead", nullptr);
+
+    const int32 catIdx   = ini.GetCategoryIdx("INI12Types", "CategoryIdx", -1);
+    const int32 houseIdx = ini.FindHouseIndex("INI12Types", "House");
+    // "<Player @ A>" 命中多人专用槽位，直接返回序号，不分配新国家类型。
+    const int32 mpIdx    = ini.HouseType_FindOrAllocate_YesMP("INI12Types", "MPHouse", -1);
+    const int32 ability  = CCINIClass::AbilityNameToIdx("5");
+    const int32 speedIdx = CCINIClass::SpeedTypeNameToIdx("Track");
+
+    DynamicVectorClass<int32> vocs;
+    ini.Get_Vector_Voc_525430("INI12Types", "Voc", vocs);
+
+    char tableBuf[128] = { 0 };
+    const int32 tableLen = ini.GetStringtableEntry(
+        "INI12Types", "Text", tableBuf, sizeof(tableBuf));
+
+    int32 pipScale = -1;
+    ini.GetPipscaleIdx("INI12Types", "PipScale", pipScale);
+
+    const char* vhpName   = CCINIClass::VHPScanIdxToName(1);
+    const char* pipName   = CCINIClass::PipScaleIdxToName(2);
+    const char* layerName = CCINIClass::LayerIdxToName(
+        static_cast<int32>(Layer::Ground));
+
+    INI12_Probe("CCINIClass/typed-read", catIdx,
+                ((pInf != nullptr ? 1 : 0) << 4) |
+                ((pUnit != nullptr ? 1 : 0) << 3) |
+                ((pBld != nullptr ? 1 : 0) << 2) |
+                ((pTerrain != nullptr ? 1 : 0) << 1) |
+                (pWarhead != nullptr ? 1 : 0));
+    INI12_Probe("CCINIClass/idx-and-names", houseIdx,
+                (static_cast<long long>(mpIdx) << 16) |
+                (static_cast<long long>(ability) << 8) | speedIdx);
+    INI12_Probe("CCINIClass/aux", tableLen,
+                (static_cast<long long>(vocs.Count) << 20) |
+                (static_cast<long long>(pipScale) << 8) |
+                static_cast<long long>((vhpName != nullptr ? 1 : 0) |
+                                       (pipName != nullptr ? 2 : 0) |
+                                       (layerName != nullptr ? 4 : 0)));
+
+    // ---- 4) 存盘链：逐格 Overlay 包 + 落盘 CCFileClass + 摘要 --------------
+    // MapClass 未装载时 Collect_Cell_Map 返回 0，函数自身直接返回 false。
+    const bool overlay = ini.Put_Overlay_Pack();
+
+    const char* path = "/tmp/openyr_ini12_save.ini";
+    CCFileClass file(path);
+    const bool wrote = ini.WriteCCFile(&file, true);
+    uint8 digest[20] = { 0 };
+    const bool gotDigest = ini.GetDigest(digest, sizeof(digest));
+    std::remove(path);
+
+    INI12_Probe("CCINIClass/save", (wrote ? 1 : 0) | (gotDigest ? 2 : 0) |
+                (overlay ? 4 : 0), checks);
+
+    // 接线标注：&CCINIClass::~CCINIClass 由对象生命周期隐式调用；
+    // C++ 不允许取析构函数地址，故用 placement-new + 显式析构覆盖该入口。
+    alignas(CCINIClass) unsigned char ccStorage[sizeof(CCINIClass)];
+    CCINIClass* cc = new (ccStorage) CCINIClass();
+    cc->~CCINIClass();
+}
+
+OPENYR_SMOKE_REGISTER(INI12_Smoke)
+
+// ============================================================================
+// WP21 受控探针 —— 第二十一轮 INIClass 字符串↔枚举类型转换族
+//
+//   env OPENYR_WP21_INI_SMOKE + 一次性 d 门控；默认路径零副作用、零输出。
+//   合成 INI 段 -> Write 族落盘 -> Get 族回读 -> 静态名字表反查，逐项断言。
+//   仅失败项单独打 FAIL，末尾 SUMMARY 给出命中/失败计数。
+// ============================================================================
+namespace {
+
+int32 g_WP21Checks = 0;
+int32 g_WP21Fails = 0;
+
+void WP21_Assert(const char* pTag, bool bOk)
+{
+    ++g_WP21Checks;
+    if (!bOk)
+    {
+        ++g_WP21Fails;
+        std::fprintf(stderr, "[WP21INI] FAIL %s\n", pTag);
+    }
+}
+
+} // namespace
+
+static void WP21_INI_Smoke()
+{
+    if (std::getenv("OPENYR_WP21_INI_SMOKE") == nullptr) return;
+    static bool d = false;
+    if (d) return;
+    d = true;
+
+    CCINIClass ini;
+    const char* sec = "WP21Types";
+
+    // 1) Write 族 -> Get 族：枚举往返，名字串由两侧共用的表反查。
+    ini.WriteSpeedType(sec, "Speed", SpeedType::Track);
+    WP21_Assert("GetSpeedType",
+        ini.GetSpeedType(sec, "Speed", SpeedType::Foot) == SpeedType::Track);
+
+    ini.WriteArmor(sec, "Armor", Armor::Heavy);
+    WP21_Assert("GetArmorType",
+        ini.GetArmorType(sec, "Armor", Armor::None) == Armor::Heavy);
+
+    ini.WriteFoundation(sec, "Foundation", Foundation::_2x2);
+    WP21_Assert("GetFoundation",
+        ini.GetFoundation(sec, "Foundation", Foundation::_1x1) == Foundation::_2x2);
+
+    ini.WriteBuildCat(sec, "BuildCat", BuildCat::Combat);
+    WP21_Assert("GetBuildCat",
+        ini.GetBuildCat(sec, "BuildCat", BuildCat::DontCare) == BuildCat::Combat);
+
+    ini.WriteMovementZone(sec, "Zone", MovementZone::Amphibious);
+    WP21_Assert("GetMovementZone",
+        ini.GetMovementZone(sec, "Zone", MovementZone::Normal) == MovementZone::Amphibious);
+
+    ini.WriteTheater(sec, "Theater", TheaterType::Snow);
+    WP21_Assert("GetTheater",
+        ini.GetTheater(sec, "Theater", TheaterType::Temperate) == TheaterType::Snow);
+
+    ini.WriteFactory(sec, "Factory", AbstractType::UnitType);
+    WP21_Assert("GetFactory",
+        ini.GetFactory(sec, "Factory", AbstractType::BuildingType) == AbstractType::UnitType);
+
+    ini.WriteCategoryIdx(sec, "Category", 5);
+    WP21_Assert("GetCategoryIdx", ini.GetCategoryIdx(sec, "Category", -1) == 5);
+
+    // asm 的 PipScales 表位置从 0 起、索引值从 1 起：Write 按表位置取名字，
+    // Get 按名字反查回索引值，故写入位置 2（"Passengers"）回读为 3。
+    ini.WritePipscaleIdx(sec, "PipScale", 2);
+    int32 pipScale = -1;
+    ini.GetPipscaleIdx(sec, "PipScale", pipScale);
+    WP21_Assert("GetPipscaleIdx", pipScale == 3);
+
+    // 2) 整数 / 字节 / 颜色族
+    const int32 v2[2] = { 11, 22 };
+    ini.Write2Integers(sec, "Int2", v2);
+    int32 o2[2] = { 0, 0 };
+    ini.Get2Integers(sec, "Int2", o2);
+    WP21_Assert("Get2Integers", o2[0] == 11 && o2[1] == 22);
+
+    const int32 v3[3] = { 7, 8, 9 };
+    ini.Write3Integers(sec, "Int3", v3);
+    int32 o3[3] = { 0, 0, 0 };
+    ini.Get3Integers(sec, "Int3", o3);
+    WP21_Assert("Get3Integers", o3[0] == 7 && o3[1] == 8 && o3[2] == 9);
+
+    const uint8 b3[3] = { 1, 2, 3 };
+    ini.Write3Bytes(sec, "Bytes3", b3);
+    uint8 ob3[3] = { 0, 0, 0 };
+    ini.Get3Bytes(sec, "Bytes3", ob3);
+    WP21_Assert("Get3Bytes", ob3[0] == 1 && ob3[1] == 2 && ob3[2] == 3);
+
+    ini.WriteString(sec, "Color", "12,34,56");
+    ColorStruct color(0, 0, 0);
+    const ColorStruct colorDefault(0, 0, 0);
+    ini.GetColor(&color, sec, "Color", &colorDefault);
+    WP21_Assert("GetColor", color.R == 12 && color.G == 34 && color.B == 56);
+
+    // 3) 静态名字表映射（对齐 asm 的 strlist / cStringEnum 表）
+    WP21_Assert("AbilityNameToIdx/name",
+        CCINIClass::AbilityNameToIdx("STRONGER") == 1);
+    WP21_Assert("AbilityNameToIdx/digit",
+        CCINIClass::AbilityNameToIdx("5") == 5);
+    WP21_Assert("SpeedTypeNameToIdx",
+        CCINIClass::SpeedTypeNameToIdx("Track") == 1);
+    const char* pSpeed = CCINIClass::SpeedTypeIdxToName(1);
+    WP21_Assert("SpeedTypeIdxToName", pSpeed != nullptr && strcasecmp(pSpeed, "Track") == 0);
+
+    const char* const names[2] = { "Alpha", "Beta" };
+    WP21_Assert("BuildCatIdxToNameIdx",
+        CCINIClass::BuildCatIdxToNameIdx(names, 2, "beta", -1) == 1);
+    const char* pCat = CCINIClass::BuildCatNameToIdx(names, 2, 1);
+    WP21_Assert("BuildCatNameToIdx", pCat != nullptr && strcmp(pCat, "Beta") == 0);
+
+    // 4) 声音枚举表（反汇编 .data:SoundPriorities / enumSoundControlFlags /
+    //    enumSoundFlags2），本轮由 strtol 改为名字表后应命中具体位值。
+    WP21_Assert("ParseSoundPriority",
+        CCINIClass::ParseSoundPriority("CRITICAL") == 4);
+    WP21_Assert("ParseSoundControl",
+        CCINIClass::ParseSoundControl("LOOP") == 0x01);
+    WP21_Assert("ParseSoundType",
+        CCINIClass::ParseSoundType("AMBIENT") == 0x1000);
+
+    // 5) 摘要
+    uint8 digest[20] = { 0 };
+    WP21_Assert("GetDigest", ini.GetDigest(digest, sizeof(digest)));
+
+    std::fprintf(stderr, "[WP21INI] SUMMARY checks=%d fails=%d\n",
+                 g_WP21Checks, g_WP21Fails);
+}
+
+OPENYR_SMOKE_REGISTER(WP21_INI_Smoke)

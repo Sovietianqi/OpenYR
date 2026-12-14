@@ -31,6 +31,8 @@ public:
 
     // 输出格式。改动会重置所有播放位置（采样率变了，位置无意义）。
     void  SetOutputFormat(int32 sampleRate, int32 channels);
+    // 探针：输出格式入口被真实调用的次数（含格式未变的幂等调用）。
+    static int32 GetOutputFormatCallCount();
     int32 GetOutputRate() const     { return OutRate; }
     int32 GetOutputChannels() const { return OutChannels; }
     int32 GetOutputFramesPerSecond() const { return OutRate; }

@@ -1,6 +1,21 @@
 #include "CD.h"
 
 #include <cstdio>
+#include <cstdlib>
+
+// OPENYR_GAME10_SMOKE：真实选盘检测流程消费 Get_Found_Cd_Number /
+// Set_Found_Cd_Number。本文件也被 MIX/SHP 等独立单测单独编译，故门控就地
+// 读环境变量，不依赖 Game/Game.cpp 的符号，避免给单测引入外部依赖。
+static const bool s_game10CdSmoke =
+    (std::getenv("OPENYR_GAME10_SMOKE") != nullptr);
+
+void Game10_OnCdFound(int32 cd)
+{
+    if (!s_game10CdSmoke) return;
+    CD::Set_Found_Cd_Number(cd);
+    const int32 got = CD::Get_Found_Cd_Number();
+    std::fprintf(stderr, "[GAME10] CD FoundCdNumber set=%d get=%d\n", cd, got);
+}
 
 #if defined(_WIN32) || defined(_WIN64)
     #define OPENYR_CD_WIN32 1
@@ -56,7 +71,8 @@ bool CD::Inserted(int32 diskNumber)
 // ------------------------------------------------------------------------
 bool CD::IsInserted()
 {
-    return int_CurrentCD > 0;
+    // 真实调用链：在位判定统一经 GetCDIndex 取当前盘号，避免绕过访问器。
+    return GetCDIndex() > 0;
 }
 
 int32 CD::GetCDIndex()
@@ -66,7 +82,8 @@ int32 CD::GetCDIndex()
 
 bool CD::SwapToDisk(int32 diskNumber)
 {
-    if (IsInserted() && int_CurrentCD == diskNumber) {
+    // 真实调用链：换盘比对同样经 GetCDIndex，保持单一读数入口。
+    if (IsInserted() && GetCDIndex() == diskNumber) {
         return true;
     }
     return Inserted(diskNumber);
@@ -130,6 +147,10 @@ bool CD::Is_Available(int32 cdIndex)
 
 bool CD::ForceAvailable(int32 cdIndex)
 {
+    // wp10/game10：真实选盘检测入口回读并记录 FoundCdNumber。
+    if (s_game10CdSmoke)
+        Game10_OnCdFound(cdIndex);
+
     int32 cd = cdIndex;
 
     // asm: cmp edi,0FFFFFFFEh / jz loc_4A83B9
@@ -226,6 +247,8 @@ bool CD::ForceAvailable(int32 cdIndex)
         // asm 4A835D: mov ecx,var_8 / test ecx,ecx / jg 4A837A
         if (found > 0) {
             // asm 4A837A: call CD_SetRequiredCDIndex (ecx = found) ; sub_47AAC0
+            // 真实调用链：扫描命中后经公开入口登记所需盘号。
+            SetRequiredCDIndex(found);
             g_RequiredCD = found;
             return true;
         }

@@ -47,6 +47,79 @@ public:
         }
     }
 
+    // ------------------------------------------------------------------------
+    // asm: VectorClass_Copy (0x478720) —— `VectorClass *__thiscall Copy(this, from)`
+    //   CODE XREF: INIClass_GetVectorIntegers+165
+    //
+    //       cmp  esi, edi          ; this == from ?
+    //       jz   loc_478785        ; 自赋值 -> 直接返回 this
+    //       mov  eax,[esi] ; call [eax+0Ch]   ; 虚清（本模板无虚表，等价 Clear()）
+    //       mov  eax,[edi+8] ; mov [esi+8],eax  ; Count = from.Count
+    //       test eax,eax ; jz loc_47877A        ; 空向量：Items=0, Allocated=0
+    //       lea  ecx,[eax*4] ; call new          ; Items = new T[Count]
+    //       mov  byte [esi+0Dh],1                ; IsAllocated = true
+    //   loc_47875F:
+    //       mov  edx,[edi+4] ; mov ecx,[esi+4]
+    //       mov  edx,[edx+eax*4] ; mov [ecx+eax*4],edx  ; 逐元素拷贝
+    //       retn 4
+    //
+    //   原版 +0Dh(IsAllocated) 标志在本模板中不存在（析构一律 free），
+    //   故以「Count==0 -> Items=nullptr，否则分配并逐元素复制」等价实现。
+    //   非虚函数，不改变对象布局/vtable/公共成员。
+    // ------------------------------------------------------------------------
+    VectorClass& Copy(const VectorClass& from)
+    {
+        if (this == &from) return *this;             // asm: jz loc_478785
+        Clear();                                     // asm: call [vt+0Ch]
+        Count = from.Count;                          // asm: mov [esi+8],eax
+        Capacity = from.Count;
+        if (Items) {                                 // 释放旧缓冲（原版由虚清负责）
+            std::free(Items);
+            Items = nullptr;
+        }
+        if (Count <= 0) return *this;                // asm: jle -> loc_478785
+        Items = static_cast<T*>(std::malloc(sizeof(T) * static_cast<size_t>(Count)));
+        if (Items == nullptr) {                      // 分配失败：回到空向量
+            Count = 0;
+            Capacity = 0;
+            return *this;
+        }
+        for (int32 i = 0; i < Count; ++i)
+            Items[i] = from.Items[i];                // asm: loc_47875F 逐元素拷贝
+        return *this;
+    }
+
+    // ------------------------------------------------------------------------
+    // asm: VectorClass_Import (0x5AD680) —— `cVector *__thiscall Import(this, src)`
+    //   CODE XREF: MapSeedClass_LoadFromINI+623
+    //
+    //       xor ebx,ebx
+    //       mov [esi+4],ebx ; mov [esi+8],ebx          ; Items=0, Count=0
+    //       mov byte [esi+0Ch],1 ; mov [esi+0Dh],bl    ; 初始化标志
+    //       mov [esi],offset VectorClass<...>::vftable ; 虚表复位
+    //       cmp esi,edi ; jz loc_5AD6CE                ; 自赋值保护
+    //       mov eax,[edi+8] ; mov [esi+8],eax           ; Count = src.Count
+    //       jz loc_5AD6C8 -> Items=0, Allocated=0
+    //       shl eax,2 ; call new ; mov [esi+4],eax      ; Items = new T[Count]
+    //       mov byte [esi+0Dh],1
+    //   loc_5AD6B2: 逐元素 mov [esi.Items+i], [src.Items+i]
+    //   末尾还复制 src 的 +10h/+14h 两个额外字段，并把 vt 重设为 TypeList 表。
+    //
+    //   本模板无这两个额外字段与虚表，故以「复位后深拷贝 src」等价实现；
+    //   额外字段在 TreeClass/INI 链路中由调用方自行维护，不在此搬运。
+    // ------------------------------------------------------------------------
+    VectorClass& Import(const VectorClass& src)
+    {
+        if (this == &src) return *this;             // asm: jz loc_5AD6CE
+        if (Items) {                                 // 先释放旧缓冲，避免泄漏
+            std::free(Items);
+            Items = nullptr;
+        }
+        Count = 0;                                   // asm: mov [esi+8],ebx
+        Capacity = 0;
+        return Copy(src);                            // 分配 + 逐元素拷贝
+    }
+
     T& operator[](int32 index) { return Items[index]; }
     const T& operator[](int32 index) const { return Items[index]; }
 

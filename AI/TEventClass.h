@@ -131,6 +131,11 @@ public:
     virtual bool LoadFromINI(CCINIClass* pINI) override;
     virtual bool SaveToINI(CCINIClass* pINI) override;
 
+    // asm: EventClass_Setf54 / EventClass_GetHouse (+0x54 的 House 字段)。
+    // 纯字段访问；给出语义化命名，避免把 asm 偏移当函数名。非虚、不改布局。
+    void        SetHouse(HouseClass* pHouse) { House = pHouse; }
+    HouseClass* GetHouse() const { return House; }
+
     // asm: EventClass_HasOccured —— 判定本事件在当前世界状态下是否成立。
     //   eventKind    本次广播的事件类型（用于和自身 kind 比对）
     //   pHouse       触发者的关联方

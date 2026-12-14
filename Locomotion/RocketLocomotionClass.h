@@ -58,6 +58,10 @@ public:
     void SetThrust(double thrust, double maxSpeed, double accel);
     double GetCurrentSpeed() const;
     float GetPitch() const;
+    // asm: RocketLocomotionClass_ILocomotion_DrawMatrix  (asm:1263238, retn 0Ch)
+    //   全新名字方法：先按载体朝向生成模型矩阵，再叠加火箭俯仰，最后把
+    //   32 分度朝向索引与阶段标志或进 *pFacing。不覆写基类虚槽，不改 vtable。
+    void RocketDrawMatrix(Matrix3D& outMatrix, int32* pFacing) const;
     // 根据游戏行为，可知火箭的每帧推进入口。
     void DoStuff();
 

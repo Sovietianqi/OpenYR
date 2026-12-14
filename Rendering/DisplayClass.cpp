@@ -1467,6 +1467,30 @@ void DisplayClass::Draw(bool forced) {
                          len, tipX, tipY, tipW);
     }
 
+    // 三态光标可观测分支：默认不画（保 crc 基线 130AB0A5）；开启
+    // OPENYR_CURSOR_SMOKE 后把真实 CursorType 对应的光标落到本帧后缓冲，
+    // 截图 / [CURSOR] 日志均可核验。绘制体本身已修好 MouseClass::Draw 的
+    // 空实现，这里是无头回放能真正看到它的入口。
+    const char* cursorMode = std::getenv("OPENYR_CURSOR_SMOKE");
+    if (cursorMode != nullptr && MouseClass::Instance != nullptr)
+    {
+        MouseClass* pMouse = MouseClass::Instance;
+        const MouseCursorType savedType = pMouse->CursorType;
+        // 测试注入仅作用于 smoke 这一帧：让 GuardArea / Attack 两态能被
+        // 自动化截图对拍。真实运行时仍由 Resolve_Action_Cursor 决定类型。
+        if (std::strcmp(cursorMode, "guard") == 0)
+            pMouse->CursorType = MouseCursorType::GuardArea;
+        else if (std::strcmp(cursorMode, "attack") == 0)
+            pMouse->CursorType = MouseCursorType::Attack;
+        pxTotal += pMouse->Draw_Cursor_On(pSrf, surfaceRect);
+        if (g_bDebugMode)
+            std::fprintf(stderr, "[CURSOR] type=%d pos=(%d,%d)\n",
+                         static_cast<int32>(pMouse->CursorType),
+                         pMouse->CursorPosition.X,
+                         pMouse->CursorPosition.Y);
+        pMouse->CursorType = savedType;
+    }
+
     if (g_bDebugMode)
     {
         std::fprintf(stderr, "[UI] sidebar=%d radarobj=%d text=%d px=%d\n",

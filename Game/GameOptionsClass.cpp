@@ -1,6 +1,7 @@
 #include "GameOptionsClass.h"
 #include "../Helpers/AsmMath.h"
 #include "../Audio/VocClass.h"
+#include "../Audio/AudioEngineExtras.h"
 #include "../Rendering/SidebarClass.h"
 #include "../Objects/LineTrailClass.h"
 #include "../Game/Externs.h"
@@ -169,8 +170,11 @@ void GameOptionsClass::Apply_Audio_Settings()
             Float_To_Int_Floor(SoundVolume * 16384.0));
         // asm: mov ecx,SoundStream / mov edx,eax / call VocSubClass_SetVolume
         VocManagerClass::GetInstance()->SetSFXVolume(units);
-        // asm: push aSoundvolumeF / call WWDebugString
-        std::printf("SoundVolume = %f\n", SoundVolume);
+        // asm 0x55FC80+7F（0x532 滑条）：调用实体 SoundStream_SetVolumeWithSample
+        // 写 [Options+38h] 后下发 1/16384 音量；此前这里只抄了钳位与换算。
+        // 调试打印由该函数内的 WWDebugString 等价实现负责，不再重复输出。
+        Get_SoundStream_Singleton()->Set_Volume_With_Sample(
+            static_cast<float>(SoundVolume), false);
     }
 
     // ---- Voice 通道 --------------------------------------------------------

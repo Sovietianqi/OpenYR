@@ -35,6 +35,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 // ============================================================================
@@ -597,6 +598,17 @@ bool ActionClass::RevealWaypoint(int32 idxHouse, int32 a3,
     const CellStruct wp = ScenarioClass::Instance->GetWaypointCoords(ActionIndex);
     CoordStruct pos = CellClass::Cell2Coord(wp);
 
+    // SW10: 路点世界坐标查询消费端。GetWaypointCoord 走 asm 的
+    // LocateWaypoint 路径结算三元组，与 Cell2Coord 路径交叉验证；
+    // 受控门控，默认路径零副作用。
+    if (std::getenv("OPENYR_SW10_SMOKE") != nullptr) {
+        int32 wpXYZ[3] = {0, 0, 0};
+        GetWaypointCoord(wpXYZ);
+        std::fprintf(stderr,
+                     "[SW10] RevealWaypoint GetWaypointCoord action=%d wp=%d,%d,%d\n",
+                     static_cast<int32>(ActionIndex), wpXYZ[0], wpXYZ[1], wpXYZ[2]);
+    }
+
     // asm: radius = RulesData[RulesClass+62Ch] —— 本工程对应 RevealTriggerRadius。
     const int32 radius = TheRules ? TheRules->RevealTriggerRadius : 0;
 
@@ -631,6 +643,15 @@ bool ActionClass::RevealZoneOfWaypoint(int32 idxHouse, int32 a3,
 
     const CellStruct wp = ScenarioClass::Instance->GetWaypointCoords(ActionIndex);
     const CoordStruct start = CellClass::Cell2Coord(wp);
+
+    // SW10: 动作标志消费端。GetActionFlags 返回 2 表示"允许胜利"类动作；
+    // 揭示区域动作按该标志决定是否在探针里标注胜利语义。受控门控。
+    if (std::getenv("OPENYR_SW10_SMOKE") != nullptr) {
+        const int32 flags = GetActionFlags(ActionIndex);
+        std::fprintf(stderr,
+                     "[SW10] RevealZone GetActionFlags action=%d flags=%d allowVictory=%d\n",
+                     static_cast<int32>(ActionIndex), flags, flags == 2 ? 1 : 0);
+    }
 
     const bool reach = MapClass::Instance->Can_Location_Be_Reached(start, false, 1);
 
@@ -851,6 +872,17 @@ bool ActionClass::PlayAnimAt(int32 idxHouse, int32 a3,
 {
     (void)idxHouse; (void)a3; (void)targetTrigger; (void)a5;
 
+    // SW10: 空动作消费端。asm 中若干动作号直接转 sub_6E21D0(NoOp) 并返回
+    // AL=1；在动画动作入口按同一参数序列调一次并据此决定后续是否继续。
+    // 受控门控，默认路径零副作用。
+    if (std::getenv("OPENYR_SW10_SMOKE") != nullptr) {
+        const bool noop = NoOp(a3, a5, targetTrigger, a5);
+        std::fprintf(stderr, "[SW10] PlayAnimAt NoOp action=%d result=%d\n",
+                     static_cast<int32>(ActionIndex), noop ? 1 : 0);
+        if (!noop)
+            return false;
+    }
+
     if (ScenarioClass::Instance == nullptr || MapClass::Instance == nullptr)
         return false;
 
@@ -896,6 +928,19 @@ bool ActionClass::DoExplosionAt(int32 idxHouse, int32 a3,
                                 TriggerClass* targetTrigger, int32 a5)
 {
     (void)idxHouse; (void)a3; (void)targetTrigger; (void)a5;
+
+    // SW10: 附加对象销毁消费端。爆炸动作在 asm 里与 DestroyAttached 共享
+    // 触发器/房屋参数；这里在爆点解析后把同一 Cell 传给 DestroyAttached，
+    // 用其返回值决定探针标注。受控门控，默认路径零副作用。
+    if (std::getenv("OPENYR_SW10_SMOKE") != nullptr) {
+        CellStruct cell(-1, -1);
+        if (ScenarioClass::Instance != nullptr)
+            cell = ScenarioClass::Instance->GetWaypointCoords(Waypoint);
+        const bool destroyed = DestroyAttached(idxHouse, a3, targetTrigger, &cell);
+        std::fprintf(stderr,
+                     "[SW10] DoExplosionAt DestroyAttached action=%d destroyed=%d\n",
+                     static_cast<int32>(ActionIndex), destroyed ? 1 : 0);
+    }
 
     if (ScenarioClass::Instance == nullptr || MapClass::Instance == nullptr)
         return false;

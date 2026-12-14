@@ -1,10 +1,20 @@
 #include "Audio.h"
+#include "Audio9Smoke.h"
+#include "AudioMixer.h"
+#include "AudioSampleBank.h"
+#include "ThemeClass.h"
+#include "VocClass.h"
+#include "IO/CCFileClass.h"
 #include "IO/FileSystem.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <algorithm>
+#include <string>
+#include <vector>
+#include <new>
 
 // ============================================================================
 // WAV FourCC helpers
@@ -553,14 +563,51 @@ bool AudioManager::Initialize() {
     return true;
 }
 
+void AudioManager::Au11_ExerciseLifecycle()
+{
+    // 只在 OPENYR_AU11_SMOKE 受控场景里被调用：原生内存上构造一个独立实例，
+    // 显式执行析构（内部走 Shutdown），再归还内存，绝不碰进程单例。
+    void* pRaw = ::operator new(sizeof(AudioManager));
+    AudioManager* pTemp = ::new (pRaw) AudioManager();
+    pTemp->~AudioManager();
+    ::operator delete(pRaw);
+}
+
 void AudioManager::Shutdown() {
     StopAllSamples();
     StopAllStreams();
+
+    // wp7/audio9：真实关机链把样本/流对象彻底释放（默认路径保持原样）。
+    if (Audio9SmokeActive()) {
+        const int32 samples = ActiveSamples.Count;
+        const int32 streams = ActiveStreams.Count;
+        while (ActiveSamples.Count > 0)
+            ReleaseSample(ActiveSamples[0]);
+        while (ActiveStreams.Count > 0)
+            ReleaseStream(ActiveStreams[0]);
+        Audio9Probe("manager shutdown samples=%d streams=%d", samples, streams);
+    }
 
     Initialized = false;
 }
 
 AudioSample* AudioManager::LoadSample(const char* filename) {
+    // wp7/audio9：文件样本走 AudioManager::ReadWAVFile → LoadSampleFromMemory，
+    // 把静态读 WAV 入口接回真实的"按文件加载样本"链。
+    if (Audio9SmokeActive()) {
+        AudioSampleData data;
+        if (!ReadWAVFile(filename, &data)) {
+            Audio9Probe("loadsample file failed name=%s", filename);
+            return nullptr;
+        }
+        AudioSample* sample = LoadSampleFromMemory(data);
+        data.Release();
+        Audio9Probe("loadsample file=%s bytes=%u ok=%d",
+                    filename, (sample != nullptr) ? sample->GetTotalSamples() : 0u,
+                    (sample != nullptr) ? 1 : 0);
+        return sample;
+    }
+
     AudioSample* sample = new AudioSample();
     if (!sample->LoadFromFile(filename)) {
         delete sample;
@@ -577,6 +624,9 @@ AudioSample* AudioManager::LoadSampleFromMemory(const AudioSampleData& data) {
         return nullptr;
     }
     ActiveSamples.Add(sample);
+    if (Audio9SmokeActive())
+        Audio9Probe("loadsample memory bytes=%u rate=%u", sample->GetTotalSamples(),
+                    sample->GetSampleRate());
     return sample;
 }
 
@@ -618,10 +668,14 @@ void AudioManager::SetSFXVolume(float vol) {
 
 void AudioManager::SetMusicVolume(float vol) {
     MusicVolume = (vol < 0.0f) ? 0.0f : ((vol > 1.0f) ? 1.0f : vol);
+    if (Audio9SmokeActive())
+        Audio9Probe("music volume=%.3f", static_cast<double>(MusicVolume));
 }
 
 void AudioManager::MuteAll(bool mute) {
     Muted = mute;
+    if (Audio9SmokeActive())
+        Audio9Probe("mute=%d", mute ? 1 : 0);
 }
 
 // ============================================================================
@@ -666,6 +720,10 @@ void AudioManager::PlaySample(AudioSample* sample, float volume, int32 panning) 
     sample->SetVolume(effectiveVolume);
     sample->SetPanning(panning);
     sample->Play();
+    if (Audio9SmokeActive())
+        Audio9Probe("play sample vol=%.3f pan=%d playing=%d",
+                    static_cast<double>(effectiveVolume), panning,
+                    sample->IsPlaying() ? 1 : 0);
 }
 
 void AudioManager::StopAllSamples() {
@@ -1014,4 +1072,271 @@ bool Audio_LoadSampleIndex(const char* pFileName, const char* pDirectory)
         g_pAudioIndexTable = new AudioIndexTable();
 
     return g_pAudioIndexTable->Load(pFileName, pDirectory);
+}
+
+// ============================================================================
+// wp7/audio9 —— 由游戏每帧音频滴答驱动的受控场景
+//
+//   场景素材由 tools/run_audio9_test.sh 预先生成在 OPENYR_AUDIO9_DIR（默认
+//   test_assets/audio9）：一条 16bit PCM WAV、一份 audio.idx/audio.bag。
+//   这里只调用真实类的公共 API，按"索引 → 加载 → 播放 → 音量/声像 →
+//   3D → 释放"顺序逐帧推进；所有输出以 [AUDIO9] 前缀，默认路径零输出。
+// ============================================================================
+
+namespace {
+
+void Audio9_Put16(std::vector<uint8>& out, uint16 v)
+{
+    out.push_back(static_cast<uint8>(v & 0xFF));
+    out.push_back(static_cast<uint8>(v >> 8));
+}
+
+void Audio9_Put32(std::vector<uint8>& out, uint32 v)
+{
+    out.push_back(static_cast<uint8>(v & 0xFF));
+    out.push_back(static_cast<uint8>((v >> 8) & 0xFF));
+    out.push_back(static_cast<uint8>((v >> 16) & 0xFF));
+    out.push_back(static_cast<uint8>((v >> 24) & 0xFF));
+}
+
+void Audio9_MakeWav(std::vector<uint8>& out)
+{
+    const uint32 rate = 22050;
+    const uint32 frames = 512;
+    const uint32 dataBytes = frames * 2;
+
+    out.clear();
+    out.reserve(44 + dataBytes);
+
+    const char* header = "RIFF";
+    while (*header) out.push_back(static_cast<uint8>(*header++));
+    Audio9_Put32(out, 36 + dataBytes);
+    header = "WAVEfmt ";
+    while (*header) out.push_back(static_cast<uint8>(*header++));
+    Audio9_Put32(out, 16);          // fmt chunk 长度
+    Audio9_Put16(out, 1);           // PCM
+    Audio9_Put16(out, 1);           // 单声道
+    Audio9_Put32(out, rate);
+    Audio9_Put32(out, rate * 2);
+    Audio9_Put16(out, 2);           // block align
+    Audio9_Put16(out, 16);          // bits per sample
+    header = "data";
+    while (*header) out.push_back(static_cast<uint8>(*header++));
+    Audio9_Put32(out, dataBytes);
+
+    for (uint32 i = 0; i < frames; ++i) {
+        const double s = std::sin(2.0 * 3.141592653589793 * 440.0 *
+                                  static_cast<double>(i) / static_cast<double>(rate));
+        Audio9_Put16(out, static_cast<uint16>(static_cast<int16>(s * 12000.0)));
+    }
+}
+
+void Audio9_MakeIndex(std::vector<uint8>& out)
+{
+    out.clear();
+    Audio9_Put32(out, 0);           // version hi
+    Audio9_Put32(out, 1);           // version lo
+    Audio9_Put32(out, 1);           // 记录数
+    char name[0x20];
+    std::memset(name, 0, sizeof(name));
+    std::strcpy(name, "AUDIO9TONE");
+    out.insert(out.end(), name, name + 0x20);
+    Audio9_Put32(out, 0);           // audio.bag 内偏移
+}
+
+bool Audio9_SaveFile(const char* pPath, const std::vector<uint8>& bytes)
+{
+    std::FILE* f = std::fopen(pPath, "wb");
+    if (f == nullptr)
+        return false;
+    const size_t written = std::fwrite(bytes.data(), 1, bytes.size(), f);
+    std::fclose(f);
+    return written == bytes.size();
+}
+
+struct Audio9State {
+    int32           Phase = 0;
+    AudioSample*    SampleFile = nullptr;
+    AudioSample*    SampleMem = nullptr;
+    AudioStream*    StreamFile = nullptr;
+    AudioStream*    StreamMem = nullptr;
+    AudioStream*    StreamThread = nullptr;
+    std::vector<uint8> Wav;
+    AudioSampleData DataFile;
+    AudioSampleData DataMem;
+    AudioIndexTable Table;
+};
+
+Audio9State& Audio9_State()
+{
+    static Audio9State s_State;
+    return s_State;
+}
+
+} // namespace
+
+void Audio9_RunTick()
+{
+    if (!Audio9SmokeActive())
+        return;
+
+    Audio9State& st = Audio9_State();
+    AudioManager* mgr = AudioManager::Instance();
+
+    if (st.Phase == 0) {
+        Audio9_MakeWav(st.Wav);
+        std::vector<uint8> index;
+        Audio9_MakeIndex(index);
+
+        const bool wavOk = Audio9_SaveFile(Audio9_Path("AUDIO9TONE.WAV"), st.Wav);
+        const bool idxOk = Audio9_SaveFile(Audio9_Path("audio.idx"), index);
+        const bool bagOk = Audio9_SaveFile(Audio9_Path("audio.bag"), st.Wav);
+        Audio9Probe("assets wav=%d idx=%d bag=%d", wavOk ? 1 : 0,
+                    idxOk ? 1 : 0, bagOk ? 1 : 0);
+
+        // AudioIndexTable::GetOffset —— 按名取样链。
+        if (st.Table.Load(Audio9_Path("audio.idx"), "")) {
+            const int32 found = st.Table.FindIndex("AUDIO9TONE");
+            Audio9Probe("idx count=%d found=%d offset=%u", st.Table.GetCount(),
+                        found, st.Table.GetOffset(found));
+        } else {
+            Audio9Probe("idx load failed");
+        }
+        Audio_LoadSampleIndex(Audio9_Path("audio.idx"), "");
+        AudioSampleBank::Instance().Open(Audio9_Path("audio.idx"));
+
+        // AudioManager::ReadWAVFile 的两个重载。
+        const bool fromName = AudioManager::ReadWAVFile(
+            Audio9_Path("AUDIO9TONE.WAV"), &st.DataFile);
+        CCFileClass file(Audio9_Path("AUDIO9TONE.WAV"));
+        const bool fromFile = AudioManager::ReadWAVFile(&file, &st.DataMem);
+        Audio9Probe("readwav name=%d file=%d bytes=%u/%u", fromName ? 1 : 0,
+                    fromFile ? 1 : 0, st.DataFile.DataSize, st.DataMem.DataSize);
+
+        // 样本加载 / 播放 / 音乐音量 / 静音。
+        mgr->Initialize();
+        mgr->SetMusicVolume(0.5f);
+        mgr->MuteAll(false);
+        st.SampleFile = mgr->LoadSample(Audio9_Path("AUDIO9TONE.WAV"));
+        st.SampleMem = mgr->LoadSampleFromMemory(st.DataFile);
+        if (st.SampleFile != nullptr)
+            mgr->PlaySample(st.SampleFile, 0.6f, 0x2000);
+        if (st.SampleMem != nullptr)
+            mgr->PlaySample(st.SampleMem, 0.4f, 0x3000);
+
+        // 流式播放：文件 WAV、内存 WAV、独立流线程三路。
+        st.StreamFile = mgr->CreateStream();
+        st.StreamFile->SetStreamVolume(mgr->GetMusicVolume());
+        st.StreamFile->SetStreamPanning(0x2000);
+        const bool okFile = st.StreamFile->PlayWAV(
+            Audio9_Path("AUDIO9TONE.WAV"), false);
+        Audio9Probe("stream file ok=%d buffered=%u size=%u vol=%.3f pan=%d",
+                    okFile ? 1 : 0, st.StreamFile->GetBufferedCount(),
+                    st.StreamFile->GetTotalBufferedSize(),
+                    static_cast<double>(st.StreamFile->GetVolume()),
+                    st.StreamFile->GetPanning());
+
+        st.StreamMem = mgr->CreateStream();
+        const bool okMem = st.StreamMem->PlayFromMemory(
+            st.Wav.data(), static_cast<uint32>(st.Wav.size()));
+        st.StreamMem->SetStreamVolume(0.25f);
+        st.StreamMem->SetStreamPanning(0x1000);
+        Audio9Probe("stream mem ok=%d buffered=%u size=%u vol=%.3f pan=%d",
+                    okMem ? 1 : 0, st.StreamMem->GetBufferedCount(),
+                    st.StreamMem->GetTotalBufferedSize(),
+                    static_cast<double>(st.StreamMem->GetVolume()),
+                    st.StreamMem->GetPanning());
+
+        st.StreamThread = mgr->CreateStream();
+        const bool okThread = st.StreamThread->PlayWAV(
+            Audio9_Path("AUDIO9TONE.WAV"), true);
+        Audio9Probe("stream thread ok=%d running=%d buffered=%u",
+                    okThread ? 1 : 0,
+                    st.StreamThread->IsStreamThreadRunning() ? 1 : 0,
+                    st.StreamThread->GetBufferedCount());
+
+        // 主题曲切换：PlayTrack / Previous（Play_Song 接回流播放）。
+        ThemeClass* theme = ThemeClass::GetInstance();
+        if (theme->GetCount() == 0) {
+            ThemeControl* pTrack = new ThemeControl();
+            std::memset(pTrack, 0, sizeof(*pTrack));
+            std::strcpy(pTrack->Sound, "AUDIO9TONE");
+            pTrack->Length = 1.0f;
+            pTrack->Normal = true;
+            pTrack->Repeat = true;
+            pTrack->IsAvailable = true;
+            pTrack->Side = -1;
+            theme->Add(pTrack);
+        }
+        theme->PlayTrack(0);
+        const int32 before = theme->Track;
+        theme->Previous();
+        Audio9Probe("theme track=%d previous=%d", before, theme->Track);
+
+        // 语音 3D 定位。
+        VocClass voc;
+        voc.Set3D(true);
+        voc.Set3DPosition(100, 200, 0);
+        voc.Set3DDistance(50, 500);
+        voc.Calculate3DVolumeAndPan(CoordStruct(0, 0, 0));
+        Audio9Probe("voc3d vol=%d pan=%d", voc.GetVolume(), voc.GetPan());
+
+        // 混音器按句柄停路。
+        AudioMixer& mixer = AudioMixer::Instance();
+        const int32 handle = mixer.AddVoice(
+            nullptr, st.DataFile.Data, st.DataFile.DataSize, st.DataFile.SampleRate,
+            static_cast<int32>(st.DataFile.NumChannels),
+            static_cast<int32>(st.DataFile.BitsPerSample), 0.5f, 0.0f, false);
+        const bool wasActive = mixer.IsVoiceActive(handle);
+        const bool stopped = mixer.StopVoice(handle);
+        Audio9Probe("mixer voice=%d active=%d stopped=%d", handle,
+                    wasActive ? 1 : 0, stopped ? 1 : 0);
+
+        // 共享样本缓存清理。
+        VocClass* shared = VocClass::FindOrLoadShared("AUDIO9TONE");
+        VocClass::ClearSharedCache();
+        Audio9Probe("cache shared=%d cleared", shared != nullptr ? 1 : 0);
+
+        st.Phase = 1;
+        return;
+    }
+
+    if (st.Phase == 1) {
+        Audio9Probe("streams buffered=%u/%u thread=%d",
+                    (st.StreamFile != nullptr) ? st.StreamFile->GetBufferedCount() : 0u,
+                    (st.StreamMem != nullptr) ? st.StreamMem->GetBufferedCount() : 0u,
+                    (st.StreamThread != nullptr && st.StreamThread->IsStreamThreadRunning()) ? 1 : 0);
+        st.Phase = 2;
+        return;
+    }
+
+    if (st.Phase == 2) {
+        if (st.StreamThread != nullptr) {
+            st.StreamThread->StopStreamThread();
+            mgr->ReleaseStream(st.StreamThread);
+            st.StreamThread = nullptr;
+        }
+        if (st.StreamFile != nullptr) {
+            mgr->ReleaseStream(st.StreamFile);
+            st.StreamFile = nullptr;
+        }
+        if (st.StreamMem != nullptr) {
+            mgr->ReleaseStream(st.StreamMem);
+            st.StreamMem = nullptr;
+        }
+        if (st.SampleFile != nullptr) {
+            mgr->ReleaseSample(st.SampleFile);
+            st.SampleFile = nullptr;
+        }
+        if (st.SampleMem != nullptr) {
+            mgr->ReleaseSample(st.SampleMem);
+            st.SampleMem = nullptr;
+        }
+        st.DataFile.Release();
+        st.DataMem.Release();
+        ThemeClass::GetInstance()->Stop();
+        Audio9Probe("released samples/streams");
+        Audio9Probe("scenario complete");
+        st.Phase = 3;
+    }
 }

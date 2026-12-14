@@ -1,5 +1,9 @@
 #include "GameModeClass.h"
 #include "../Game/EngineGlobals.h"
+#include "../Containers/DynamicVectorClass.h"
+#include <Core/SmokeRegistry.h>
+#include <cstdio>
+#include <cstdlib>
 
 // ============================================================================
 // asm: GameMode_WorkWithColourIdx (0x69B5F0)
@@ -152,3 +156,39 @@ bool GameModeClass::Load_Call_Strings(DynamicVectorClass<wchar_t*>* pVec)
 
     return pushed > 0;
 }
+
+// ============================================================================
+// NOL 受控场景：颜色槽占用判定 + lobby call-string 装载。
+// 起始点表用真实的 StartSpotClass 填一项，固定槽用 +0x84 的 8 连表，
+// 两条 asm 分支都实际走到；Load_Call_Strings 用真实 CSF 名表装载。
+// ============================================================================
+static void NolGameMode_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    GameModeClass mode{};
+    StartSpotClass spot;
+    spot.ColourSlot = 3;
+    spot.ColourSentinel = -2;
+    StartSpotClass* spots[1] = { &spot };
+    mode.StartSpots.data = spots;
+    mode.StartSpots.count = 1;
+    mode.field_84 = 7;
+
+    const bool fromSpot = mode.Work_With_Colour_Idx(3);
+    const bool fromFixed = mode.Work_With_Colour_Idx(7);
+    const bool sentinel = mode.Work_With_Colour_Idx(-2);
+    const bool missing = mode.Work_With_Colour_Idx(99);
+
+    DynamicVectorClass<wchar_t*> strings;
+    const bool loaded = GameModeClass::Load_Call_Strings(&strings);
+    std::fprintf(stderr, "[NOL] GameMode colour spot=%d fixed=%d sentinel=%d "
+                         "missing=%d callstrings=%d count=%d\n",
+                 fromSpot ? 1 : 0, fromFixed ? 1 : 0,
+                 sentinel ? 1 : 0, missing ? 1 : 0,
+                 loaded ? 1 : 0, strings.Count);
+}
+OPENYR_SMOKE_REGISTER(NolGameMode_Smoke)

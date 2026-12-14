@@ -1,5 +1,8 @@
 #include "MPModes.h"
 #include "../Containers/DynamicVectorClass.h"
+#include <Core/SmokeRegistry.h>
+#include <cstdio>
+#include <cstdlib>
 
 // ============================================================================
 // MP - multiplayer game mode initializers
@@ -144,3 +147,42 @@ const char* MP::ReadNthPlayerName(const wchar_t* pWide)
 
     return result;
 }
+
+// ============================================================================
+// NOL 受控场景：六个多人模式初始化器 + Coop 存档判定 + 两版玩家名读取。
+// 六个初始化器都走真实的 MP_CreateAndRegister（建对象、写模式号、登记），
+// 返回的非空模式对象随后喂给 Coop_Save，验证旗标语义。
+// ============================================================================
+static void NolMPModes_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    const wchar_t* wide1 = L"NOL-ONE";
+    const wchar_t* wide2 = L"NOL-TWO";
+    const char* narrow1 = "NOL-ONE";
+    const char* narrow2 = "NOL-TWO";
+
+    MPGameModeClass* pBattle = MP::Battle_Init(wide1, wide2, narrow1, narrow2, true, 0);
+    MPGameModeClass* pFFA = MP::FFA_Init(wide1, wide2, narrow1, narrow2, true, 1);
+    MPGameModeClass* pCoop = MP::Coop_Init(wide1, wide2, narrow1, narrow2, true, 2);
+    MPGameModeClass* pSiege = MP::Siege_Init(wide1, wide2, narrow1, narrow2, true, 3);
+    MPGameModeClass* pUnholy = MP::Unholy_Init(wide1, wide2, narrow1, narrow2, true, 4);
+    MPGameModeClass* pManual = MP::ManBattle_Init(wide1, wide2, narrow1, narrow2, true, 5);
+
+    const bool coopSave = MP::Coop_Save(pCoop);
+    const bool battleSave = MP::Coop_Save(pBattle);
+    wchar_t copied[16] = {};
+    const bool nameOK = MP::ReadNthPlayerName(copied, 0);
+    const char* narrowed = MP::ReadNthPlayerName(static_cast<const wchar_t*>(wide1));
+    std::fprintf(stderr, "[NOL] MP modes battle=%d ffa=%d coop=%d siege=%d "
+                         "unholy=%d manual=%d coopSave=%d battleSave=%d "
+                         "name=%d nname=%s\n",
+                 pBattle != nullptr, pFFA != nullptr, pCoop != nullptr,
+                 pSiege != nullptr, pUnholy != nullptr, pManual != nullptr,
+                 coopSave ? 1 : 0, battleSave ? 1 : 0,
+                 nameOK ? 1 : 0, narrowed != nullptr ? narrowed : "(null)");
+}
+OPENYR_SMOKE_REGISTER(NolMPModes_Smoke)

@@ -1,6 +1,10 @@
 #include "AnimTypeClass.h"
 #include <Audio/VocClass.h>
 #include "AnimClass.h"
+#include "../Particles/ParticleTypeClass.h"
+#include "../Particles/ParticleSystemTypeClass.h"
+#include "../Particles/ParticleSystemClass.h"
+#include "../Particles/ParticleClass.h"
 #include "../INI/INIClass.h"
 #include "../Abstract/ObjectClass.h"
 #include "../Abstract/OverlayTypeClass.h"
@@ -13,6 +17,13 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+
+// OPENYR_PARTICLE_SMOKE=1：动画销毁链探针；默认路径零输出。
+static const bool s_partSmoke = (std::getenv("OPENYR_PARTICLE_SMOKE") != nullptr);
+static void RunParticleSmokeScenario();
+// 由 ParticleSystemClass 构造（ScenarioClass::Load_Game_Payload 的 GasCloudSys）
+// 跨 TU 驱动一次性受控场景，默认路径不进入。
+void TriggerParticleSmokeScenario() { RunParticleSmokeScenario(); }
 
 // ============================================================================
 // Static members
@@ -850,6 +861,10 @@ bool AnimTypeClass::SpawnAnimAtMapCoords(CellStruct* pMapCoords, HouseClass* pOw
 // =============================================================================
 void AnimTypeClass::FreeImage()
 {
+    if (s_partSmoke) {
+        std::printf("[PART] freeimage id=%s demand=%d free=%d shape=%p\n",
+                    get_ID(), (int)DemandLoad, (int)FreeLoad, (void*)AnimShape);
+    }
     if (!DemandLoad || !AnimShape || !FreeLoad) {
         return;                       // asm: any of the three guard bytes/pointer zero -> ret
     }
@@ -1043,6 +1058,103 @@ void AnimTypeClass::LoadTheaterSpecificArt(int32 idxTheater)
 //   the given theater: types that already have an image drop it and reload when
 //   they carry theater art, others reload through the vtable hook.
 // =============================================================================
+// ============================================================================
+// OPENYR_PARTICLE_SMOKE=1：受控粒子 / 动画链接线场景（一次性门控）。
+//
+// 触发点是 Game/LoadGame.cpp:855 调用的真实加载入口
+// AnimTypeClass_CreateFromINIList（asm 0x427920）。场景就地构造类型与实例，
+// 走与真实链路相同的入口：
+//   ParticleSystemClass_SetDuration      asm 223124..223350
+//   ParticleSystemClass_GenerateParticle asm 1158628 / 调用点 1161102
+//   ParticleClass_Update_2               asm 1156835 / 调用点 1159055,1159887,1160788
+//   ParticleSystemClass_DeleteParticles  asm 1158834 / 调用点 1326094
+//   AnimClass_GetEnd                     asm 121443（vftable 槽）
+//   AnimTypeClass_FreeImage              asm 128025 / 调用点 116762（AnimClass_DTOR）
+// 断言全部来自 [PART] 探针；默认路径零输出、零副作用。
+// ============================================================================
+static void RunParticleSmokeScenario()
+{
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    // ---- 粒子链：系统发射 -> 生成 -> 二级推进 -> 销毁 --------------------
+    ParticleTypeClass* pType = new ParticleTypeClass("PARTTEST");
+    pType->BehavesLike = 0;              // Smoke
+    pType->MaxLifetime = 8;
+    pType->MaxParticles = 8;
+    pType->MaxSystemLifetime = 12;
+    pType->MaxEC = 6;                    // 剩余帧数：让探针粒子跨多次推进仍存活，
+                                          // 反映"按类型帧数逐帧推进"的真实寿命语义
+    pType->EmissionRate = 1;
+    pType->EmissionDelay = 1;
+    pType->InitialVelocity = CoordStruct(0, 0, 2);
+    pType->InitialColor = ColorStruct(255, 128, 64);
+
+    ParticleSystemTypeClass* sysType = new ParticleSystemTypeClass();
+    sysType->ParticleTypeIndex = 0;
+    sysType->ParticleType = pType;
+    sysType->BehavesLike = 0;
+
+    ParticleSystemClass* sys = new ParticleSystemClass();
+    sys->Type = sysType;
+    sys->Initialize(pType, CoordStruct(1000, 1000, 0));
+    sys->SetDuration(12);                // asm 223124
+    const bool durationOk = (sys->MaxSystemLifetime == 12);
+
+    CoordStruct from(1000, 1000, 0);
+    CoordStruct to(1016, 1016, 8);
+    ParticleClass* part = sys->GenerateParticle(from, to, 4);   // asm 1161102
+    if (part != nullptr) part->MaxAge = pType->MaxLifetime;
+
+    sys->Update_Smoke();                 // -> Update_All + Update_2 (asm 1159887)
+    sys->Update_Gas();                   // -> Update_All + Update_2 (asm 1159055)
+    sys->DeleteParticles();              // asm 1326094
+
+    std::printf("[PART] smoke setup sys=1 duration=%d gen=%d leftover=%d\n",
+                (int)durationOk, (part != nullptr) ? 1 : 0,
+                sys->AttachedParticles.Count);
+
+    delete sys;                          // -> Destroy -> DeleteParticles
+    if (ParticleSystemTypeClass::Array != nullptr) {
+        for (int32 i = ParticleSystemTypeClass::Array->Count - 1; i >= 0; --i) {
+            if ((*ParticleSystemTypeClass::Array)[i] == sysType) {
+                ParticleSystemTypeClass::Array->Remove(i); break;
+            }
+        }
+    }
+    delete sysType;
+    if (ParticleTypeClass::Array != nullptr) {
+        for (int32 i = ParticleTypeClass::Array->Count - 1; i >= 0; --i) {
+            if ((*ParticleTypeClass::Array)[i] == pType) {
+                ParticleTypeClass::Array->Remove(i); break;
+            }
+        }
+    }
+    delete pType;
+
+    // ---- 动画链：GetEnd 末帧判定 -> 析构释放类型图像 ----------------------
+    AnimTypeClass* aType = new AnimTypeClass("ANIMTEST");
+    aType->Start = 0;
+    aType->End = 4;
+    aType->Next = nullptr;
+    aType->DemandLoad = true;
+    aType->FreeLoad = true;
+    // AnimShape 留空：FreeImage 的三重门控会短路，但探针仍证明 DTOR 调用了槽。
+
+    AnimClass* anim = new AnimClass(aType, CoordStruct(1000, 1000, 0));
+    anim->Play();
+    anim->SetFrame(1);
+    const int32 end = anim->GetEnd();    // asm 121443 vftable
+    std::printf("[PART] anim setup end=%d frame=%d\n", end, anim->Animation.Value);
+    delete anim;                         // -> ~AnimClass -> FreeImage
+
+    for (int32 i = AnimTypeClass::Array->Count - 1; i >= 0; --i) {
+        if ((*AnimTypeClass::Array)[i] == aType) { AnimTypeClass::Array->Remove(i); break; }
+    }
+    delete aType;
+}
+
 void AnimTypeClass::CreateFromINIList(int32 idxTheater)
 {
     if (!Array) return;

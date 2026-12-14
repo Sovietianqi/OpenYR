@@ -772,8 +772,14 @@ public:
     BuildingTypeClass* FirstBuildableBuilding_FromVector(DynamicVectorClass<BuildingTypeClass*>* pList);
     // asm HouseClass_FindFirstAccessibleTechnoTypeFromArray (0x505320, retn 4).
     TechnoTypeClass* FindFirstAccessibleTechnoTypeFromArray(DynamicVectorClass<TechnoTypeClass*>* pList);
-    bool DoWeNeedWalls();
-    int32 Base_WhatNeedsWalls();
+    // asm: HouseClass_DoWeNeedWalls (0x50C260, asm 行 591239)
+    //   入参是起始基地节点表的有效节点数，逐个问 Base_WhatNeedsWalls，
+    //   命中的建筑若带 ProtectWithWall 且其类型正是本房的墙型，则需要砌墙。
+    bool DoWeNeedWalls(int32 nodeCount);
+    // asm: HouseClass_Base_WhatNeedsWalls (0x42E780, asm 行 140044)
+    //   this 在 asm 里其实是 BaseClass（HouseClass+5700h）；本树把 Base 内嵌在
+    //   HouseClass 里，因此入口收节点下标，返回该节点格上的建筑（无则 null）。
+    BuildingClass* Base_WhatNeedsWalls(int32 nodeIndex);
     bool Base_ShouldRebuildNow();
     // asm HouseClass_LostPoweredCenter / _GotPoweredCenter (retn 4): 电力中心
     //  计数增减，并让机械单位上线/下线。参数 type 为受影响单位的类型索引。

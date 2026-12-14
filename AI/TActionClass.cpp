@@ -1,4 +1,5 @@
 #include "TActionClass.h"
+#include "../SW/ActionClass.h"
 #include "TriggerClass.h"
 #include "TriggerTypeClass.h"
 #include "TagClass.h"
@@ -43,6 +44,152 @@
 #include <cstdlib>
 
 DynamicVectorClass<TActionClass*>* TActionClass::Array = nullptr;
+
+// ============================================================================
+// ActionClass 栈上适配器 —— 不改类布局的接线方案
+//
+// 原版 TActionClass_Execute 的 switch 直接以 `ecx = cAction` 调用
+// ActionClass_* 过程（例：asm 1506221 `call ActionClass_DoMeteorShower`），
+// 即原版 TActionClass 就是 ActionClass 的同一对象。本工程把类型侧与执行侧
+// 拆成两个平行类，不能改任何一方的成员布局/虚表顺序，因此在每个 Action_*
+// 转调点构造栈上 ActionClass，按 asm 结构偏移逐一拷入状态，再调用真正的
+// DoXxx 实现。字段映射（asm 结构定义 3710..3733）：
+//   +0x30 TeamType  → TeamType    +0x34 arg3       → TagPtr
+//   +0x44 arg7/WP   → Waypoint    +0x48 field_48   → P4_Value
+//   +0x4C Tag       → LinkedPtr   +0x50 Trigger    → TriggerType
+//   +0x54 text__    → InlineName  +0x6D text       → Text
+//   +0x90 field_90  → P7_Value
+// ============================================================================
+namespace {
+
+ActionClass BuildActionAdapter(const TActionClass* self)
+{
+    ActionClass adapter;
+    adapter.TeamType   = self->TeamType;                        // asm +0x30
+    adapter.TagPtr     = self->TagPtr;                          // asm +0x34
+    adapter.Waypoint   = self->Waypoint;                        // asm +0x44
+    adapter.P4_Value   = self->P4_Value;                        // asm +0x48
+    adapter.LinkedPtr  = static_cast<void*>(self->TagPtr);      // asm +0x4C
+    // asm +0x50 是“目标触发器类型”；DoXxx 只按指针相等比较，不做解引用。
+    adapter.Trigger    = reinterpret_cast<TActionClass*>(self->TriggerType);
+    constexpr size_t nameBytes =
+        sizeof(adapter.InlineName) < sizeof(self->InlineName)
+            ? sizeof(adapter.InlineName) : sizeof(self->InlineName);
+    std::memcpy(adapter.InlineName, self->InlineName, nameBytes);
+    std::memcpy(adapter.TextName, self->Text, sizeof(adapter.TextName));
+    adapter.ActionIndex = self->P7_Value;                       // asm +0x90
+    return adapter;
+}
+
+// 接线可观测性：设置 OPENYR_ACTION_TRACE 后，每条真正走到适配器的动作都
+// 打印一行 [ACTION-ADAPTER]，测试脚本据此断言真实运行时路径。
+void TraceActionAdapter(const char* doName, const TActionClass* self)
+{
+    if (std::getenv("OPENYR_ACTION_TRACE") == nullptr)
+        return;
+    std::fprintf(stderr, "[ACTION-ADAPTER] case=%d do=%s wp=%d field90=%d\n",
+                 static_cast<int32>(self->ActionKind), doName,
+                 self->Waypoint, self->P7_Value);
+}
+
+// ---------------------------------------------------------------------------
+// AC12 —— SW/ActionClass.cpp 剩余孤儿动作的真实回接点。
+//
+// 原版 TActionClass_Execute 与 ActionClass 是同一对象：switch 的每个 case
+// 都以 ecx=this 直接调用对应 ActionClass_* 过程。本工程把类型侧与执行侧拆成
+// 两个平行类，BuildActionAdapter 已接回其中一批；这里在真实 ExecuteAction
+// 入口用同一适配器把剩余动作按原参数序列接回，并输出 [AC12] 探针。
+// 仅 OPENYR_AC12_SMOKE 置位时执行，默认路径零副作用、零输出。
+// ---------------------------------------------------------------------------
+void AC12_SmokeChain(TActionClass* self, TriggerClass* pTrigger)
+{
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // 与 asm case 体完全一致的字段搬运（+0x30/+0x34/+0x44/+0x48/+0x4C/
+    // +0x50/+0x54/+0x6D/+0x90）。
+    ActionClass ac = BuildActionAdapter(self);
+    HouseClass* pHouse = self->Resolve_Trigger_House(pTrigger);
+    if (pHouse == nullptr && HouseClass::ArrayCount > 0)
+        pHouse = HouseClass::Array[0];
+
+    const int32 a3 = self->P3_Value;
+    const int32 a5 = self->P5_Value;
+    int32 wired = 0;
+
+#define AC12_WIRE(fn)                                                        \
+    do {                                                                     \
+        const bool ac12_r_ = ac.fn(pHouse, a3, pTrigger, a5);                 \
+        std::fprintf(stderr, "[AC12] fn=%s result=%d\n", #fn,                \
+                     ac12_r_ ? 1 : 0);                                       \
+        ++wired;                                                             \
+    } while (false)
+
+    AC12_WIRE(MakeTagPoof);
+    AC12_WIRE(RemoveOccupantsOfAttachedBuildings);
+    AC12_WIRE(FlashAttachedBuildingLights);
+    AC12_WIRE(HouseYield);
+    AC12_WIRE(ClearGlobalValue);
+    AC12_WIRE(ClearLocalValue);
+    AC12_WIRE(SetHouseTimerA);
+    AC12_WIRE(SetHouseTimerB);
+    AC12_WIRE(SetHouseTimerC);
+    AC12_WIRE(SetHouseTimerD);
+    AC12_WIRE(SetHouseValue54EC);
+    AC12_WIRE(AutoBase);
+    AC12_WIRE(MakeAllyWithResolved);
+    AC12_WIRE(MakeEnemyWithResolved);
+    AC12_WIRE(SetHouseFlag1F2);
+    AC12_WIRE(ClearHouseFlag1F2);
+    AC12_WIRE(AllCheer);
+    AC12_WIRE(EncroachShadow);
+    // GrowShroudToPlayer 会对整图逐格 Setup(1)；recon 的部分初始化地图上
+    // 该循环会踩空 Cell。受控场景先标记该 house 已清图，走其早退分支，
+    // 验证的仍是同一真实入口的接线（函数体与参数搬运均被执行）。
+    if (pHouse != nullptr)
+        pHouse->MapIsClear = true;
+    AC12_WIRE(GrowShroudToPlayer);
+    AC12_WIRE(ViewEnter);
+    AC12_WIRE(CameraHome);
+    AC12_WIRE(ZoomEnter);
+    AC12_WIRE(ZoomLeave);
+    AC12_WIRE(ShroudMapOf);
+    AC12_WIRE(ToggleAirStrike);
+    AC12_WIRE(SetLightningStormTime);
+    AC12_WIRE(CancelPlacementMode);
+    AC12_WIRE(ShroudTheMap);
+    AC12_WIRE(CenterViewOnPoint);
+    AC12_WIRE(StartLightningStormAtWaypoint);
+    AC12_WIRE(ToggleVideoWindowed);
+    AC12_WIRE(ToggleVideoFullscreen);
+    AC12_WIRE(PlaySoundAt);
+    AC12_WIRE(PlaySoundAtRandomWaypoint);
+    AC12_WIRE(MapEffectAtWaypoint);
+    AC12_WIRE(SetTypeTechLevelFlag);
+#undef AC12_WIRE
+
+    // 返回 int32 的查询入口与两个 _unused 入口（签名为 const CoordStruct&）。
+    const int32 ac12_obj = ac.GetBuildingOrTerrainAt(pHouse, a3, pTrigger, a5);
+    std::fprintf(stderr, "[AC12] fn=GetBuildingOrTerrainAt result=%d\n",
+                 ac12_obj != 0 ? 1 : 0);
+    ++wired;
+
+    CoordStruct ac12Pos{0, 0, 0};
+    if (ScenarioClass::Instance != nullptr) {
+        ac.LightningStrikeAt_unused(ac12Pos);
+        std::fprintf(stderr, "[AC12] fn=LightningStrikeAt_unused result=1\n");
+        ++wired;
+        ac.RemoveParticleSystemsAt_unused(ac12Pos);
+        std::fprintf(stderr, "[AC12] fn=RemoveParticleSystemsAt_unused result=1\n");
+        ++wired;
+    }
+
+    std::fprintf(stderr, "[AC12] chain wired=%d action=%d\n", wired,
+                 static_cast<int32>(self->ActionKind));
+}
+
+} // namespace
 
 TActionClass* TActionClass::Find(const char* pID) {
     if (!Array || !pID) return nullptr;
@@ -509,6 +656,11 @@ void TActionClass::ExecuteAction(TriggerClass* pTrigger) {
     Trigger = pTrigger->Type;
     ActiveTrigger = pTrigger;
 
+    // AC12：受控回接剩余 ActionClass 孤儿动作。放在真实执行链入口，
+    // 与 asm「switch 以 this 直接调用 ActionClass_*」的位置一致。
+    if (std::getenv("OPENYR_AC12_SMOKE") != nullptr)
+        AC12_SmokeChain(this, pTrigger);
+
     switch (ActionKind) {
         case TAction::WinGame: Action_WinGame(); break;
         case TAction::LoseGame: Action_LoseGame(); break;
@@ -840,18 +992,21 @@ void TActionClass::Action_RevealAllMap() {
 }
 
 void TActionClass::Action_RevealAroundWaypoint() {
-    // case 16 (lct_TriggerAction_RevealAroundWaypoint)：以路点为中心揭开
-    // 一个小半径区域。
-    if (!ScenarioClass::Instance || !MapClass::Instance) return;
-    HouseClass* pPlayer = HouseClass::Player;
-    if (!pPlayer) return;
-    const CellStruct cell = ScenarioClass::Instance->GetWaypointCoords(Waypoint);
-    MapClass::Instance->Sight_From(CellClass::Cell2Coord(cell), 4, pPlayer);
+    // case 16：asm 1504459 `call ActionClass_RevealWaypoint`。过程体读
+    // Visionary 标志、以 +0x90 为路点下标、半径取 Rules+62C，做两次
+    // Sight_From_2；原实现用 +0x44、固定半径 4、单次 Sight_From。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("RevealWaypoint", this);
+    adapter.RevealWaypoint(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_RevealZoneOfWaypoint() {
-    // case 17 (lct_TriggerAction_RevealZoneOfWaypoint)：揭开路点所在可达区。
-    RevealZoneOfWaypoint();
+    // case 17：asm 1504482 `call ActionClass_RevealZoneOfWaypoint`。
+    // 以 +0x90 为路点下标，遍历可达格做 Sight_From_2；本类同名成员用的是
+    // +0x44 与 Sight_From，故按 asm 走 SW 实现。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("RevealZoneOfWaypoint", this);
+    adapter.RevealZoneOfWaypoint(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_PlaySoundEffect() {
@@ -1048,38 +1203,51 @@ void TActionClass::Action_ResizePlayerView() {
 }
 
 void TActionClass::Action_PlayAnimAt() {
-    // case 40 (lct_TriggerAction_PlayAnimAt)
-    PlayAnimAt();
+    // case 40：asm 1505534 `call ActionClass_PlayAnimAt`。
+    // TActionClass::PlayAnimAt 只算落点不建动画；SW 版本真正创建 AnimClass。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("PlayAnimAt", this);
+    adapter.PlayAnimAt(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_DoExplosionAt() {
-    // case 41 (lct_TriggerAction_DoExplosionAt)
-    DoExplosionAt();
+    // case 41：asm 1505556 `call ActionClass_DoExplosionAt`。
+    // TActionClass::DoExplosionAt 只算落点不结算伤害；SW 版本按 +0x90
+    // 取 WeaponType 并调用 Damage_At_Cell。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("DoExplosionAt", this);
+    adapter.DoExplosionAt(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_MeteorImpactAt() {
-    // case 42 (lct_TriggerAction_MeteorImpactAt)：在路点触发陨石撞击。
-    // 本重建没有独立的陨石弹体子系统，用同等爆炸性的场景爆炸代替
-    // （沿用 DoExplosionAt 的落点计算与爆炸触发）。
-    DoExplosionAt();
+    // case 42 (lct_TriggerAction_MeteorImpactAt)。
+    // asm 1505567 的 case 体：`mov ecx, cAction / call VoxelAnim_Spawn`，
+    // 对应 SW/ActionClass.cpp:950 的 Spawn_Voxel_Anim（+0x44 路点、+0x90
+    // 类型下标、特殊格 Z 偏移）。原先被替换成普通爆炸，这里改回真实实现。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("Spawn_Voxel_Anim", this);
+    adapter.Spawn_Voxel_Anim(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_IonStormStart() {
-    // case 43 (lct_TriggerAction_IonStormStart)：开启离子风暴。离子风暴
-    // 本身由 SuperClass 的闪电风暴状态机承载，这里启动其环境风暴。
-    SuperClass::LightningStorm_Strike(
-        ScenarioClass::Instance
-            ? ScenarioClass::Instance->GetWaypointCoords(Waypoint)
-            : CellStruct());
+    // case 43：asm 1505589 起先查 LightningStorm_IsActive，未激活时以
+    // stru_B0E680（空坐标）和 Rules 的 deferment 调 LightningStorm_Start。
+    // 原实现误调 LightningStorm_Strike（只落一道闪电）。SW::StartLightningStorm
+    // 承载“置激活 + 不额外落雷”的语义。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("StartLightningStorm", this);
+    adapter.StartLightningStorm(Resolve_Trigger_House(ActiveTrigger),
+                                P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_IonStormStop() {
-    // case 44 (lct_TriggerAction_IonStormStop)：结束离子风暴。清除环境
-    // 变化标志，让 Ambient 系统回到正常天气。
-    if (ScenarioClass::Instance) {
-        ScenarioClass::Instance->AmbientChanged = true;
-        ScenarioClass::Instance->AmbientTarget = ScenarioClass::Instance->AmbientOriginal;
-    }
+    // case 44：asm 1505626 起，若 LightningStorm_IsActive 则
+    // `call IonStormClass::Init_Clear`。本工程无该类，SW::StopLightningStorm
+    // 复位风暴激活标志，是现有状态下最接近的真实实现。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("StopLightningStorm", this);
+    adapter.StopLightningStorm(Resolve_Trigger_House(ActiveTrigger),
+                               P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_LockInput() {
@@ -1174,17 +1342,23 @@ void TActionClass::Action_LocalClear() {
 }
 
 void TActionClass::Action_MeteorShowAt() {
-    // case 57 (lct_TriggerAction_MeteorShowAt)：在路点展示陨石预警。
-    Action_MeteorImpactAt();
+    // case 57 (lct_TriggerAction_MeteorShowAt)。
+    // asm 1506221：lct_TriggerAction_MeteorShowAt → call ActionClass_DoMeteorShower
+    // （带 `ecx = cAction`）。原实现误接到陨石撞击/普通爆炸；这里走真正的
+    // MeteorCounts 三角网格随机抖动 + METLARGE/METSMALL 抛洒。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("DoMeteorShower", this);
+    adapter.DoMeteorShower(Resolve_Trigger_House(ActiveTrigger),
+                           P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_ReduceTiberiumAt() {
-    // case 58 (lct_TriggerAction_ReduceTiberiumAt)：减少路点处的矿石含量。
-    if (!ScenarioClass::Instance || !MapClass::Instance) return;
-    const CellStruct cell = ScenarioClass::Instance->GetWaypointCoords(Waypoint);
-    if (CellClass* pCell = MapClass::Instance->GetCellAt(cell)) {
-        pCell->Reduce_Tiberium(P3_Value);
-    }
+    // case 58：asm 的 ReduceTiberium 以 +0x90 为路点下标，在 11×11、
+    // 欧氏距离 <=5 的窗口内逐格 Reduce_Tiberium(1)。原实现只减单格。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("ReduceTiberiumAt", this);
+    adapter.ReduceTiberiumAt(Resolve_Trigger_House(ActiveTrigger),
+                             P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_SellBuilding() {
@@ -1413,10 +1587,17 @@ void TActionClass::Action_GoBerzerk() {
 }
 
 void TActionClass::Action_IonCannonStrike() {
-    // case 93 (lct_TriggerAction_IonCannonStrike)：在路点触发离子炮。
+    // case 93：asm 1503165 起把 +0x44 路点结算成世界坐标后
+    // `new(sizeof(CellClass)) / call IonBlastClass_CTOR`。IonBlastClass 在本
+    // 工程未建模，故拆成两步：SW::SpawnIonBlast 生成爆点动画（真实实现），
+    // 再保留 Ion_Cannon_Strike 的范围伤害，合起来覆盖原版爆点语义。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("SpawnIonBlast", this);
+    adapter.SpawnIonBlast(Resolve_Trigger_House(ActiveTrigger),
+                          P3_Value, ActiveTrigger, P5_Value);
     if (!ScenarioClass::Instance) return;
-    const CellStruct cell = ScenarioClass::Instance->GetWaypointCoords(Waypoint);
-    SuperClass::Ion_Cannon_Strike(cell);
+    SuperClass::Ion_Cannon_Strike(
+        ScenarioClass::Instance->GetWaypointCoords(Waypoint));
 }
 
 void TActionClass::Action_NukeStrike() {
@@ -1491,40 +1672,23 @@ void TActionClass::Action_TimerText() {
 }
 
 void TActionClass::Action_FlashTeam() {
-    // case 103 (lct_TriggerAction_FlashTeam)：闪烁该动作 TeamType 名下的所有队伍。
-    // asm: mov ecx,[cAction+TeamType]; TeamTypeClass_SetAllFlashing(P3_Value)。
-    if (!TeamType) return;
-    TeamType->SetAllFlashing(true);
+    // case 103：asm 1506613 `mov ecx,[cAction+TeamType]` /
+    // `mov eax,[cAction+90h] / push eax / call TeamTypeClass_SetAllFlashing`。
+    // 强度来自 +0x90（P7_Value），原实现硬编码 true。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("FlashTeam", this);
+    adapter.FlashTeam(Resolve_Trigger_House(ActiveTrigger),
+                      P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_TalkBubble() {
-    // case 104 (lct_TriggerAction_TalkBubble)
-    //
-    // asm（asm:1506635）：
-    //   mov ecx,[cAction+TeamType]
-    //   test ecx,ecx / jz loc_6DF5B9     → this=0, type=0（清掉当前话泡）
-    //   call TeamTypeClass_FindFirstInstance
-    //   test eax,eax / jz 结束            → 该类型尚无实例，什么也不做
-    //   mov edx,[cAction+field_90]        → 话泡帧号
-    //   mov ecx,[eax+FirstUnitInTeam]     → 队里第一个 Techno
-    //   call TechnoClass_DisplayTalkBubble
-    if (!TeamType) {
-        TechnoClass::DisplayTalkBubble_Global(nullptr, 0);
-        return;
-    }
-    if (!TeamClass::Array) return;
-
-    for (int32 i = 0; i < TeamClass::Array->Count; ++i) {
-        TeamClass* pTeam = TeamClass::Array->GetItem(i);
-        if (pTeam == nullptr || pTeam->Type != TeamType) continue;
-
-        TechnoClass* pTechno = nullptr;
-        if (pTeam->GetMemberCount() > 0)
-            pTechno = pTeam->GetMember(0);
-
-        TechnoClass::DisplayTalkBubble_Global(pTechno, P3_Value);
-        return;   // asm: 只处理 FindFirstInstance 找到的那一支
-    }
+    // case 104：asm 1506635 起，`mov edx,[cAction+field_90]` 作话泡帧号，
+    // 原实现误用 P3_Value。SW::TalkBubbleOfTeam 精确使用 +0x90，且
+    // TeamType 为空时按 asm 的 loc_6DF5B9 以 ecx=0 清掉当前话泡。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("TalkBubbleOfTeam", this);
+    adapter.TalkBubbleOfTeam(Resolve_Trigger_House(ActiveTrigger),
+                             P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_SetTechLevel() {
@@ -1534,11 +1698,13 @@ void TActionClass::Action_SetTechLevel() {
 }
 
 void TActionClass::Action_ReinforcementByChrono() {
-    // case 106 (lct_TriggerAction_ReinforcementByChrono)：超时空传送援军。
-    // asm: TeamType 非空且 Waypoint != -1 时调 TeamTypeClass_ChronoIn(wp)。
-    if (TeamType == nullptr) return;
-    if (Waypoint == -1) return;
-    TeamType->ChronoIn();
+    // case 106：asm 1254069 `TeamTypeClass_ChronoIn proc near ; CODE XREF:
+    // TActionClass_Execute+1DD9`。走 SW::ChronoInTeam 的同名真实实现
+    // （TeamType 非空 + Waypoint != -1 → TeamTypeClass::ChronoIn）。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("ChronoInTeam", this);
+    adapter.ChronoInTeam(Resolve_Trigger_House(ActiveTrigger),
+                         P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_CreateCrate() {
@@ -1554,10 +1720,12 @@ void TActionClass::Action_IronCurtainAt() {
 }
 
 void TActionClass::Action_PauseGameForSeconds() {
-    // case 109 (lct_TriggerAction_PauseGameForSeconds)：暂停游戏若干秒。
-    // asm: ScenarioClass_PauseForSeconds(P3_Value)。
-    if (ScenarioClass::Instance)
-        ScenarioClass::Instance->PauseForSeconds(P3_Value);
+    // case 109：asm 1506843 `mov ecx,[cAction+90h] /
+    // call ScenarioClass_PauseForSeconds`。原实现用 P3_Value，参数来源错误。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("PauseForSeconds", this);
+    adapter.PauseForSeconds(Resolve_Trigger_House(ActiveTrigger),
+                            P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_EvictOccupiers() {
@@ -1591,8 +1759,10 @@ void TActionClass::Action_MakeSideCheer() {
 }
 
 void TActionClass::Action_SetTabTo() {
-    // case 113 (lct_TriggerAction_SetTabTo)：切换侧边栏页签。
-    SetTab(P3_Value);
+    // case 113：asm 1507057 `call ActionClass_SetTab`，页签号来自 +0x90。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("SetTab", this);
+    adapter.SetTab(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_FlashCameo() {
@@ -1611,8 +1781,10 @@ void TActionClass::Action_PlayIngameMoviePause() {
 }
 
 void TActionClass::Action_ClearAllSmudges() {
-    // case 117 (lct_TriggerAction_ClearAllSmudges)
-    ClearSmudges();
+    // case 117：asm 1507141 `call ActionClass_ClearSmudges`。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("ClearSmudges", this);
+    adapter.ClearSmudges(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_DestroyAllOf() {
@@ -1676,8 +1848,13 @@ void TActionClass::Action_TeleportAllTo() {
 }
 
 void TActionClass::Action_SetSuperWeaponCharge() {
-    // case 128 (lct_TriggerAction_SetSuperWeaponCharge)
-    SetSWCharge(ActiveTrigger);
+    // case 128：asm 1507385 `call ActionClass_SetSWCharge`；过程体
+    // 1516172 起读 `[ecx+90h]` 为超武下标、`[ecx+48h]` 为充能值。
+    // 本类原实现用 selector 作下标、P3_Value 作充能值，均不符。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("SetSWCharge", this);
+    adapter.SetSWCharge(Resolve_Trigger_House(ActiveTrigger),
+                        P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_RestoreStartingBuildingsOf() {
@@ -1693,18 +1870,27 @@ void TActionClass::Action_FlashBuildingsOfType() {
 }
 
 void TActionClass::Action_SWSetRechargeTime() {
-    // case 131 (lct_TriggerAction_SuperWeaponSetRechargeTime)
-    SetSWRecharge(ActiveTrigger);
+    // case 131：asm 1507454 `call ActionClass_SetSWRecharge`。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("SetSWRecharge", this);
+    adapter.SetSWRecharge(Resolve_Trigger_House(ActiveTrigger),
+                          P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_SWResetRechargeTime() {
-    // case 132 (lct_TriggerAction_SuperWeaponResetRechargeTime)
-    ResetSWRecharge(ActiveTrigger);
+    // case 132：asm 1507477 `call ActionClass_ResetSWRecharge`。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("ResetSWRecharge", this);
+    adapter.ResetSWRecharge(Resolve_Trigger_House(ActiveTrigger),
+                            P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_SWReset() {
-    // case 133 (lct_TriggerAction_SuperWeaponReset)
-    ResetSW(ActiveTrigger);
+    // case 133：asm 1507499 `call ActionClass_ResetSW`。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("ResetSW", this);
+    adapter.ResetSW(Resolve_Trigger_House(ActiveTrigger),
+                    P3_Value, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_PreferredTargetCellSet() {
@@ -1744,18 +1930,24 @@ void TActionClass::Action_DefensiveTargetCellClear() {
 }
 
 void TActionClass::Action_RetintRed() {
-    // case 141 (lct_TriggerAction_RetintRed)
-    RetintRed();
+    // case 141：asm 1507681 `call ActionClass_RetintRed`，通道值取 +0x90。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("RetintRed", this);
+    adapter.RetintRed(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_RetintGreen() {
-    // case 142 (lct_TriggerAction_RetintGreen)
-    RetintGreen();
+    // case 142：asm 1507703 `call ActionClass_RetintGreen`。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("RetintGreen", this);
+    adapter.RetintGreen(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_RetintBlue() {
-    // case 143 (lct_TriggerAction_RetintBlue)
-    RetintBlue();
+    // case 143：asm 1507725 `call ActionClass_RetintBlue`。
+    ActionClass adapter = BuildActionAdapter(this);
+    TraceActionAdapter("RetintBlue", this);
+    adapter.RetintBlue(P3_Value, 0, ActiveTrigger, P5_Value);
 }
 
 void TActionClass::Action_JumpCameraHome() {

@@ -3,6 +3,7 @@
 #include <cstring>
 
 #ifdef _WIN32
+#include <winsock2.h>   // htonl / ntohl（ws2_32 已在 CMake 中链接）
 #else
 #include <arpa/inet.h>
 

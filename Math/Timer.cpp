@@ -12,7 +12,11 @@
 
 #include "Math/Timer.h"
 
+// sys/time.h 是 POSIX 头，MSVC 下不存在。Windows 分支（下方 #if）改用
+// windows.h 的 GetTickCount / QueryPerformanceCounter，功能等价。
+#if !defined(_WIN32) && !defined(_WIN64)
 #include <sys/time.h>
+#endif
 #include <ctime>
 #include <cstdint>
 

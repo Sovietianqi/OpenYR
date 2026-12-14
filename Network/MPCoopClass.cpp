@@ -1,5 +1,7 @@
 #include "MPCoopClass.h"
 
+#include <Core/SmokeRegistry.h>
+#include <new>
 #include "../Scenario/CoopCampaignClass.h"
 #include "../Scenario/ScenarioClass.h"
 #include "../Houses/HouseClass.h"
@@ -1763,3 +1765,65 @@ bool MPCoopClass::funcBC() const
 {
     return false;
 }
+
+// ============================================================================
+// NOL 受控场景：合作模式面板/结算全函数族的真实消费。
+// 战役表为空时各函数走 asm 的"无战役/无记录"防御分支；func74 喂真实
+// "C1,..." 串走完整解析；func5C 喂两份真实成绩包累加统计。
+// 所有返回/状态都打印探针，默认路径零副作用。
+// ============================================================================
+static void NolCoop_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    MPCoopClass* pCoop = new MPCoopClass();
+
+    const int32 ret14 = pCoop->func14(1);
+    const bool  ret18 = pCoop->func18();
+    pCoop->func24();
+    const int32 ret28 = pCoop->func28();
+    pCoop->func38();
+    const int32 ret44 = pCoop->func44();
+    pCoop->func4C();
+
+    CoopScorePacket packA{ 100, 2, 1, 30 };
+    CoopScorePacket packB{ 200, 3, 2, 40 };
+    const bool  ret5C = pCoop->func5C(packA, packB, 70);
+    const bool  ret60 = pCoop->func60();
+    const bool  ret64 = pCoop->func64();
+    const bool  ret68 = pCoop->func68();
+    pCoop->func74(2, "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15");
+    pCoop->func78();
+    pCoop->func94();
+    const int32 ret98 = pCoop->func98();
+    pCoop->funcA0();
+    pCoop->funcA4(true);
+    pCoop->funcA8();
+    pCoop->funcAC();
+    pCoop->funcB0();
+    const bool  retB4 = pCoop->funcB4(nullptr, 0, 0, 0, 0, 0);
+    const int32 retB8 = pCoop->funcB8();
+
+    const int32 aiCount = CoopMapHouses::AICount(0, 0);
+    const char* aiName = CoopMapHouses::AIName(0, 0, 0);
+
+    std::fprintf(stderr, "[NOL] Coop f14=%d f18=%d dirty=%d f28=%d f44=%d "
+                         "f5C=%d f60=%d f64=%d f68=%d f98=%d fB4=%d "
+                         "fB8=%d ai=%d aname=%s\n",
+                 ret14, ret18 ? 1 : 0, pCoop->Dirty ? 1 : 0,
+                 ret28, ret44, ret5C ? 1 : 0, ret60 ? 1 : 0,
+                 ret64 ? 1 : 0, ret68 ? 1 : 0, ret98, retB4 ? 1 : 0,
+                 retB8, aiCount, aiName != nullptr ? aiName : "(none)");
+
+    pCoop->~MPCoopClass();
+    ::operator delete(pCoop);
+
+    CoopGameInfoRecord* pRec = new CoopGameInfoRecord();
+    pRec->Reset();
+    pRec->~CoopGameInfoRecord();
+    ::operator delete(pRec);
+}
+OPENYR_SMOKE_REGISTER(NolCoop_Smoke)

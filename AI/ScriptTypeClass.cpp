@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 
 // ============================================================================
 // ScriptTypeClass.cpp -- AI script TYPE implementation
@@ -25,6 +26,59 @@
 // ============================================================================
 
 DynamicVectorClass<ScriptTypeClass*>* ScriptTypeClass::Array = nullptr;
+
+namespace {
+
+// OPENYR_AI9_SMOKE=1：本 cpp 新增接线的统一门（默认关闭，零副作用）。
+bool Ai9SmokeOn() {
+    static const bool on = (std::getenv("OPENYR_AI9_SMOKE") != nullptr);
+    return on;
+}
+
+// ----------------------------------------------------------------------------
+// 脚本命令表（AddCommand / GetCommand / HasCommand）“解析 + 存读”接线。
+//
+// 落点是真实装载入口 ScriptTypeClass::CreateFromINIList（Game/WinMain.cpp
+// Init_AI_Tables 在场景装配时调用）。开关打开时按原版动作流格式走一遍：
+//   AddCommand 写入 → SaveIntoINI 回写 → LoadFromINI 重新解析 → GetCommand
+//   逐项读出 → HasCommand 查动作号。scratch 类型不进 ScriptTypeClass::Array，
+//   因此不改变任何后续 AI 决策。
+// ----------------------------------------------------------------------------
+void RunScriptCommandSmoke() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    ScriptTypeClass src("AI9WIRE");
+    src.AddCommand(11, 5);
+    src.AddCommand(5, 2);
+    src.AddCommand(6, 2);      // JumpToLine：HasCommand 的真实查询目标
+
+    int32 action = -1;
+    int32 argument = -1;
+    const bool gotFirst = src.GetCommand(0, &action, &argument);
+    const bool hasJump = src.HasCommand(6);
+    const bool hasAbsent = src.HasCommand(64);
+
+    // SaveIntoINI → LoadFromINI 的对称存读回环，真实 INI 解析链。
+    CCINIClass ini;
+    const bool saved = src.SaveIntoINI(&ini);
+    ScriptTypeClass dst("AI9WIRE");
+    const bool loaded = dst.LoadFromINI(&ini);
+
+    int32 lastAction = -1;
+    int32 lastArgument = -1;
+    const bool gotLast = dst.GetCommand(2, &lastAction, &lastArgument);
+
+    std::fprintf(stderr,
+        "[AI9] script cmd cnt=%d get0=%d/%d/%d has6=%d has64=%d "
+        "save=%d load=%d getLast=%d/%d/%d\n",
+        src.GetCommandCount(), gotFirst ? 1 : 0, action, argument,
+        hasJump ? 1 : 0, hasAbsent ? 1 : 0, saved ? 1 : 0, loaded ? 1 : 0,
+        gotLast ? 1 : 0, lastAction, lastArgument);
+}
+
+} // namespace
 
 // ============================================================================
 // Static lookup helpers
@@ -404,4 +458,7 @@ void ScriptTypeClass::CreateFromINIList(CCINIClass* pINI) {
         pItem->LoadFromINI(pINI);
         pItem->IsGlobal = 0;
     }
+
+    // OPENYR_AI9_SMOKE=1：脚本命令表增删查接到真实 [ScriptTypes] 解析入口。
+    if (Ai9SmokeOn()) RunScriptCommandSmoke();
 }

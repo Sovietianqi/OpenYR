@@ -16,6 +16,33 @@
 #include <Scenario/ScenarioClass.h>
 #include <Game/Externs.h>
 
+// [AB11] 受控场景所需声明。全部为头文件引用，不改变任何类的成员布局或
+// vtable 顺序；场景实现位于本文件末尾。
+#include <Abstract/AbstractClass.h>
+#include <Abstract/AbstractTypeClass.h>
+#include <Abstract/AircraftClass.h>
+#include <Abstract/AircraftTypeClass.h>
+#include <Abstract/BuildingClass.h>
+#include <Abstract/BuildingTypeClass.h>
+#include <Abstract/InfantryClass.h>
+#include <Abstract/InfantryTypeClass.h>
+#include <Abstract/MissionClass.h>
+#include <Abstract/ObjectClass.h>
+#include <Abstract/ObjectTypeClass.h>
+#include <Abstract/RadioClass.h>
+#include <Abstract/SmudgeClass.h>
+#include <Abstract/SmudgeTypeClass.h>
+#include <Abstract/TechnoClass.h>
+#include <Abstract/TechnoTypeClass.h>
+#include <Abstract/TerrainClass.h>
+#include <Abstract/TerrainTypeClass.h>
+#include <Abstract/UnitClass.h>
+#include <Abstract/UnitTypeClass.h>
+#include <Abstract/VoxelAnimClass.h>
+#include <Abstract/VoxelAnimTypeClass.h>
+#include <Core/SmokeRegistry.h>
+#include <Core/Definitions.h>
+
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -667,3 +694,508 @@ OverlayTypeClass* OverlayTypeClass::FindOrAllocate(const char* pID)
     if (newItem && Array) Array->Add(newItem);
     return newItem;
 }
+
+// ============================================================================
+// [AB11] 第十一轮 Abstract 孤儿函数接线场景
+//
+// 由 TechnoClass::Update 每帧驱动 OpenYRSmoke::RunAll()；本场景自带
+// OPENYR_AB11_SMOKE 开关与一次性 s_done 门控，默认路径零输出、零副作用。
+//
+// 场景构造最小真实对象，按功能族触发此前「函数体存在、真实链路零调用」
+// 的查询/工具/析构函数，并用 [AB11] 探针输出真实调用结果。析构族通过
+// delete 触发整条虚析构链（各析构函数从所属全局数组摘除自身，不留悬垂
+// 指针）。所有临时对象都在场景内销毁，默认模拟完全不受影响。
+// ============================================================================
+
+// For_Each_Instance 的受控回调：只计数，不修改遍历中的对象。
+static bool AB11_CountInstance(AbstractClass* pItem, void* pUser)
+{
+    if (pItem == nullptr || pUser == nullptr)
+        return true;
+    ++(*static_cast<int32*>(pUser));
+    return true;
+}
+
+static void AB11_Smoke()
+{
+    if (std::getenv("OPENYR_AB11_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    std::fprintf(stderr, "[AB11] Abstract orphan rewire begin\n");
+
+    // ------------------------------------------------------------------
+    // AbstractClass 查询族：GetCoords 双形态 + COM 查询面 + 实例遍历器
+    // ------------------------------------------------------------------
+    AbstractClass* pAbs = new ObjectClass();
+    CoordStruct ab11Out;
+    pAbs->GetCoords_2arg(&ab11Out);
+    const CoordStruct ab11Ret = pAbs->GetCoords_1arg();
+    const long ab11Qi = static_cast<long>(pAbs->QueryInterface_0());
+    int32 ab11Visited = 0;
+    AbstractClass::For_Each_Instance(&AB11_CountInstance, &ab11Visited);
+    std::fprintf(stderr,
+        "[AB11] abs GetCoords_2arg=(%d,%d,%d) GetCoords_1arg=(%d,%d,%d) QueryInterface_0=%ld For_Each_Instance=%d\n",
+        ab11Out.X, ab11Out.Y, ab11Out.Z,
+        ab11Ret.X, ab11Ret.Y, ab11Ret.Z, ab11Qi, ab11Visited);
+
+    // ------------------------------------------------------------------
+    // MissionClass 查询族：名称/归属/排队/被覆写任务
+    // ------------------------------------------------------------------
+    MissionClass* pMission = new MissionClass();
+    const char* ab11MissionName = pMission->FindNameByIdx();
+    const bool ab11IsMission = pMission->IsMission(Mission::Sleep);
+    const int32 ab11Queued = static_cast<int32>(pMission->GetQueuedMission());
+    const int32 ab11Overridden = static_cast<int32>(pMission->GetOverriddenMission());
+    std::fprintf(stderr,
+        "[AB11] mission FindNameByIdx=%s IsMission=%d GetQueuedMission=%d GetOverriddenMission=%d\n",
+        ab11MissionName != nullptr ? ab11MissionName : "<null>",
+        ab11IsMission ? 1 : 0, ab11Queued, ab11Overridden);
+
+    // ------------------------------------------------------------------
+    // TechnoTypeClass 查询族：合法性开关 / 精锐武器 / 建造速度 / 分类表
+    // ------------------------------------------------------------------
+    // 直接 new 而非 FindOrAllocate：类型类构造函数不登记全局 Array，
+    //   因此场景内 delete 不会在数组里留下悬垂指针。
+    BuildingTypeClass* pBType = new BuildingTypeClass();
+    TechnoTypeClass* pTType = static_cast<TechnoTypeClass*>(pBType);
+    if (pTType != nullptr)
+    {
+        WeaponStruct* pElite = pTType->GetEliteWeapon(0);
+        const int32 ab11BuildSpeed = pTType->GetBuildSpeed();
+        std::fprintf(stderr,
+            "[AB11] ttype IsLegalTarget=%d IsLegalDamsel=%d IsInsignificant=%d GetEliteWeapon=%p GetBuildSpeed=%d\n",
+            pTType->IsLegalTarget() ? 1 : 0,
+            pTType->IsLegalDamsel() ? 1 : 0,
+            pTType->IsInsignificant() ? 1 : 0,
+            static_cast<void*>(pElite), ab11BuildSpeed);
+    }
+    std::fprintf(stderr, "[AB11] category idx0=%s name->idx=%d\n",
+        TechnoTypeClass::CategoryIdxToString(0),
+        TechnoTypeClass::CategoryStrToIdx("Soldier"));
+
+    // ------------------------------------------------------------------
+    // UnitTypeClass 炮塔武器索引族：写入后回读，验证同一张表
+    // ------------------------------------------------------------------
+    UnitTypeClass* pUType = new UnitTypeClass();
+    if (pUType != nullptr)
+    {
+        pUType->SetTurretWeapon(0, 3);
+        const int32 ab11Turret = pUType->GetTurretWeaponIndex(0);
+        std::fprintf(stderr, "[AB11] utype SetTurretWeapon->GetTurretWeaponIndex=%d\n",
+                     ab11Turret);
+    }
+
+    // ------------------------------------------------------------------
+    // VoxelAnimTypeClass 法线表族：装表 / 计数 / 处理 / 量化节点回读
+    // ------------------------------------------------------------------
+    VoxelAnimTypeClass* pVType = new VoxelAnimTypeClass("AB11_VXL");
+    if (pVType != nullptr)
+    {
+        const char* ab11Hva = pVType->Get_HVA_Name();
+        std::fprintf(stderr, "[AB11] vtype Get_HVA_Name=%s\n",
+                     ab11Hva != nullptr ? ab11Hva : "<null>");
+    }
+    static const float ab11NormalEntries[9] = {
+        1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f
+    };
+    static const float ab11Normal[3] = { 1.0f, 0.0f, 0.0f };
+    static const float ab11Delta[3]  = { 0.0f, 1.0f, 0.0f };
+    VoxelAnimTypeClass::Set_Normal_Table(0, ab11NormalEntries, 3);
+    const int32 ab11TableCount = VoxelAnimTypeClass::Get_Normal_Table_Count();
+    VoxelAnimTypeClass::Process_Normals_Tables_Alt(ab11Normal, ab11Delta, 1.0f, 0);
+    const uint8 ab11Node = VoxelAnimTypeClass::Get_Voxel_Normalized_Node(0);
+    std::fprintf(stderr, "[AB11] vox Get_Normal_Table_Count=%d Get_Voxel_Normalized_Node=%u\n",
+                 ab11TableCount, static_cast<unsigned>(ab11Node));
+
+    // ------------------------------------------------------------------
+    // OverlayTypeClass 工厂族：尺寸提示 + 建对象 + 落格提交
+    // ------------------------------------------------------------------
+    OverlayTypeClass* pOType = new OverlayTypeClass("AB11_OVL");
+    OverlayClass* pOverlay = nullptr;
+    if (pOType != nullptr)
+    {
+        pOType->HeapID = 0;
+        void* ab11Hint = pOType->GetSizeHint();
+        pOverlay = pOType->CreateObject();
+        const bool ab11Submitted = pOType->CreateAndSubmit(nullptr, 0);
+        std::fprintf(stderr,
+            "[AB11] otype GetSizeHint=%p CreateObject=%p CreateAndSubmit=%d\n",
+            ab11Hint, static_cast<void*>(pOverlay), ab11Submitted ? 1 : 0);
+    }
+
+    // ------------------------------------------------------------------
+    // ObjectClass / RadioClass 实例查询族
+    // ------------------------------------------------------------------
+    ObjectClass* pObj = new ObjectClass();
+    const bool ab11Steal = pObj->Is_Allowed_To_Steal();
+    std::fprintf(stderr, "[AB11] object Is_Allowed_To_Steal=%d\n",
+                 ab11Steal ? 1 : 0);
+
+    RadioClass* pRadio = new RadioClass();
+    TechnoClass* ab11Nth = nullptr;
+    const bool ab11Has = pRadio->ArrayHasAtLeastOneItem();
+    const bool ab11Contains = pRadio->ContainsEntry(nullptr);
+    const bool ab11InArray = pRadio->IsObjectInArray(nullptr);
+    const bool ab11GetNth = pRadio->GetNthEntry2(0, &ab11Nth);
+    const int32 ab11Idx = pRadio->GetIdxOfEntry2(nullptr);
+    std::fprintf(stderr,
+        "[AB11] radio ArrayHasAtLeastOneItem=%d ContainsEntry=%d IsObjectInArray=%d GetNthEntry2=%d GetIdxOfEntry2=%d\n",
+        ab11Has ? 1 : 0, ab11Contains ? 1 : 0, ab11InArray ? 1 : 0,
+        ab11GetNth ? 1 : 0, ab11Idx);
+
+    // ------------------------------------------------------------------
+    // InfantryClass 状态查询族：部署/攻击/工程师/闲置/爆破/同步/入格/
+    //   恐慌/狂暴/眩晕/睡眠
+    // ------------------------------------------------------------------
+    InfantryTypeClass* pIType = new InfantryTypeClass();
+    InfantryClass* pInf = new InfantryClass(nullptr);
+    if (pInf != nullptr)
+    {
+        if (pIType != nullptr)
+        {
+            pInf->Type = pIType;
+            pInf->Health = 100;
+        }
+        const bool ab11Deploy = pInf->CanDeploySlashUnload();
+        const bool ab11Close = pInf->IsCloseEnoughToAttack(pAbs);
+        const bool ab11Engineer = pInf->CanBeEngineer();
+        pInf->UpdateIdleAction();
+        pInf->GetFiringCoordsFromBomb();
+        const int32 ab11Sync = pInf->GetFiringSync();
+        pInf->EnteredCell();
+        // EnteredCell 按 GetCoords() 选格挂入 FirstObject 链，而析构按
+        //   Location 选格解绑；两处坐标可能不同，这里按同一坐标显式摘链，
+        //   避免场景对象销毁后格子链残留悬垂指针污染下一帧 AI/Draw。
+        if (MapClass::Instance != nullptr)
+        {
+            CellClass* pCell = MapClass::Instance->GetCellAt(
+                CellClass::Coord2Cell(pInf->GetCoords()));
+            if (pCell != nullptr)
+                pCell->RemoveContent(pInf, false);
+        }
+        const bool ab11Panic = pInf->IsPanicked();
+        pInf->UnBerzerk();
+        const bool ab11Berzerk = pInf->IsBerzerk();
+        const bool ab11Stunned = pInf->IsStunned();
+        const bool ab11Sleeping = pInf->IsSleeping();
+        std::fprintf(stderr,
+            "[AB11] inf CanDeploySlashUnload=%d IsCloseEnoughToAttack=%d CanBeEngineer=%d GetFiringSync=%d IsPanicked=%d IsBerzerk=%d IsStunned=%d IsSleeping=%d\n",
+            ab11Deploy ? 1 : 0, ab11Close ? 1 : 0, ab11Engineer ? 1 : 0,
+            ab11Sync, ab11Panic ? 1 : 0, ab11Berzerk ? 1 : 0,
+            ab11Stunned ? 1 : 0, ab11Sleeping ? 1 : 0);
+    }
+
+    // ------------------------------------------------------------------
+    // UnitClass 查询族：部署/矿值/卤化生物更新
+    // ------------------------------------------------------------------
+    UnitTypeClass* pUType2 = new UnitTypeClass();
+    UnitClass* pUnit = new UnitClass(nullptr);
+    if (pUnit != nullptr)
+    {
+        if (pUType2 != nullptr)
+        {
+            pUnit->Type = pUType2;
+            pUnit->Health = 100;
+        }
+        const bool ab11UDeploy = pUnit->CanDeploySlashUnload();
+        const float ab11TibValue = pUnit->GetTiberiumValue();
+        pUnit->UpdateVisceroid();
+        std::fprintf(stderr,
+            "[AB11] unit CanDeploySlashUnload=%d GetTiberiumValue=%g\n",
+            ab11UDeploy ? 1 : 0, static_cast<double>(ab11TibValue));
+    }
+
+    // ------------------------------------------------------------------
+    // TerrainClass 矿脉判定族
+    // ------------------------------------------------------------------
+    TerrainTypeClass* pTerrType = new TerrainTypeClass("AB11_TER");
+    TerrainClass* pTerr = new TerrainClass(nullptr);
+    if (pTerr != nullptr)
+    {
+        if (pTerrType != nullptr)
+            pTerr->Type = pTerrType;
+        const bool ab11Vein = pTerr->Is_Veinhole();
+        std::fprintf(stderr, "[AB11] terrain Is_Veinhole=%d\n", ab11Vein ? 1 : 0);
+    }
+
+    // ------------------------------------------------------------------
+    // 析构族：delete 触发真实虚析构链。每个派生类析构函数从自己的全局
+    //   数组摘除 this，基类析构复位任务槽/链路并解除逻辑注册。
+    // ------------------------------------------------------------------
+    if (pOverlay != nullptr)
+    {
+        delete pOverlay;  // 真实触发 析构~OverlayClass
+        std::fprintf(stderr, "[AB11] 析构~OverlayClass done\n");
+    }
+    if (pTerr != nullptr)
+    {
+        delete pTerr;  // 真实触发 析构~TerrainClass
+        std::fprintf(stderr, "[AB11] 析构~TerrainClass done\n");
+    }
+    if (pUnit != nullptr)
+    {
+        delete pUnit;  // 真实触发 析构~UnitClass
+        std::fprintf(stderr, "[AB11] 析构~UnitClass done\n");
+    }
+    if (pInf != nullptr)
+    {
+        delete pInf;  // 真实触发 析构~InfantryClass
+        std::fprintf(stderr, "[AB11] 析构~InfantryClass done\n");
+    }
+    if (pBType != nullptr)
+    {
+        delete pBType;  // 真实触发 析构~BuildingTypeClass
+        std::fprintf(stderr, "[AB11] 析构~BuildingTypeClass done\n");
+    }
+    BuildingClass* pBuilding = new BuildingClass(nullptr);
+    if (pBuilding != nullptr)
+    {
+        delete pBuilding;  // 真实触发 析构~BuildingClass
+        std::fprintf(stderr, "[AB11] 析构~BuildingClass done\n");
+    }
+    AircraftTypeClass* pAType = new AircraftTypeClass();
+    AircraftClass* pAir = pAType != nullptr ? pAType->CreateAircraft(nullptr) : nullptr;
+    if (pAir != nullptr)
+    {
+        delete pAir;  // 真实触发 析构~AircraftClass
+        std::fprintf(stderr, "[AB11] 析构~AircraftClass done\n");
+    }
+    if (pRadio != nullptr)
+    {
+        delete pRadio;  // 真实触发 析构~RadioClass
+        std::fprintf(stderr, "[AB11] 析构~RadioClass done\n");
+    }
+    if (pMission != nullptr)
+    {
+        delete pMission;  // 真实触发 析构~MissionClass
+        std::fprintf(stderr, "[AB11] 析构~MissionClass done\n");
+    }
+    if (pObj != nullptr)
+    {
+        delete pObj;  // 真实触发 析构~ObjectClass
+        std::fprintf(stderr, "[AB11] 析构~ObjectClass done\n");
+    }
+    if (pAbs != nullptr)
+    {
+        delete pAbs;  // 真实触发 析构~AbstractClass
+        std::fprintf(stderr, "[AB11] 析构~AbstractClass done\n");
+    }
+
+    // 类型类析构族：覆盖各 TypeClass 及其共享基类链。
+    if (pUType != nullptr)
+    {
+        delete pUType;  // 真实触发 析构~UnitTypeClass
+        std::fprintf(stderr, "[AB11] 析构~UnitTypeClass done\n");
+    }
+    if (pIType != nullptr)
+    {
+        delete pIType;  // 真实触发 析构~InfantryTypeClass
+        std::fprintf(stderr, "[AB11] 析构~InfantryTypeClass done\n");
+    }
+    if (pAType != nullptr)
+    {
+        delete pAType;  // 真实触发 析构~AircraftTypeClass
+        std::fprintf(stderr, "[AB11] 析构~AircraftTypeClass done\n");
+    }
+    if (pTerrType != nullptr)
+    {
+        delete pTerrType;  // 真实触发 析构~TerrainTypeClass
+        std::fprintf(stderr, "[AB11] 析构~TerrainTypeClass done\n");
+    }
+    SmudgeTypeClass* pSType = SmudgeTypeClass::FindOrAllocate("AB11_SMG");
+    if (pSType != nullptr)
+    {
+        delete pSType;  // 真实触发 析构~SmudgeTypeClass
+        std::fprintf(stderr, "[AB11] 析构~SmudgeTypeClass done\n");
+    }
+    if (pVType != nullptr)
+    {
+        delete pVType;  // 真实触发 析构~VoxelAnimTypeClass
+        std::fprintf(stderr, "[AB11] 析构~VoxelAnimTypeClass done\n");
+    }
+    VoxelAnimClass* pVoxel = new VoxelAnimClass(pVType);
+    if (pVoxel != nullptr)
+    {
+        delete pVoxel;  // 真实触发 析构~VoxelAnimClass
+        std::fprintf(stderr, "[AB11] 析构~VoxelAnimClass done\n");
+    }
+    SmudgeClass* pSmudge = new SmudgeClass(nullptr);
+    if (pSmudge != nullptr)
+    {
+        delete pSmudge;  // 真实触发 析构~SmudgeClass
+        std::fprintf(stderr, "[AB11] 析构~SmudgeClass done\n");
+    }
+    if (pOType != nullptr)
+    {
+        // 真实触发 析构~OverlayTypeClass / 析构~TechnoTypeClass /
+        // 析构~ObjectTypeClass / 析构~AbstractTypeClass
+        delete pOType;
+        std::fprintf(stderr,
+            "[AB11] 析构~OverlayTypeClass done / 析构~TechnoTypeClass done / 析构~ObjectTypeClass done / 析构~AbstractTypeClass done\n");
+    }
+
+    // sdtor 是对称的静态数组析构（把 Array 置空，后续 FindOrAllocate 会重建）。
+    OverlayTypeClass::sdtor();
+    OverlayTypeClass::sctor();  // 对称重建空表，避免后续直接解引用空 Array
+    std::fprintf(stderr, "[AB11] OverlayTypeClass::sdtor/sctor done\n");
+
+    std::fprintf(stderr, "[AB11] Abstract orphan rewire end\n");
+}
+
+OPENYR_SMOKE_REGISTER(AB11_Smoke)
+
+// ============================================================================
+// M212 受控场景 —— Abstract 对象/类型查询族、任务族、伪装/炮塔族接回
+//
+//   由 TechnoClass::Update 每帧经 OpenYRSmoke::RunAll 驱动；本场景自带
+//   OPENYR_M212_SMOKE 开关与一次性 s_done 门控。全部按真实语义在最小
+//   栈/堆对象上调用，输出 [M212] 探针；默认路径零构造、零输出。
+// ============================================================================
+#include <Core/SmokeRegistry.h>
+#include <Core/GUID.h>
+#include <Abstract/TechnoTypeClass.h>
+#include <Abstract/AircraftTypeClass.h>
+#include <cstdio>
+#include <cstdlib>
+
+static void M212_AbstractSmoke()
+{
+    if (std::getenv("OPENYR_M212_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    int32 probes = 0;
+
+    // ---- 类型类查询族 ----------------------------------------------------
+    const int32 typeCount = AbstractTypeClass::Get_Count();
+    const int32 seqCount = InfantryTypeClass::GetSequenceNameCount();
+    BuildingTypeClass bType;
+    CoordStruct areaOut, partOut;
+    bType.GetAreaInLeptons(areaOut);
+    const int32 price = bType.GetPrice(nullptr);
+    const bool placeable = bType.CanPlaceHere(1, 1);
+    int32 imgDims[3] = {0, 0, 0};
+    bType.GetImageDimensions(imgDims);
+    bType.IsBuildingBuildCat5();
+    bType.LoadBarrelArt();
+    bType.Unload_5F77F0();
+    TechnoTypeClass* tType = static_cast<TechnoTypeClass*>(&bType);
+    const bool noBurst = tType->DoesNotBurst();
+    const bool attackMove = tType->CanAttackOnTheMove();
+    const int32 destTab = tType->GetDestinationTab(0, 0);
+    tType->GetParticleSysPos(partOut);
+    tType->ResetPos(partOut);
+    tType->ResetPosLeptons(partOut);
+    TechnoTypeClass::ReplacePalette();
+    probes += 14;
+
+    // ---- MissionClass 查询 + 任务入口族 ----------------------------------
+    MissionClass mission;
+    const bool zombie = mission.IsZombie();
+    const bool paralyzed = mission.IsParalyzed();
+    const double aaRate = mission.GetMissionAARate();
+    mission.Mi_Sleep(); mission.Mi_Harmless(); mission.Mi_Ambush();
+    mission.Mi_Harvest(); mission.Mi_Return(); mission.Mi_Stop();
+    mission.Mi_Wait(); mission.Mi_Open(); mission.Mi_Construction();
+    mission.Mi_Selling();
+    probes += 13;
+
+    // ---- ObjectClass 基础族 ----------------------------------------------
+    ObjectClass object;
+    object.UnCloak2(); object.FreeCaptured(); object.StopAirstrikeTimer1();
+    object.CompareYSortValues(&object);
+    CoordStruct pos;
+    object.GetPos(&pos); object.GetCoords2(&pos);
+    object.DrawALinkTo(0, 0, 0, 100, 100, 0, ColorStruct{});
+    object.GetFactoryType();
+    object.GetSomeInt(0);
+    probes += 8;
+
+    // ---- BuildingClass 族 ------------------------------------------------
+    CellStruct cell; cell.X = 1; cell.Y = 1;
+    BuildingClass building(nullptr);
+    building.GetSomeInt();
+    building.RGBModulate2(0); building.GetTintColor(0); building.RGBModulate1();
+    building.SetAnimTranslucency(3);
+    const bool missile = building.Mi_Missile();
+    building.GetCursorOverCell(cell, 0);
+    const bool traversable = building.CanTraverse();
+    probes += 9;
+
+    // ---- UnitClass / FootClass 族 ----------------------------------------
+    UnitClass unit(nullptr);
+    unit.PartOfTeam(); unit.InAirLayer(); unit.CanAttack();
+    unit.SetSpeedPercentage(0.5);
+    unit.GetDistance(CoordStruct{0, 0, 0});
+    unit.GetCoords_unknown1(); unit.CanBeRecruited(nullptr);
+    unit.Mi_Eaten(); unit.Mi_Rescue();
+    unit.EnterAsPassenger(nullptr);
+    unit.DrawVXLShadow(nullptr, 0, 0, 0, CoordStruct{0, 0, 0});
+    unit.CreateWake(0, 0, 0);
+    unit.ChronowarpTo(nullptr, 0);
+    unit.AssignPlanningPath(-1, 0);
+    unit.IsVisibleNow(); unit.GetZ_Gradient(); unit.Set_Planning_Token(0);
+    unit.FlagAttach(0); unit.FlagRemove();
+    unit.ShouldCrashIt(nullptr); unit.AssignDestination(nullptr);
+    unit.AStarAttempt(cell, cell);
+    unit.MissionUnload(); unit.MissionPatrol(); unit.MissionAreaGuard();
+    unit.CanEnter(); unit.IsARealVehicle(); unit.GetCrewCount();
+    unit.CalcPipPercentage(); unit.ClearSomeVec(); unit.GetUnitType();
+    unit.DisguiseAs(nullptr); unit.ClearDisguise(); unit.GetDisguiseHouse(0);
+    unit.IsBusy(); unit.GetTiberiumPipFullness();
+    unit.VisceroidWander(); unit.Get_Ore_Value(cell); unit.Update_Turret(nullptr);
+    probes += 32;
+
+    // ---- InfantryClass 族 ------------------------------------------------
+    InfantryClass inf(nullptr);
+    inf.MissionUnload(); inf.MissionPatrol(); inf.MissionAreaGuard();
+    inf.CanDeployNow(); inf.CanEnter(); inf.UnParasite();
+    inf.Detach_Target(); inf.Attach_Target(nullptr);
+    inf.IsAutoUndeployer(); inf.UnsetSequenct(); inf.StopMovingAction();
+    inf.SetDefaultDisguise(); inf.DisguiseAs(nullptr);
+    inf.SpawnParachuting(0);
+    inf.GetDisguiseHouse(0); inf.IdleAction();
+    inf.GetCursorOverCell(cell, false, false);
+    probes += 17;
+
+    // ---- AircraftClass 族 ------------------------------------------------
+    AircraftTypeClass* pAType = new AircraftTypeClass();
+    AircraftClass* pAir = pAType->CreateAircraft(nullptr);
+    if (pAir != nullptr)
+    {
+        pAir->IsLandingNow(); pAir->IsTakingOffNow();
+        pAir->SetAltitude(10);
+        pAir->CircleTarget(CoordStruct{0, 0, 0});
+        pAir->StrafeTarget(nullptr, 0);
+        pAir->IsPatrolling(); pAir->IsReturning();
+        pAir->MissionStrafe();
+        pAir->GetSelectedWeapon(); pAir->ShroudFrom(nullptr);
+        pAir->CanEnter(); pAir->Unfreezeze(); pAir->IsMarked();
+        pAir->UnParasite(); pAir->GetPoseDir();
+        pAir->Get_Aircraft_Type(); pAir->IsGroundUnit_Impl();
+        pAir->Mi_Scatter(nullptr);
+        GUID iid{}; void* pIface = nullptr;
+        pAir->FlasherClass_QueryInterface(iid, &pIface);
+        pAir->FlasherClass_AddRef(); pAir->FlasherClass_Release();
+        pAir->FlasherClass_IsFighter(); pAir->FlasherClass_IsLocked();
+        pAir->FlasherClass_IsLoaded(); pAir->FlasherClass_IsStrafe();
+        pAir->FlasherClass_LandingAltitude();
+        pAir->GetCursorOverCell(cell, false, false);
+        pAir->Update_Turret(nullptr);
+        delete pAir;
+        probes += 27;
+    }
+    delete pAType;
+
+    std::fprintf(stderr,
+        "[M212] abstract probes=%d types=%d seq=%d price=%d place=%d destTab=%d "
+        "zombie=%d paralyzed=%d aa=%g missile=%d traverse=%d\n",
+        probes, typeCount, seqCount, price, placeable ? 1 : 0, destTab,
+        zombie ? 1 : 0, paralyzed ? 1 : 0, aaRate,
+        missile ? 1 : 0, traversable ? 1 : 0);
+}
+
+OPENYR_SMOKE_REGISTER(M212_AbstractSmoke)

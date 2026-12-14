@@ -334,11 +334,18 @@ void TagClass::SpringAll() {
     }
 }
 
+// OPENYR_AI9_SMOKE=1：标签判定/查找的受控场景探针，定义在
+// TagTypeClass.cpp（同一 AI/ 领地）。函数内部自带开关判断。
+void RunAI9TagQuerySmokeProbe();
+
 // ----------------------------------------------------------------------------
 // asm: LogicClass_Update+0x32 的每帧循环体（vec_Tags_0x10）。
 // 遍历全部标签，逐个 SpringAll。这是原版"触发/事件每帧驱动"的正式入口。
 // ----------------------------------------------------------------------------
 void TagClass::ProcessTagEvents() {
+    // 标签穿线/胜负判定是这段每帧驱动链的真实查询；开关关闭时探针
+    // 在入口即返回，不改变本帧任何行为。
+    RunAI9TagQuerySmokeProbe();
     if (Array == nullptr) return;
     for (int32 i = 0; i < Array->Count; ++i) {
         TagClass* pTag = Array->GetItem(i);

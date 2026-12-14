@@ -18,9 +18,36 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
+
+// 这些头文件是 POSIX 专用，MSVC 下不存在；非 Windows 平台保持原样。
+// Windows 分支用 CRT 的下划线前缀等价 API（_stat / _chmod）提供同样语义，
+// 使下方各函数体无需改动、跨平台保持一致。
+#if !defined(_WIN32) && !defined(_WIN64)
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#else
+#include <sys/stat.h>   // MSVC: struct _stat / _stat / _chmod / _S_IFMT / _S_IFREG / _S_IWRITE
+
+// 强制映射到 MSVC 的 CRT 名字：#undef 避免与 CRT 自带的弃用别名重复定义。
+#undef stat
+#define stat  _stat
+#undef chmod
+#define chmod _chmod
+#define mode_t int
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#ifndef S_IWUSR
+#define S_IWUSR _S_IWRITE
+#endif
+#ifndef S_IWGRP
+#define S_IWGRP _S_IWRITE
+#endif
+#ifndef S_IWOTH
+#define S_IWOTH _S_IWRITE
+#endif
+#endif
 
 // ============================================================================
 // CCFileClassFactory - static factory helpers

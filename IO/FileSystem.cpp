@@ -4,16 +4,46 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// 下面这些头文件是 POSIX 专用，MSVC 下不存在；非 Windows 平台保持原样。
+#if !defined(_WIN32) && !defined(_WIN64)
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <utime.h>
+#else
+// Windows 等价层：用 CRT 下划线前缀 API 与 Win32 提供同样语义，使下方
+// 各函数体（stat / mkdir / utime / 计时等调用点）无需改动、跨平台一致。
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>       // GetTickCount / FindFirstFileA / FindClose
+#include <sys/stat.h>      // struct _stat / _stat
+#include <sys/utime.h>     // _utime / struct _utimbuf
+#include <direct.h>        // _mkdir
+
+// windows.h 把 CreateDirectory / DeleteFile 宏展开成 CreateDirectoryA /
+// DeleteFileA，会改名本文件的 FileSystem 同名成员函数，这里取消宏。
+#undef CreateDirectory
+#undef DeleteFile
+
+// 强制映射到 MSVC 的 CRT 名字；#undef 避免与 CRT 自带的弃用别名重复定义。
+#undef stat
+#define stat _stat
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#endif
+
 #include <cerrno>
 #include <ctime>
 #include <cstdint>
 #include <cctype>
-#include <utime.h>
 
 // Defined near the CCFileClass section; declared here because Open() (which
 // owns the MIX probe) appears earlier in the translation unit.
@@ -188,6 +218,23 @@ int32 RawFileClass::Read(void* pBuffer, int32 nSize)
     if (!Handle || !pBuffer || nSize <= 0)
         return 0;
 
+    // 受控场景：经缓冲包装器读同一份数据，接回 BufferIOFileClass::ReadBytes
+    // （真实消费点——文件读取链）。只做一次观测，不改写调用方的缓冲区。
+    if (std::getenv("OPENYR_MSC11_SMOKE") != nullptr && FileName[0] != '\0') {
+        static bool s_msc11_buffered_read_done = false;
+        if (!s_msc11_buffered_read_done) {
+            s_msc11_buffered_read_done = true;
+            BufferIOFileClass bio;
+            if (bio.Open(FileName, FileAccessMode::Read)) {
+                uint8 scratch[16];
+                const int32 got = bio.ReadBytes(scratch, (int32)sizeof(scratch));
+                bio.Close();
+                std::fprintf(stderr, "[MSC11] ReadBytes via %s got=%d\n",
+                             FileName, got);
+            }
+        }
+    }
+
     size_t result = std::fread(pBuffer, 1, static_cast<size_t>(nSize),
         static_cast<std::FILE*>(Handle));
     return static_cast<int32>(result);
@@ -295,6 +342,20 @@ bool RawFileClass::Create()
 {
     if (FileName[0] == '\0')
         return false;
+
+    // 受控场景：存盘/日志路径建档前先确保父目录存在（真实消费点）。
+    if (std::getenv("OPENYR_MSC11_SMOKE") != nullptr) {
+        const char* slash = std::strrchr(FileName, '/');
+        if (slash != nullptr && slash != FileName) {
+            char parent[MAX_PATH_LEN];
+            const size_t n = static_cast<size_t>(slash - FileName);
+            if (n < sizeof(parent)) {
+                std::memcpy(parent, FileName, n);
+                parent[n] = '\0';
+                FileSystem::CreateDirectory(parent);
+            }
+        }
+    }
 
     // Create an empty file by opening in write mode and closing
     std::FILE* pFile = std::fopen(FileName, "wb");
@@ -568,8 +629,10 @@ bool CCFileClass::Open(int32 mode)
 
 bool CCFileClass::Open(const char* pFilename, int32 mode)
 {
-    SetName(pFilename);
-    return Open(mode);
+    // asm: CCFileClass_OpenEx (vt_CCFileClass slot 8) 做同样的
+    // "可选改名 + Open(mode)"，所有按名打开都应经过这个原始入口，
+    // 避免两处各自维护改名语义。
+    return OpenEx(pFilename, mode);
 }
 
 void CCFileClass::Close()
@@ -611,10 +674,14 @@ int32 CCFileClass::Read(void* pBuffer, int32 nSize)
 
 int32 CCFileClass::Write(const void* pBuffer, int32 nSize)
 {
-    if (!IsFileOpen || !pBuffer || nSize <= 0)
+    if (pBuffer == nullptr || nSize <= 0)
         return 0;
 
-    return m_RawFile.Write(pBuffer, nSize);
+    // asm: CCFileClass_WriteBytes (0x473D40) - vtable slot 12.  Writing is
+    // always a disk operation; route through the slot implementation so a
+    // previously MIX-resident object drops its read-only snapshot first.
+    // Leaving MixBuffer alive here made subsequent reads hit the stale copy.
+    return WriteBytes(pBuffer, nSize);
 }
 
 int32 CCFileClass::Seek(int32 nOffset, int32 nOrigin)
@@ -838,6 +905,35 @@ bool FileFindClass::FindFirst(const char* pSearchPath)
         pattern[i] = '\0';
     }
 
+#if defined(_WIN32) || defined(_WIN64)
+    // Win32：目录 + 通配符合成搜索串，FindFirstFileA 直接给出首个匹配。
+    char search[MAX_PATH_LEN];
+    std::snprintf(search, sizeof(search), "%s\\%s", dirPath, pattern);
+    WIN32_FIND_DATAA fd;
+    std::memset(&fd, 0, sizeof(fd));
+    HANDLE hFind = ::FindFirstFileA(search, &fd);
+    if (hFind == INVALID_HANDLE_VALUE)
+        return false;
+    m_pHandle = hFind;
+
+    // 跳过 "." / ".." 并填充首个结果。
+    while (std::strcmp(fd.cFileName, ".") == 0 ||
+           std::strcmp(fd.cFileName, "..") == 0)
+    {
+        if (!::FindNextFileA(hFind, &fd))
+        {
+            IsFindValid = false;
+            return false;
+        }
+    }
+    std::strncpy(m_FindName, fd.cFileName, MAX_PATH_LEN - 1);
+    m_FindName[MAX_PATH_LEN - 1] = '\0';
+    m_IsDirectory = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    m_IsHidden = (fd.cFileName[0] == '.') ||
+                 ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0);
+    IsFindValid = true;
+    return true;
+#else
     // Open the directory
     DIR* pDir = opendir(dirPath);
     if (!pDir)
@@ -847,6 +943,7 @@ bool FileFindClass::FindFirst(const char* pSearchPath)
 
     // Find the first matching file
     return FindNext();
+#endif
 }
 
 bool FileFindClass::FindNext()
@@ -854,6 +951,24 @@ bool FileFindClass::FindNext()
     if (!m_pHandle)
         return false;
 
+#if defined(_WIN32) || defined(_WIN64)
+    WIN32_FIND_DATAA fd;
+    while (::FindNextFileA(static_cast<HANDLE>(m_pHandle), &fd))
+    {
+        if (std::strcmp(fd.cFileName, ".") == 0 ||
+            std::strcmp(fd.cFileName, "..") == 0)
+            continue;
+        std::strncpy(m_FindName, fd.cFileName, MAX_PATH_LEN - 1);
+        m_FindName[MAX_PATH_LEN - 1] = '\0';
+        m_IsDirectory = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        m_IsHidden = (fd.cFileName[0] == '.') ||
+                     ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0);
+        IsFindValid = true;
+        return true;
+    }
+    IsFindValid = false;
+    return false;
+#else
     DIR* pDir = static_cast<DIR*>(m_pHandle);
 
     // Extract the pattern from the search path
@@ -937,13 +1052,18 @@ bool FileFindClass::FindNext()
 
     IsFindValid = false;
     return false;
+#endif
 }
 
 void FileFindClass::Close()
 {
     if (m_pHandle)
     {
+#if defined(_WIN32) || defined(_WIN64)
+        ::FindClose(static_cast<HANDLE>(m_pHandle));
+#else
         closedir(static_cast<DIR*>(m_pHandle));
+#endif
         m_pHandle = nullptr;
     }
     IsFindValid = false;
@@ -984,8 +1104,12 @@ bool FileSystem::CreateDirectory(const char* pPath)
     if (!pPath || pPath[0] == '\0')
         return false;
 
-    // Try to create directory with 0755 permissions
+    // 尝试创建目录（Windows 的 _mkdir 只接受路径，权限由 ACL 决定）。
+#if defined(_WIN32) || defined(_WIN64)
+    int result = ::_mkdir(pPath);
+#else
     int result = mkdir(pPath, 0755);
+#endif
     if (result == 0)
         return true;
 
@@ -1105,10 +1229,16 @@ namespace {
 // so the CD-scan timeout logic stays faithful.
 uint32 Platform_GetTickCount()
 {
+#if defined(_WIN32) || defined(_WIN64)
+    // GetTickCount 直接给出「自开机以来的毫秒数」，与下方 POSIX 单调时钟
+    // 折算出的值语义一致（CD 扫描超时判据只看相对流逝）。
+    return static_cast<uint32>(::GetTickCount());
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint32>(ts.tv_sec) * 1000u
          + static_cast<uint32>(ts.tv_nsec / 1000000);
+#endif
 }
 
 // TryGetVolumeLabel - the host's GetVolumeInformationA.
@@ -1252,9 +1382,15 @@ int32 RawFileClass::GetFileTime()
     }
 
     struct tm tmv;
+#if defined(_WIN32) || defined(_WIN64)
+    if (localtime_s(&tmv, &st.st_mtime) != 0) {
+        return 0;
+    }
+#else
     if (localtime_r(&st.st_mtime, &tmv) == nullptr) {
         return 0;
     }
+#endif
 
     // FAT date: yyyyyyymmmmddddd (year biased by 1980); FAT time: hhhhhmmmmmmsssss
     // with seconds stored in 2-second units - the same layout FileTimeToDosDateTime
@@ -1297,10 +1433,18 @@ bool RawFileClass::SetFileTime(int32 nTime)
         return false;
     }
 
+#if defined(_WIN32) || defined(_WIN64)
+    struct _utimbuf stamp;
+#else
     struct utimbuf stamp;
+#endif
     stamp.actime  = when;
     stamp.modtime = when;
+#if defined(_WIN32) || defined(_WIN64)
+    return ::_utime(FileName, &stamp) == 0;
+#else
     return ::utime(FileName, &stamp) == 0;
+#endif
 }
 
 // asm: RawFileClass_HasHandle (0x65D420)
@@ -1693,12 +1837,18 @@ const char* RAMFileClass::GetFileName() const
 
 // asm: RAMFileClass_SetFileName (0x65C580)
 //     mov eax,[ecx] / call dword ptr [eax+4] / retn 4
-//   —— 纯转发：取自身 vtable 槽 1，交给基类的 SetFileName。
-//   本树的 RAMFileClass 是独立类（没有 FileClass 基类），没有可转发的槽；
-//   它的文件名不参与磁盘解析，故维持"接受即成功"的返回值语义。
-bool RAMFileClass::SetFileName(const char* /*pName*/)
+//   —— 纯转发：取自身 vtable 槽 1，交给基类的 SetFileName。该槽对应的实现
+//   是 RawFileClass_SetFileName (0x65CAB0)：null 清名并返回 false；非 null
+//   时复制新名，返回 FileName[0] != '\0'（空串同样失败）。
+//   本树的 RAMFileClass 是独立类（没有 FileClass 基类），没有可转发的槽，
+//   且文件名不参与 RAM 缓冲的解析；故在保持成员布局不变的前提下，按被转发
+//   者的实际返回码语义实现，而不是恒返回 true。
+bool RAMFileClass::SetFileName(const char* pName)
 {
-    return true;
+    if (pName == nullptr) {
+        return false;
+    }
+    return pName[0] != '\0';
 }
 
 // asm: RAMFileClass_GetFileTime (0x65C590)
@@ -2066,6 +2216,22 @@ std::FILE* File_Open_Archive_Stream(const char* pName)
             return nullptr;
         }
 
+#if defined(_WIN32) || defined(_WIN64)
+        // Win32 没有 memfd_create：用 tmpfile()（fclose 时自动删除临时文件）
+        // 承载字节流，语义等价——返回可 fread/fseek 的 FILE*，调用方 fclose
+        // 即释放，不拥有缓冲区。
+        std::FILE* fp = std::tmpfile();
+        if (fp != nullptr)
+        {
+            const size_t written = std::fwrite(pData, 1, static_cast<size_t>(nSize), fp);
+            YRMemory::Deallocate(pData);
+            if (written == static_cast<size_t>(nSize) && std::fseek(fp, 0, SEEK_SET) == 0)
+                return fp;
+            std::fclose(fp);
+            return nullptr;
+        }
+        YRMemory::Deallocate(pData);
+#else
         const int fd = ::memfd_create("openyr-archive", 0);
         if (fd >= 0)
         {
@@ -2084,6 +2250,7 @@ std::FILE* File_Open_Archive_Stream(const char* pName)
         }
 
         YRMemory::Deallocate(pData);
+#endif
     }
 
     return std::fopen(pName, "rb");

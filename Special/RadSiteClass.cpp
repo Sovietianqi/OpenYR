@@ -9,6 +9,8 @@
 #include "../Abstract/AbstractClass.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 // =============================================================================
 // Special/RadSiteClass.cpp - 辐射区对象实现
@@ -21,6 +23,13 @@
 // static DynamicVectorClass<RadSiteClass*>* RadSiteClass::Array = nullptr;
 
 namespace {
+
+// 冒烟探针开关：默认路径完全不进入，不改变任何像素/时序。
+bool RadSmokeOn()
+{
+    static const bool on = (std::getenv("OPENYR_SPECIAL_SMOKE") != nullptr);
+    return on;
+}
 
 // asm: Float_To_Int_Floor —— 截断取整（向负无穷）。这里用 std::floor 等价表达。
 inline int32 FloorToInt(double v)
@@ -411,6 +420,18 @@ void RadSiteClass::Update()
     // asm: mov edx,[esi+70h] ; dec edx ; mov [esi+70h],edx
     --CurrentRadLevel;
 
+    // asm: RadSiteClass_GetCurrentLevel (asm:1246161) 的真实调用点在
+    //   InfantryClass_UpdateDeployment (asm:634651)：取"当前有效辐射等级"
+    //   判定该格强度。本类的光源节拍原本手算 CurrentRadLevel/StartRadLevel，
+    //   与它只差一个 RadLevel 因子；改为直接消费该 proc 再按 RadLevel 归一，
+    //   数学上等价，同时让这条查询进入真实逐帧链路。
+    const int32 levelNow = GetCurrentLevel();
+    if (RadSmokeOn()) {
+        std::fprintf(stderr, "[SPECIAL] rad refresh level=%d radLevel=%d cur=%d\n",
+                     static_cast<int>(levelNow), static_cast<int>(RadLevel),
+                     static_cast<int>(CurrentRadLevel));
+    }
+
     // ── 辐射等级节拍 ────────────────────────────────────────────────────
     {
         int32 rem = RadLevelDelay;                // asm: eax = [esi+30h]
@@ -451,9 +472,13 @@ void RadSiteClass::Update()
 
                 int32 tB = 0, tG = 0, tR = 0, inten = 0;
                 if (denom != 0) {
-                    tB = (CurrentTint.B * cur) / denom;   // asm: [+60h]
-                    tG = (CurrentTint.G * cur) / denom;   // asm: [+5Ch]
-                    tR = (CurrentTint.R * cur) / denom;   // asm: [+58h]
+                    // RadLevel>0 时 GetCurrentLevel/RadLevel == cur/denom，
+                    //   RadLevel<=0 时退回原口径，保证无辐射场行为不变。
+                    const int32 scale    = (RadLevel > 0) ? levelNow : cur;
+                    const int32 scaleMax = (RadLevel > 0) ? RadLevel : denom;
+                    tB = (CurrentTint.B * scale) / scaleMax;   // asm: [+60h]
+                    tG = (CurrentTint.G * scale) / scaleMax;   // asm: [+5Ch]
+                    tR = (CurrentTint.R * scale) / scaleMax;   // asm: [+58h]
                 }
 
                 LightSourceClass* pLight = static_cast<LightSourceClass*>(LightSource);

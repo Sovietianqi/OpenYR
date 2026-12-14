@@ -36,6 +36,7 @@
 #include "../INI/INIClass.h"
 #include "../IO/CRC.h"
 #include "../Core/SwizzleManagerClass.h"
+#include "../Helpers/AsmUIHelpers.h"
 
 #include <cstring>
 #include <cstdio>
@@ -907,12 +908,16 @@ bool TriggerClass::HaveAllEventsOccured(int32 eventKind, AbstractClass* pObject,
                     break;
                 }
 
-                // asm: EventClass_GetHouse 非空则写回 RelatedHouse(+0x2C)。
-                if (pEvent->House != nullptr) {
-                    RelatedHouse = pEvent->House;
+                // asm 0x72654F: call EventClass_GetHouse -> 非空写回 RelatedHouse(+0x2C)。
+                HouseClass* pHouseFromEvent = EventClass_GetHouse(pEvent);
+                if (pHouseFromEvent != nullptr) {
+                    RelatedHouse = pHouseFromEvent;
                 }
-                // asm: flags 置位（GetEventFlags_ / GetEventFlags__ 合格）则或上该位。
-                if (eventRepeating) {
+                // asm 0x726564: isRepeating 为真才依次 call GetEventFlags_ /
+                // GetEventFlags__；两个 predicate 都真才或上已发生位(+0x40)。
+                if (eventRepeating &&
+                    GetEventFlags_(static_cast<int32>(pEvent->EventKind)) &&
+                    GetEventFlags__(static_cast<int32>(pEvent->EventKind))) {
                     EventsAlreadyFired |= mask;
                 }
             }

@@ -14,6 +14,7 @@
 #include <Audio/AudioSampleBank.h>
 #include <Audio/Audio.h>
 #include <Audio/VoxClass.h>
+#include <Audio/ThemeClass.h>
 #include <INI/INIClass.h>
 #include <Game/Externs.h>
 #include <Game/LogicClass.h>
@@ -421,6 +422,27 @@ void Init_Sound()
     {
         VoxClass::CreateFromINIList(pLangINI);
         CCINIClass::UnloadINIFile(pLangINI);
+    }
+
+    // 3b) 主题曲播放列表（THEMEMD.INI 的 [Themes]）。
+    //   asm InitGame（gamemd 0x52C8xx）：CCFileClass("THEMEMD.INI") →
+    //   Is_Available → CCINIClass::Load → ThemeClass::Process → Scan。
+    //   原版用全局对象 Theme 承载这份列表；本树由 ThemeClass::GetInstance()
+    //   单例承担同一角色。把 TheTheme 指向它，使结算界面/选项里那些
+    //   `if (TheTheme != nullptr) TheTheme->...` 调用点真正落到列表上——
+    //   此前 TheTheme 恒为 nullptr，胜利/失败的 SCORE 曲目从未播放。
+    TheTheme = ThemeClass::GetInstance();
+    if (g_ThemeINIFile && g_ThemeINIFile[0])
+    {
+        if (CCINIClass* pThemeINI = CCINIClass::LoadINIFile(g_ThemeINIFile))
+        {
+            TheTheme->Process(pThemeINI);
+            // wp17/theme: asm InitGame 的顺序是 Process → Scan。Scan 用真实
+            // CCFileClass::Is_Available 穿 MIX/磁盘探测每首曲目的 .WAV，写入
+            // IsAvailable；不读取时钟、不开流、不影响画面（CRC 不变）。
+            TheTheme->Scan();
+            CCINIClass::UnloadINIFile(pThemeINI);
+        }
     }
 
     // 4) 采样库（audio.idx + audio.bag），名字 → 原始字节
@@ -952,11 +974,13 @@ void Init_Palette()
 
 void Init_Fonts()
 {
-    // In the original game, this initializes:
-    // - Font SHP data loading
-    // - Font size and spacing
-    // - Font color mapping
-    // - String table (CSF) loading
+    // asm: InitGame (0x52BB95) —— new(4) 后
+    //   mov ecx, eax / call BitText_LoadGameFNT / mov dword_89C4B8, eax
+    // 原版在这里一次性构造全局 GameFont（GAME.FNT 位图字体）。本树此前
+    // Init_Fonts 是空函数，Get_GameFont() 恒返回 null，LoadProgressMgr 的
+    // 文字测量整条链拿不到字体。这里接上真实加载入口。
+    extern void* BitText_LoadGameFNT();
+    BitText_LoadGameFNT();
 }
 
 // ============================================================================

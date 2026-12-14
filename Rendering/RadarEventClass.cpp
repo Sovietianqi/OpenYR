@@ -639,8 +639,19 @@ void RadarEventClass::UpdateAll()
     for (int32 i = 0; i < Array->Count; ++i)
     {
         RadarEventClass* pEvent = Array->Items[i];
-        if (pEvent != nullptr)
-            pEvent->Update();
+        if (pEvent == nullptr)
+            continue;
+
+        // sub_65FE00 在寿命到期时把 field_3D 清 0 并返回 false。
+        // C5 要求事件"到期移除"：此前只清标记、不摘队列，死亡事件永久
+        // 滞留 vec_RadarEvents，并被 RadarClass 绘制链逐帧重画。这里按
+        // RadarEventClass_ClearVector 的摘除语义把到期项即时移除并释放。
+        if (!pEvent->Update())
+        {
+            Array->Remove(i);
+            delete pEvent;
+            --i;   // 移除使后项前移，回退索引以免跳过紧邻的下一个事件
+        }
     }
 }
 

@@ -106,6 +106,14 @@ public:
     // ========================================================================
     void SetBehaviour(int32 behaviour);
 
+    // -----------------------------------------------------------------------
+    // asm: BuildingLightClass_GetMovementDelta  (asm:158529)
+    //   返回本灯光相对宿主建筑的位移强度档位（0..5）：小于
+    //   SpotlightLocationRadius 记 0，否则按 (SpotlightMovementRadius -
+    //   SpotlightLocationRadius)/5 切分距离，越远档位越高。
+    // -----------------------------------------------------------------------
+    int32 GetMovementDelta() const;
+
     // +0xA8..+0xAC -- the light's mounted offset (unused by SetBehaviour but
     //   part of the rig's serialized state).
     int32 field_A8;

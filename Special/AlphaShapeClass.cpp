@@ -70,6 +70,9 @@ bool AlphaShapeClass::LoadShapeFromFile(const char* filename) {
     if (!filename || !filename[0]) return false;
     CCFileClass file(filename);
     if (!file.Exists()) return false;
+    // CCFileClass::Read 走 ReadNextBytes，要求先取得句柄；只 Exists/Size
+    // 不 Open 时 IsFileOpen 恒 false，读取必返回 0（文件入口等于死链）。
+    if (!file.Open(0)) return false;
 
     int32 fileSize = file.Size();
     if (fileSize <= 0) return false;

@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cmath>
 #include <algorithm>
+#include <cstdarg>
+#include <cwchar>
 
 // asm: g_bDebugMode (Game/Globals.cpp, driven by OPENYR_DEBUG). Declared here
 // instead of pulling in Game/Externs.h, which would drag every game class into
@@ -365,6 +367,53 @@ Point2D* Plain_Text_Print(Point2D* pOut, Surface* pSurface, int32 x, int32 y,
     Point2D location(x, y);
     Fancy_Text_Print_Wide(*pOut, wide, pSurface, bounds, location,
                           static_cast<DWORD>(color), 0, TextPrintType::Left);
+    return pOut;
+}
+
+// ============================================================================
+// asm: DSurface_PrintUnicode (0x4A5F60)
+//
+//   等价链：
+//     if (format == null) -> DSurface_PrintText(out, surf, ..., null, ...) 直接
+//                            返回（asm loc_4A615D，edx 文本指针置 0）；
+//     else                -> vswprintf(buf, format, va_list) 展开格式串，
+//                            再 DSurface_PrintText(out, surf, ..., buf, ...)。
+//   两者都把 PrintText 返回的光标两 dword 写回 *pOut。
+//
+//   本树后端是 Fancy_Text_Print_Wide（见 Plain_Text_Print）；format 展开用
+//   vswprintf，与 asm 的 _vswprintf 同语义。栈缓冲 0x400 wchar（与 asm 的
+//   var_400 等长），溢出由 vswprintf 的计数截断，不越界。
+// ============================================================================
+Point2D* Plain_Text_Print_Unicode(Point2D* pOut, Surface* pSurface,
+                                 int32 x, int32 y, DWORD Color,
+                                 const wchar_t* pFormat, ...)
+{
+    if (pOut == nullptr)
+        return nullptr;
+
+    // 光标初值：即便 format 为空 / 表面为空也按打印入口语义回写坐标。
+    pOut->X = x;
+    pOut->Y = y;
+
+    wchar_t buffer[0x400];
+    const wchar_t* text = nullptr;
+
+    if (pFormat != nullptr)
+    {
+        va_list args;
+        va_start(args, pFormat);
+        const int written = std::vswprintf(buffer, 0x400, pFormat, args);
+        va_end(args);
+        text = (written > 0) ? buffer : nullptr;
+    }
+
+    if (pSurface == nullptr || text == nullptr)
+        return pOut;
+
+    const Rectangle bounds(0, 0, pSurface->Width, pSurface->Height);
+    const Point2D location(x, y);
+    Fancy_Text_Print_Wide(*pOut, text, pSurface, bounds, location,
+                          Color, 0, TextPrintType::Left);
     return pOut;
 }
 

@@ -1194,6 +1194,22 @@ Point2D* Plain_Text_Print(Point2D* pOut, Surface* pSurface, int32 x, int32 y,
                           const char* pText, int32 rawColor, int32 font,
                           int32 a14, int32 a1C, int32 schemeIdx);
 
+// ============================================================================
+// asm: DSurface_PrintUnicode (0x4A5F60, __cdecl)
+//
+//   vswprintf(buf, format, va_list) 把宽字符格式串展开到栈缓冲，再把 buf
+//   原样交给 DSurface_PrintText 绘制；format 为 null 时以空串调用（asm
+//   loc_4A615D）。返回后把绘制光标的两 dword 写回 *pOut，返回 pOut。
+//
+//   本树以 Plain_Text_Print / Fancy_Text_Print_Wide 作为 PrintText 的等价
+//   后端；本函数补的是 asm 中「格式化 + 打印」这一层集中入口 —— 原调用方
+//   各自手写 swprintf 后直接调绘制链，缺少这个包装（见 TacticalClass 的
+//   "未接入 PrintUnicode 渲染后端" 注释）。
+// ============================================================================
+Point2D* Plain_Text_Print_Unicode(Point2D* pOut, Surface* pSurface,
+                                 int32 x, int32 y, DWORD Color,
+                                 const wchar_t* pFormat, ...);
+
 void CC_Draw_Shape(
     Surface* pSurface, ConvertClass* Palette, SHPStruct* SHP, int32 FrameIndex,
     const Point2D* Position, const Rectangle* Bounds, BlitterFlags Flags,

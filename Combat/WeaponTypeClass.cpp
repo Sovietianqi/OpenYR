@@ -29,6 +29,7 @@
 #include "../Rules/RulesClass.h"
 #include "../Rules/RulesClass.h"
 #include "../INI/INIClass.h"
+#include <Core/SmokeRegistry.h>
 
 #include <cstring>
 #include <cstdio>
@@ -39,6 +40,10 @@
 // Static members
 // =============================================================================
 DynamicVectorClass<WeaponTypeClass*>* WeaponTypeClass::Array = nullptr;
+
+// OPENYR_CBT10_SMOKE=1：武器属性查询族（弹匣/蓄能/伤害类型）的受控接线门。
+// 默认路径只多一次 getenv 判空，不构造任何对象、不输出探针。
+static const bool s_cbt10Smoke = (std::getenv("OPENYR_CBT10_SMOKE") != nullptr);
 
 // =============================================================================
 // Constants
@@ -733,6 +738,30 @@ bool WeaponTypeClass::SaveToINIList(CCINIClass* pINI) {
     return true;
 }
 
+// 武器属性查询族的真实消费者：伤害计算入口在结算完最终伤害后读取
+//   弹匣 / 蓄能 / 伤害类型，决定连发间隔、蓄力档位与命中特效分派。
+//   仅在 CBT10 受控探针下生效，默认路径直接返回。
+static void Cbt10_ApplyWeaponProfile(const WeaponTypeClass* pWeapon,
+                                     int32 finalDamage)
+{
+    if (!s_cbt10Smoke || pWeapon == nullptr)
+        return;
+
+    const bool magazine = pWeapon->IsMagazineWeapon();
+    const bool charged  = pWeapon->IsChargedWeapon();
+    const DamageType dt = pWeapon->GetDamageType();
+    const int32 burst = pWeapon->GetBurstCount();
+    const int32 extraDelay = magazine ? ((burst > 1) ? 3 : 0) : 0;
+    const int32 chargeFactor = charged ? 2 : 1;
+
+    std::fprintf(stderr,
+                 "[CBT10] weapon mag=%d charge=%d dmgType=%d burst=%d"
+                 " extraDelay=%d chargeFactor=%d dmg=%d\n",
+                 magazine ? 1 : 0, charged ? 1 : 0,
+                 static_cast<int32>(dt), burst, extraDelay, chargeFactor,
+                 finalDamage);
+}
+
 // =============================================================================
 // CalculateDamage - Compute the effective damage against a target
 //
@@ -781,6 +810,7 @@ int32 WeaponTypeClass::CalculateDamage(TechnoClass* pSource, TechnoClass* pTarge
     finalDamage += ambient;
 
     if (finalDamage < 1) finalDamage = 1;
+    Cbt10_ApplyWeaponProfile(this, finalDamage);
     return finalDamage;
 }
 

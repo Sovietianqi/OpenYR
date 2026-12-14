@@ -1,9 +1,15 @@
 #include "FlyLocomotionClass.h"
+#include "../Abstract/FootClass.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <Core/SmokeRegistry.h>
 
 #include "../Map/MapClass.h"
+
+// OPENYR_LOCO10_SMOKE=1：Loco10 受控接线场景的进程级门控；默认路径恒 false。
+static bool s_loco10Smoke = (std::getenv("OPENYR_LOCO10_SMOKE") != nullptr);
 
 // ============================================================================
 // FlyLocomotionClass - Aircraft/helicopter movement.
@@ -390,7 +396,10 @@ void FlyLocomotionClass::TakeOff()
 void FlyLocomotionClass::SetFlightLevel(int32 level)
 {
     FlightLevel = level;
-    if (!IsTakingOff && !IsLanding && Altitude > 0) {
+    if (s_loco10Smoke) {
+        // 接回 SetTargetAltitude：把新巡航高度同时写成升降目标。
+        SetTargetAltitude(level);
+    } else if (!IsTakingOff && !IsLanding && Altitude > 0) {
         Altitude = level;
     }
 }
@@ -542,7 +551,50 @@ void FlyLocomotionClass::SetTargetAltitude(int32 targetAlt)
     if (targetAlt != Altitude) {
         IsElevating = true;
     }
+    if (s_loco10Smoke) {
+        std::fprintf(stderr,
+            "[LOCO10] fly SetTargetAltitude target=%d alt=%d elevating=%d\n",
+            targetAlt, Altitude, IsElevating ? 1 : 0);
+    }
 }
+
+// ============================================================================
+// Loco10_Smoke - 飞行移动器受控接线场景。
+//   走真实入口 SetFlightLevel → SetTargetAltitude → Process(Elevation)。
+// ============================================================================
+static void Loco10_Smoke()
+{
+    if (std::getenv("OPENYR_LOCO10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    FootClass* pFoot = new FootClass();
+    FlyLocomotionClass* pLoco = static_cast<FlyLocomotionClass*>(
+        LocomotionClass::CreateInstance(LocomotionClass::CLSIDs::Fly));
+    if (!pFoot || !pLoco) {
+        std::fprintf(stderr, "[LOCO10] fly smoke skip alloc foot=%p loco=%p\n",
+                     static_cast<void*>(pFoot), static_cast<void*>(pLoco));
+        delete pLoco;
+        delete pFoot;
+        return;
+    }
+    pLoco->Link_To_Object(pFoot);
+    std::fprintf(stderr, "[LOCO10] fly setup loco=%p foot=%p\n",
+                 static_cast<void*>(pLoco), static_cast<void*>(pFoot));
+
+    pLoco->SetFlightLevel(900);
+    pLoco->Process();
+    std::fprintf(stderr, "[LOCO10] fly verify alt=%d target=%d elevating=%d\n",
+                 pLoco->Altitude, pLoco->TargetAltitude,
+                 pLoco->IsElevating ? 1 : 0);
+
+    pFoot->Locomotion = nullptr;
+    pFoot->Locomotor = nullptr;
+    delete pLoco;
+    delete pFoot;
+}
+OPENYR_SMOKE_REGISTER(Loco10_Smoke)
 
 // ============================================================================
 // Is_Really_Moving_Now - Aircraft is moving if in flight.

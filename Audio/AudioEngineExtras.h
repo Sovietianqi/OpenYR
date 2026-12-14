@@ -168,6 +168,8 @@ public:
 //   g_RulesVocTest         (asm RulesClass+710h -- "VocTest" INI entry handle)
 // ----------------------------------------------------------------------------
 SoundStream*      Get_SoundStream_Singleton();
+// 探针：Set_Volume_With_Sample 被音量链真实调用的次数。
+int32             Get_SetVolumeWithSample_CallCount();
 void              Audio_CriticalSection_Enter();
 void              Audio_CriticalSection_Leave();
 class VocClass*   Get_Rules_VocTest();

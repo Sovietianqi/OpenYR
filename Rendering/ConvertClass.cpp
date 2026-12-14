@@ -467,7 +467,10 @@ LightConvertClass::LightConvertClass(
 
     BuildTranslucencyMasks();
 
-    size_t fullSize = shadeCount * 8 * static_cast<size_t>(BytesPerPixel);
+    // BuildLightTables 固定写 256 项 uint16（0x100 项 × 16bpp），分配必须
+    // 覆盖整张明暗表；旧式 `shadeCount * 8 * BytesPerPixel` 只给 16 字节，
+    // 构造时即越界写 512 字节（ASAN 已复现）。按项数而非魔数 8 计算。
+    size_t fullSize = shadeCount * 256u * static_cast<size_t>(BytesPerPixel);
     FullColorData = YRMemory::Allocate(fullSize);
     if (FullColorData)
     {

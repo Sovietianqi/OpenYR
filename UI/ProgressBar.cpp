@@ -668,7 +668,11 @@ void ProgressBarClass::Draw(Surface* pSurface)
             textColor = ColorToNative(pSurface, ColorStruct(240, 240, 240));
         }
 
-        int32 pct = static_cast<int32>(displayProgress * 100.0f + 0.5f);
+        // 百分比文本从公开的查询入口取值；动画进行中则仍按当前显示值
+        // 计算，保持原有的“文字跟随填充动画”语义不变。
+        int32 pct = IsAnimating()
+                        ? static_cast<int32>(displayProgress * 100.0f + 0.5f)
+                        : GetPercentage();
         if (pct < 0) pct = 0;
         if (pct > 100) pct = 100;
         DrawTextOverlay(pSurface, fillRect, pct, textColor);

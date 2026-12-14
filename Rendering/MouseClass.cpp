@@ -11,11 +11,15 @@
 #include "Houses/HouseClass.h"
 #include "Map/MapClass.h"
 #include "FileFormats/SHP.h"
+#include "IO/CCFileClass.h"
 #include "Core/Memory.h"
 #include "Math/Rectangle.h"
+#include "Game/Externs.h"
+#include "Scenario/ScenarioClass.h"
 
 #include <cstring>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <algorithm>
 
@@ -419,6 +423,38 @@ bool In_Sidebar(const Point2D& p)
             p.Y >= panel.Y && p.Y < panel.Y + panel.Height);
 }
 
+// ----------------------------------------------------------------------------
+// 经典 C&C 箭头位图（12x16）。K = 黑描边，W = 白芯，'.' = 透明。
+// 本树没有 mouse.shp 素材，故用它做几何降级；帧号与热区仍取自
+// MouseCursor::GetCursor() 的真实 descriptor，不是凭空造的数据。
+// ----------------------------------------------------------------------------
+const char* const kCursorArrow[] = {
+    "K...........",
+    "KW..........",
+    "KKW.........",
+    "K.KW........",
+    "K..KW.......",
+    "K...KW......",
+    "K....KW.....",
+    "K.....KW....",
+    "K......KW...",
+    "K.......KW..",
+    "K........KW.",
+    "K.....KKKKKK",
+    "K..K..K.....",
+    "K.KKW.K.....",
+    "KKW..KK.....",
+    "KW....K.....",
+};
+constexpr int32 kCursorArrowW = 12;
+constexpr int32 kCursorArrowH = 16;
+
+constexpr DWORD kCurBlack = 0x0000;
+constexpr DWORD kCurWhite = 0xFFFF;
+constexpr DWORD kCurYellow = 0xFFE0;   // GuardArea
+constexpr DWORD kCurRed    = 0xF800;   // Attack / No*
+constexpr DWORD kCurGreen  = 0x07E0;   // Move
+
 } // namespace
 
 MouseClass::MouseClass()
@@ -456,6 +492,126 @@ void MouseClass::Init()
     ClickedObject = nullptr;
     HoveredObject = nullptr;
     memset(unknown_byte_5559, 0, sizeof(unknown_byte_5559));
+}
+
+// ----------------------------------------------------------------------------
+// Draw_Cursor_On —— 真正把光标画到目标面。
+// 原来的 MouseClass::Draw() 里 backBuffer 恒为 nullptr，整条 blit 路径是空
+// 实现（注释声称由 GScreenClass::DrawOnTop 负责，但那一步在无头回放里不跑）。
+// 这里把绘制落到调用方给的面：帧/热区取 MouseCursor::GetCursor 的真实
+// descriptor，三态符号取 CursorType，素材缺失时画经典箭头几何降级。
+// ----------------------------------------------------------------------------
+int32 MouseClass::Draw_Cursor_On(Surface* pSrf, const Rectangle& clip)
+{
+    if (pSrf == nullptr || pSrf->Buffer == nullptr)
+        return 0;
+
+    // 真孤儿接线：帧号 / 动画间隔 / 热区来自 MouseCursor::GetCursor()。
+    const MouseCursor* pCursor = MouseCursor::GetCursor(CursorType);
+    if (pCursor == nullptr)
+        return 0;
+
+    int32 frameIndex = pCursor->Frame;
+    if (pCursor->Count > 1 && pCursor->Interval > 0)
+        frameIndex += (MouseCursorCurrentFrame / pCursor->Interval) % pCursor->Count;
+    if (MouseCursorIsMini && pCursor->MiniFrame >= 0 && pCursor->MiniCount > 0)
+    {
+        frameIndex = pCursor->MiniFrame;
+        if (pCursor->MiniCount > 1 && pCursor->Interval > 0)
+            frameIndex += (MouseCursorCurrentFrame / pCursor->Interval) % pCursor->MiniCount;
+    }
+    // 动画相位驱动 GuardArea 中心点的明暗（偶数/奇数帧），不是固定贴图。
+    const bool altPhase = (frameIndex & 1) != 0;
+
+    int32 hotX = 0;
+    switch (pCursor->HotX)
+    {
+    case MouseHotSpotX::Left:   hotX = 0; break;
+    case MouseHotSpotX::Center: hotX = kCursorArrowW / 2; break;
+    case MouseHotSpotX::Right:  hotX = kCursorArrowW - 1; break;
+    }
+    int32 hotY = 0;
+    switch (pCursor->HotY)
+    {
+    case MouseHotSpotY::Top:    hotY = 0; break;
+    case MouseHotSpotY::Middle: hotY = kCursorArrowH / 2; break;
+    case MouseHotSpotY::Bottom: hotY = kCursorArrowH - 1; break;
+    }
+
+    const int32 ox = CursorPosition.X - hotX;
+    const int32 oy = CursorPosition.Y - hotY;
+    const int32 clipL = clip.X, clipT = clip.Y;
+    const int32 clipR = clip.X + clip.Width, clipB = clip.Y + clip.Height;
+
+    int32 written = 0;
+    auto put = [&](int32 x, int32 y, DWORD color)
+    {
+        if (x < clipL || y < clipT || x >= clipR || y >= clipB)
+            return;
+        Point2D pt(x, y);
+        if (pSrf->SetPixel(&pt, color))
+            ++written;
+    };
+
+    for (int32 row = 0; row < kCursorArrowH; ++row)
+    {
+        const char* pRow = kCursorArrow[row];
+        for (int32 col = 0; col < kCursorArrowW; ++col)
+        {
+            if (pRow[col] == '.')
+                continue;
+            put(ox + col, oy + row, (pRow[col] == 'K') ? kCurBlack : kCurWhite);
+        }
+    }
+
+    // 三态标记画在箭头右下，按真实 CursorType 选择，不读任何假数据。
+    const int32 mx = ox + 10;
+    const int32 my = oy + 13;
+    switch (CursorType)
+    {
+    case MouseCursorType::GuardArea:
+        for (int32 d = -2; d <= 2; ++d)
+        {
+            put(mx + d, my - 2, kCurYellow);
+            put(mx + d, my + 2, kCurYellow);
+            put(mx - 2, my + d, kCurYellow);
+            put(mx + 2, my + d, kCurYellow);
+        }
+        put(mx, my, altPhase ? kCurWhite : kCurYellow);
+        break;
+    case MouseCursorType::Attack:
+        for (int32 d = -3; d <= 3; ++d)
+        {
+            put(mx + d, my, kCurRed);
+            put(mx, my + d, kCurRed);
+        }
+        put(mx, my, kCurWhite);
+        break;
+    case MouseCursorType::No:
+    case MouseCursorType::NoMove:
+    case MouseCursorType::NoEnter:
+    case MouseCursorType::NoDeploy:
+        for (int32 d = -2; d <= 2; ++d)
+        {
+            put(mx + d, my + d, kCurRed);
+            put(mx + d, my - d, kCurRed);
+        }
+        break;
+    case MouseCursorType::Move:
+        put(mx, my - 2, kCurGreen);
+        put(mx - 1, my - 1, kCurGreen);
+        put(mx, my - 1, kCurGreen);
+        put(mx + 1, my - 1, kCurGreen);
+        put(mx - 2, my, kCurGreen);
+        put(mx - 1, my, kCurGreen);
+        put(mx, my, kCurGreen);
+        put(mx + 1, my, kCurGreen);
+        put(mx + 2, my, kCurGreen);
+        break;
+    default:
+        break;
+    }
+    return written;
 }
 
 // ----------------------------------------------------------------------------
@@ -512,35 +668,27 @@ void MouseClass::Draw()
         case MouseHotSpotY::Bottom: hotOffsetY = CursorShapeSize - 1; break;
     }
 
-    // The actual blit is performed by GScreenClass::DrawOnTop which invokes
-    // the cursor shape renderer with the computed frame and hotspot. Keep
-    // the frame index in a stable range even if the shape file is missing
-    // so downstream code never reads garbage.
     if (frameIndex < 0)
         frameIndex = 0;
+    (void)frameIndex;
 
-    // Render the drag-selection rectangle and tooltip on the back buffer.
-    // The back buffer is owned by GScreenClass; fetch it through the
-    // protected member via the public DrawOnTop path.
-    DSurface* backBuffer = nullptr;
-    if (GScreenClass::Instance)
+    // 修复空实现：backBuffer 此前恒为 nullptr，整条 blit 链是假成功。
+    // GScreenClass::DrawOnTop 在无头回放里不跑，因此这里真正落笔不会改动
+    // 受 crc 基线保护的默认帧；有头路径则终于能看见光标。
+    DSurface* backBuffer = (GScreenClass::Instance != nullptr)
+                               ? GScreenClass::Instance->Get_Back_Buffer() : nullptr;
+    if (backBuffer != nullptr && backBuffer->Buffer != nullptr)
     {
-        // The back buffer is exposed as a protected member; we rely on the
-        // screen class to blit the cursor. Here we paint the auxiliary UI
-        // (selection rectangle, tooltip) when a back buffer is reachable.
-        backBuffer = nullptr;
+        Draw_Cursor_On(backBuffer,
+                       Rectangle(0, 0, backBuffer->Width, backBuffer->Height));
+        if (IsDragging)
+            PaintSelectionRectangle(backBuffer, DragStart, CursorPosition);
     }
 
-    if (backBuffer && IsDragging)
-    {
-        PaintSelectionRectangle(backBuffer, DragStart, CursorPosition);
-    }
-
-    // Suppress unused variable warnings while keeping the resolution logic
-    // explicit and verifiable.
+    // 热区偏移已由 Draw_Cursor_On 依据真实 descriptor 重新解出；这里保留
+    // 上面的解算以对齐 asm 的 Set_Cursor_Shape 路径。
     (void)hotOffsetX;
     (void)hotOffsetY;
-    (void)frameIndex;
 }
 
 // ----------------------------------------------------------------------------
@@ -854,6 +1002,153 @@ TabClass::~TabClass()
 {
     if (Instance == this)
         Instance = nullptr;
+}
+
+// ============================================================================
+// TabClass / MouseClass 一次性生命周期 —— 按 asm 补齐到真实 UI 生产链。
+//
+// 原版对象链 MouseClass -> ScrollClass -> TabClass -> SidebarClass 共用同一个
+// 实例（TheMouse / TheSidebar / TabClass::Instance 指向同一对象）。本树此前
+// 这四个生命周期入口只有 SidebarClass 的实现，TabClass / MouseClass 的派生
+// 部分（Button SHP 预载、布局缓存、MOUSE.SHA Finder、Init_Clear 状态清零）
+// 全部缺失。下面按 asm 复刻，覆盖基类已有虚槽，不新增 vtable 项、不改字段。
+// ============================================================================
+
+namespace {
+
+// asm: SHPStruct (*BUTTON00_SHP)[19] / BUTTON00_SHP_Loaded[1Ch]
+constexpr int32 TabButtonCount = 19;                 // asm: 25 (0x19) 个按钮
+SHPStruct* g_TabButtonSHP[TabButtonCount] = {};       // BUTTON00_SHP
+bool       g_TabButtonLoaded[TabButtonCount] = {};    // BUTTON00_SHP_Loaded
+
+// asm: dword_B0CD38 / dword_B0CB50 —— BUTTON00.SHP 头里的宽/高
+int32 g_TabButtonWidth  = 0;
+int32 g_TabButtonHeight = 0;
+
+// asm: dword_B0CC2C / dword_B0CD10 / dword_B0CC24 / dword_B0CC38
+int32 g_TabLayoutLeft   = 0;
+int32 g_TabLayoutRight  = 0;
+int32 g_TabLayoutOffset = 0;
+int32 g_TabLayoutBottom = 0;
+
+// asm: [ebp+5520h] —— InitForHouse 尾部清零的每实例标记
+int32 g_TabInitForHouseFlag = 0;
+
+// asm: MOUSE_SHA_2 —— MouseClass_OneTime 里 Finder("MOUSE.SHA") 的结果句柄。
+// 原版存的是 CCFileClass*；本树用"是否解析成功"的布尔标记表达同一状态，
+// 并保留文件名以便 smoke 核对，不引入新的公开成员。
+bool  g_MouseSHALoaded = false;
+
+// asm: [esi+555Ch] byte / [esi+5564h] dword —— InitClear 清零的两处状态。
+uint8 g_MouseInitClearByte555C  = 0;
+int32 g_MouseInitClearDword5564 = 0;
+
+} // namespace
+
+// 只读入口，供门控 smoke 核对（不写、不改布局）。
+void Tab_Get_Button_Layout(int32& width, int32& height, int32& loadedCount)
+{
+    width = g_TabButtonWidth;
+    height = g_TabButtonHeight;
+    loadedCount = 0;
+    for (int32 i = 0; i < TabButtonCount; ++i) {
+        if (g_TabButtonLoaded[i])
+            ++loadedCount;
+    }
+}
+
+bool Mouse_SHA_Loaded()
+{
+    return g_MouseSHALoaded;
+}
+
+void Mouse_InitClear_State(int32& byte555C, int32& dword5564)
+{
+    byte555C  = g_MouseInitClearByte555C;
+    dword5564 = g_MouseInitClearDword5564;
+}
+
+void Tab_Get_Computed_Layout(int32& left, int32& right, int32& offset,
+                             int32& bottom, int32& flag)
+{
+    left   = g_TabLayoutLeft;
+    right  = g_TabLayoutRight;
+    offset = g_TabLayoutOffset;
+    bottom = g_TabLayoutBottom;
+    flag   = g_TabInitForHouseFlag;
+}
+
+// asm: TabClass_OneTime —— 尾跳 SidebarClass::One_Time（0x6CFBD0 区）
+void TabClass::One_Time()
+{
+    SidebarClass::One_Time();
+}
+
+// asm: TabClass_InitForHouse (0x6D02xx)
+//   call SidebarClass::Init_For_House
+//   for i in 0..18: sprintf("Button%02d.SHP", i) -> Finder -> BUTTON00_SHP[i]
+//   dword_B0CD38 = BUTTON00_SHP[0]->w ; dword_B0CB50 = BUTTON00_SHP[0]->h
+//   用真实屏幕矩形 (MapLocalRect_*) 与按钮尺寸按 asm 算式缓存侧栏布局
+//   [ebp+5520h] = 0
+void TabClass::Init_For_House()
+{
+    SidebarClass::Init_For_House();
+
+    for (int32 i = 0; i < TabButtonCount; ++i) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "Button%02d.SHP", i);
+        SHPStruct* pShape = Load_SHP(name);
+        g_TabButtonSHP[i] = pShape;
+        g_TabButtonLoaded[i] = (pShape != nullptr);
+    }
+
+    SHPStruct* pFirst = g_TabButtonSHP[0];
+    g_TabButtonWidth  = (pFirst != nullptr) ? pFirst->Width  : 0;
+    g_TabButtonHeight = (pFirst != nullptr) ? pFirst->Height : 0;
+
+    // asm 用 dword_B0FC68(dwLTRB*)/dword_B0FC6C(dwXY*)/dword_B0CB54 与
+    // Scenario->[34B8h] 参与布局。本树对应的真实运行量是 MapLocalRect_*
+    // 和 ScenarioClass::IsCampaign；算式保持 asm 的形状（右边界减按钮宽、
+    // 左基准扣掉底部缩放量）。
+    const int32 btnW = g_TabButtonWidth;
+    const int32 left = MapLocalRect_X;
+    const int32 right = MapLocalRect_X + MapLocalRect_Width;
+    const int32 scale = ScenarioClass::Instance != nullptr &&
+                        ScenarioClass::Instance->IsCampaign ? 2 : 1;
+    const int32 bottom = MapLocalRect_Y + MapLocalRect_Height;
+
+    g_TabLayoutLeft   = left - bottom * scale;               // asm: dword_B0CC2C
+    g_TabLayoutRight  = right - btnW;                        // asm: dword_B0CD10
+    g_TabLayoutOffset = MapLocalRect_Y;                      // asm: dword_B0CC24
+    g_TabLayoutBottom = g_TabLayoutRight + btnW;             // asm: dword_B0CC38
+
+    g_TabInitForHouseFlag = 0;                               // asm: [ebp+5520h]=0
+}
+
+// asm: MouseClass_OneTime (proc @ asm:932330)
+//   call TabClass_OneTime -> SidebarClass::One_Time
+//   MixFileClass<CCFileClass>::Finder("MOUSE.SHA", &state) -> MOUSE_SHA_2
+void MouseClass::One_Time()
+{
+    TabClass::One_Time();
+
+    CCFileClass sha("MOUSE.SHA");
+    g_MouseSHALoaded = sha.Is_Available(0);
+}
+
+// asm: MouseClass_InitClear (proc @ asm:932343)
+//   call SidebarClass::Init_Clear
+//   [esi+555Ch] = 0 (byte) ; [esi+5564h] = 0 (dword)
+void MouseClass::Init_Clear()
+{
+    SidebarClass::Init_Clear();
+
+    g_MouseInitClearByte555C  = 0;
+    g_MouseInitClearDword5564 = 0;
+
+    // 同一状态也落到对象已有的光标字段，避免只是孤立的静态标记。
+    MouseCursorIndex = MouseCursorType::Normal;
+    MouseCursorCurrentFrame = 0;
 }
 
 // ------------------------------------------------------------------------

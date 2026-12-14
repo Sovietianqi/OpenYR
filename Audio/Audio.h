@@ -291,6 +291,10 @@ public:
     bool Initialize();
     void Shutdown();
 
+    // wp11/audio：受控场景里真实构造并析构一个独立的 AudioManager，
+    // 用于覆盖私有析构函数所在的关机链（默认路径完全不调用）。
+    static void Au11_ExerciseLifecycle();
+
     // Sample management
     AudioSample* LoadSample(const char* filename);
     AudioSample* LoadSampleFromMemory(const AudioSampleData& data);

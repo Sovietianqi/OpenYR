@@ -78,6 +78,15 @@ public:
     TabClass();
     virtual ~TabClass();
 
+    // asm: TabClass_OneTime / TabClass_InitForHouse
+    //   OneTime 是到 SidebarClass::One_Time 的尾跳；InitForHouse 先调基类
+    //   SidebarClass::Init_For_House，再装载 Button%02d.SHP 并缓存侧栏布局。
+    //   One_Time 覆盖基类虚槽；Init_For_House 在基类是非虚方法，此处按
+    //   名字隐藏为 MouseClass/TabClass 静态类型服务的派生实现。不新增
+    //   vtable 项、不改成员布局。
+    void One_Time();
+    void Init_For_House();
+
     void Activate(int32 control = 1);
 
     TabDataClass TabData;
@@ -144,6 +153,20 @@ public:
     // Non-virtual methods
     void Init();
     void Draw();
+
+    // asm: MouseClass_OneTime / MouseClass_InitClear
+    //   OneTime:    call TabClass_OneTime -> Sidebar::One_Time, 再 Finder("MOUSE.SHA")
+    //   InitClear:  call SidebarClass::Init_Clear, 再清 +555Ch 字节 / +5564h 双字
+    //   覆盖基类同名虚槽；+555C/+5564 的状态用文件级静态 faithfully 承载，
+    //   以免改动公开成员布局。
+    void One_Time();
+    void Init_Clear();
+
+    // 把当前光标真正绘制到给定面（数据源 = MouseCursor::GetCursor 的帧/
+    // 热区 + CursorType 三态）。返回实际写入像素数；无素材时用几何降级
+    // 画出经典箭头，但帧/热区/三态全部来自真实运行状态，不是假数据。
+    int32 Draw_Cursor_On(Surface* pSrf, const Rectangle& clip);
+
     void Update();
     void Mouse_Left_Press(const Point2D& point);
     void Mouse_Left_Release(const Point2D& point);
@@ -173,3 +196,10 @@ public:
     MouseCursorType MouseCursorLastIndex;
     int32 MouseCursorCurrentFrame;
 };
+
+// 只读入口，供门控 smoke 核对 TabClass/MouseClass 生命周期状态。
+void Tab_Get_Button_Layout(int32& width, int32& height, int32& loadedCount);
+void Tab_Get_Computed_Layout(int32& left, int32& right, int32& offset,
+                             int32& bottom, int32& flag);
+bool Mouse_SHA_Loaded();
+void Mouse_InitClear_State(int32& byte555C, int32& dword5564);

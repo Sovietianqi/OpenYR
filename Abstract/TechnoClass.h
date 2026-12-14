@@ -8,6 +8,7 @@ class BuildingClass;
 class WaveClass;   // asm: _TechnoClass.t.FiringWave 持有的波束对象
 class TemporalClass; // asm: _TechnoClass.t.TemporalImUsing / TemporalTargettingMe
 class CaptureManagerClass; // asm: _TechnoClass.t.CaptureManager 心灵控制管理器
+class WeaponTypeClass;     // EnsureCaptureManager 的入参（仅前置声明）
 class SpawnManagerClass;   // asm: _TechnoClass.t.SpawnManager 子机管理器（航母/驱逐舰/无畏）
 class SlaveManagerClass;   // asm: _TechnoClass.t.SlaveManager 奴隶矿工管理器
 class ParasiteClass;       // asm: _TechnoClass.t.Parasite 寄生武器（恐怖机器人）
@@ -45,6 +46,7 @@ public:
         , MaxHealth(0)
         , VeterancyLevel(0)
         , Experience(0)
+        , VeterancyValue(0.0f)      // asm: +0x150 Veterancy 浮点初值 0
         , ArmorMultiplier(1.0)      // asm: _TechnoClass.t.ArmorMultiplier 默认 1.0
         , CloakState(CloakStateEnum::Idle)
         , CloakAlpha(255)
@@ -99,6 +101,7 @@ public:
         , TemporalImUsing(nullptr)
         , TemporalTargettingMe(nullptr)
         , CaptureManager(nullptr)
+        , MindControlledBy(nullptr)
         , SpawnManager(nullptr)
         , SlaveManager(nullptr)
         , Parasite(nullptr)
@@ -481,11 +484,13 @@ public:
     int32 Get_Experience() const;
 
     // asm: char __thiscall Veterancy_AddValue(float *this, int ownerCost, int victimCost)
-    //      (asm:1725745)
+    //      (asm:1725745，调用点 asm:1150365 / 1578095 / 1620851)
     //   Accumulates veterancy credit for destroying a victim of the given
-    //   cost:  Experience += victimCost / (ownerCost * Rules->VeteranRatio),
-    //   clamped to Rules->VeteranCap.  The original stores the running total
-    //   in a float; OpenYR folds it into the integer Experience pool.
+    //   cost:  Value += victimCost / (ownerCost * Rules->VeteranRatio),
+    //   clamped to Rules->VeteranCap。落点是类尾的 POD 浮点槽 VeterancyValue
+    //   （对应原版 +0x150 的 float），结算后按原版判据（>=1.0 老兵、>=2.0
+    //   精锐）立即回写 VeterancyLevel；Experience 保留既有整数池以维持
+    //   CRC / 存档兼容。
     void AddVeterancyValue(int32 ownerCost, int32 victimCost);
 
     // asm: vt_TechnoClass.Enter_Idle_Mode (+0x484), called as (0, 1) when a
@@ -561,8 +566,11 @@ public:
     //   实现见 .cpp：统一转调 ReceiveDamage，与直击共用一条结算链。
     virtual void TakeDamage(int32 damage, ObjectClass* source, WarheadTypeClass* warhead);
     virtual bool IsEngineer() const { return false; }
-    virtual bool IsCloseEnough(AbstractClass* pTarget, int32 idxWeapon) const { return false; }
-    virtual bool IsCloseEnoughToAttack(AbstractClass* pTarget) const { return false; }
+    // asm: TechnoClass_IsCloseEnough / _IsCloseEnoughToAttack。原来这里是
+    //   `{ return false; }` 占位，导致攻击距离判定恒失败；实现见 .cpp，
+    //   委托给已有的 IsCloseEnoughToTarget / SelectWeapon 真实逻辑。
+    virtual bool IsCloseEnough(AbstractClass* pTarget, int32 idxWeapon) const;
+    virtual bool IsCloseEnoughToAttack(AbstractClass* pTarget) const;
     virtual bool IsInAir() const;
     virtual bool IsOnFloor() const;
     virtual bool OnBridge() const;
@@ -666,7 +674,8 @@ public:
  // TechnoClass_IsPowerOnline (x): true only for powered
     // structures; the base class answers false.
     virtual bool IsPowerOnline() const;
-    virtual bool IsArmed() const { return false; }
+    // asm: TechnoClass_IsArmed —— 武器槽（换塔阶段槽）确实装配了弹丸才为真。
+    virtual bool IsArmed() const;
     virtual bool IsBeingRepaired() const { return false; }
     virtual bool IsCurrentlyBeingSold() const { return false; }
     virtual bool IsPowered() const { return false; }
@@ -992,8 +1001,14 @@ public:
     void QueueVoice(int32 index);
 
  // TechnoClass_IsMindControlled: true while this object is under an external
-    //  mind controller (a live CaptureManager, or the per-instance flag).
+    //  mind controller (a live controller link, or the per-instance flag).
     bool IsMindControlled() const;
+
+ // 按武器弹头装配心灵控制管理器（asm TechnoClass_Init +1A9 的运行时等价）。
+    // 控制者侧调用：武器弹头 MindControl=yes 时 new CaptureManagerClass 并
+    // 以 (this, weapon.Damage, weapon.InfiniteMindControl) 构造；已存在则直接
+    // 返回。非心灵控制武器返回 nullptr，不产生任何对象。
+    CaptureManagerClass* EnsureCaptureManager(WeaponTypeClass* pWeapon);
 
  // TechnoClass_GetTurretChangingWeapon: the weapon slot selected by the
     //  turret-changer stage (gattling / prism style); slot 0 otherwise.
@@ -1144,14 +1159,16 @@ public:
     double SuppressionEstimate(const CellStruct& center) const;
 
     virtual double GetStoragePercentage() const { return 0.0; }
-    virtual int32 GetRefund() const { return 0; }
+    // asm: TechnoClass_GetRefund —— 走 TechnoTypeClass::GetRefund(owner, false)。
+    virtual int32 GetRefund() const;
     virtual BulletClass* Fire(AbstractClass* pTarget, int32 nWeaponIndex);
     virtual bool IsClearlyVisibleTo(HouseClass* House) const { return true; }
     virtual bool IsControllable() const { return false; }
     virtual bool IsActive() const { return true; }
     virtual bool IsSelectable() const { return true; }
     virtual bool CanBeSelected() const { return true; }
-    virtual bool CanBeSelectedNow() const { return true; }
+    // asm: TechnoClass_CanBeSelectedNow —— 奴隶主/瘫痪/掩体内的单位当前不可选。
+    virtual bool CanBeSelectedNow() const;
 
     // ========================================================================
     // 原版虚槽（Damage_At_Cell_Update_489280 通过 vtable 调用）
@@ -1503,6 +1520,21 @@ public:
     //   的比较基准；初值 1（健康），所以满血单位第一次挨打不会误报状态变化。
     //   ★ 新成员只能追加在类尾，保证已有成员偏移与虚表不变。
     int32           DamageState;
+
+    // ── asm 1603454 / 1574262：+0x2C0 "MindControlled" ────────────────────
+    //   原版这个槽与控制者的 CaptureManager（+0x2BC）是两个不同字段：
+    //   控制者持有 CaptureManagerClass*，被控者持有控制者 TechnoClass*。
+    //   Can_Fire / IsMindControlled 读的是本槽（被控方门），不是管理器槽。
+    //   CaptureManagerClass::CaptureUnit 写入，FreeNode 清除。
+    //   ★ 追加在类尾，不改已有成员布局与虚表顺序。
+    TechnoClass*    MindControlledBy;
+
+    // asm: _TechnoClass.t.Veterancy (+0x150, float) —— 原版 Veterancy_*
+    //   的落点就是一个 float，IsVeteran/IsElite/AddValue 全部直接读它。
+    //   用 POD float 而非 Game/Veterancy 对象：后者会把 Vet 的构造/方法
+    //   符号带进只编本 TU 的独立单测（--unresolved-symbols 下会崩）。
+    //   ★ 追加在类尾，不改已有成员偏移与虚表顺序；不参与 ComputeCRC。
+    float           VeterancyValue;
 
 protected:
     explicit TechnoClass(noinit_t) noexcept : RadioClass(noinit) {}

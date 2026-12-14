@@ -11,6 +11,7 @@
 #include "Game/Externs.h"
 #include "Game/InitList.h"
 #include "Game/MainLoop.h"
+#include "Game/EventClass.h"
 #include "Game/CopyProtection.h"
 
 #include "Core/Definitions.h"
@@ -80,6 +81,7 @@
 #include "Rendering/RadarClass.h"
 #include "Rendering/RadarEventClass.h"
 #include "UI/KeyboardClass.h"
+#include "UI/HotkeyCommands.h"    // wp22: 内建热键命令登记
 #include "Audio/VoxClass.h"
 
 // ── Platform Detection ────────────────────────────────────────────────────
@@ -367,11 +369,13 @@ static bool CreateGameWindow(HINSTANCE hInstance, int nCmdShow)
     wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc   = WindowProc;
     wc.hInstance     = hInstance;
-    wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    // MinGW 把 IDI_*/IDC_* 展开成 LPSTR（char*），而 *W 版接口要 LPCWSTR，
+    // 这里显式转换；资源 ID 本身是序数，转换不改变语义。MSVC 下等价。
+    wc.hIcon         = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    wc.hCursor       = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
     wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = WINDOW_CLASS_NAME;
-    wc.hIconSm       = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm       = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
 
     if (!RegisterClassExW(&wc))
     {
@@ -1921,6 +1925,16 @@ bool Init_Keyboard_Impl()
     // 具体命令由 KeyboardClass::Add_Command 在界面构造时逐条登记）。
     Ensure_Array(KeyboardClass::Commands);
 
+    // wp22: 本树把 Add_Command 统一为 RegisterCommand。三条内建命令在
+    // 这里登记，随后 KeyboardClass::LoadFromINI 才能按 [Hotkey] 节的名字
+    // 把它们绑到扫描码上；不登记则整张绑定表恒为空。
+    static CheerHotkeyCommand s_CheerCommand;
+    static DeployHotkeyCommand s_DeployCommand;
+    static StopHotkeyCommand s_StopCommand;
+    KeyboardClass::RegisterCommand(&s_CheerCommand);
+    KeyboardClass::RegisterCommand(&s_DeployCommand);
+    KeyboardClass::RegisterCommand(&s_StopCommand);
+
     LogMessage("Keyboard handler initialized.");
     return true;
 }
@@ -2630,6 +2644,11 @@ static TTechno* Place_Starting_Techno(HouseClass* pOwner, TType* pType,
         GameDelete(pTechno);
         return nullptr;
     }
+
+    // wp7/event9：真实落位（Unlimbo）之后的生产者点——把创建事实报给事件系统。
+    // 门控在 Event9_Notify_Object_Created 内部，默认路径只是一次静态布尔判断。
+    if (Event9_Active())
+        Event9_Notify_Object_Created(pTechno);
 
     // 注意：TechnoClass 的构造函数已经把自己追加进 TechnoClass::Array
     //   （asm: TechnoClass_CTOR 尾部），这里不能再登记一次——重复项会让
@@ -3811,6 +3830,13 @@ bool Init_Scenario_Impl()
             HouseClass::Player         = pPlayerHouse;
             HouseClass::pCurrentPlayer = pPlayerHouse;
             ThePlayerIndex             = pPlayerHouse->ArrayIndex;
+
+            // wp7/event9：真实积分写入（InitialMoney）之后的生产者点。
+            if (Event9_Active())
+            {
+                Event9_Notify_Credits_Changed(pPlayerHouse, pPlayerHouse->Credits);
+                Event9_Notify_Credits_Changed(pEnemyHouse, pEnemyHouse->Credits);
+            }
         }
     }
 
@@ -4038,6 +4064,10 @@ bool Init_Scenario_Impl()
         {
             MouseClass::Instance->Init();
             TheMouse = MouseClass::Instance;
+            // asm: MouseClass_OneTime（XREF Init_BulkData+88）—— 实例建成后
+            //   TabClass_OneTime -> Sidebar::One_Time，再 Finder("MOUSE.SHA")。
+            // 此前该入口完全缺失，MOUSE.SHA 句柄恒为空；接在实例创建处等价。
+            MouseClass::Instance->One_Time();
         }
     }
     }
@@ -4449,7 +4479,12 @@ bool Init_Scenario_Impl()
         if (pAIPlayer != nullptr)
         {
             if (pAIPlayer->AvailableMoney() < 5000)
+            {
                 pAIPlayer->GiveMoney(5000);
+                // wp7/event9：GiveMoney 是真实积分变动生产者。
+                if (Event9_Active())
+                    Event9_Notify_Credits_Changed(pAIPlayer, pAIPlayer->Credits);
+            }
 
             if (BuildingClass* pBldg = PlaceBarracks(pAIPlayer))
             {
@@ -4513,6 +4548,29 @@ bool Init_Scenario_Impl()
                      (int)dest.X, (int)dest.Y, (int)reqOcc, (int)reqPass, (int)moveOk,
                      (int)CellClass::Coord2Cell(accepted).X,
                      (int)CellClass::Coord2Cell(accepted).Y);
+    }
+
+    // ── 跨区域威胁迁移冒烟（OPENYR_THREAT_SMOKE=1）────────────────────────
+    //   直接驱动锚点单位的 UpdatePosition(2)：先把它登记在起始格，再挪到
+    //   跨 4x4 区域的另一格，验证 FootClass::UpdatePosition 里的
+    //   RemoveThreatFromCell + AddThreatIntoCell 真的把威胁贡献搬到新区域。
+    //   探针 "[THREAT] migrate" 由 FootClass.cpp 在同开关下打印。
+    if (std::getenv("OPENYR_THREAT_SMOKE") != nullptr
+        && pViewAnchor != nullptr && pViewAnchor->WhatAmI() == AbstractType::Unit
+        && pMap != nullptr)
+    {
+        FootClass* pFoot = static_cast<FootClass*>(pViewAnchor);
+        // 登记当前格为"上一帧格"（模拟单位刚在此落位）。
+        pFoot->LastThreatCell = CellClass::Coord2Cell(pFoot->GetCoords());
+        pFoot->UpdatePosition(2);
+        // 挪到 X+8 格（必定跨过 4x4 区域边界），再驱动一次。
+        const CellStruct a = CellClass::Coord2Cell(pFoot->GetCoords());
+        const CellStruct b(static_cast<int16>(a.X + 8), a.Y);
+        pFoot->Set_Coord(CellClass::Cell2Coord(b));
+        std::fprintf(stderr, "[THREAT] setup from=(%d,%d)r%d to=(%d,%d)r%d\n",
+                     (int)a.X, (int)a.Y, MapClass::Cell_Region(a),
+                     (int)b.X, (int)b.Y, MapClass::Cell_Region(b));
+        pFoot->UpdatePosition(2);
     }
 
     // ── 警戒追击冒烟（OPENYR_GUARD_SMOKE=1）──────────────────────────────
@@ -5077,6 +5135,9 @@ bool Init_Scenario_Impl()
             //   开局资金本来就够走完这几个建筑）。
             if (pAIHouse != nullptr) {
                 pAIHouse->GiveMoney(8000);
+                // wp7/event9：GiveMoney 是真实积分变动生产者。
+                if (Event9_Active())
+                    Event9_Notify_Credits_Changed(pAIHouse, pAIHouse->Credits);
                 std::fprintf(stderr, "[AIATK] ai credits bumped to %d\n",
                              (int)pAIHouse->Credits);
             }
@@ -5131,6 +5192,11 @@ bool Init_Scenario_Impl()
     //   本树此前一直留在 1，于是所有 `ScenarioInit == 0` 的运行期分支全部
     //   失效 —— 最直接的后果是精炼厂落成不附送矿车，AI 永远没有收入。
     ScenarioInit = 0;
+
+    // wp7/event9：场景装载完成后的受控登记→查询→控制→通知→触发场景，
+    // 与其余 OPENYR_*_SMOKE 场景并列；门控在 Event9_RunSmokeScenario 内部。
+    if (Event9_Active())
+        Event9_RunSmokeScenario();
 
     g_bMapLoaded = true;
 

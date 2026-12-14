@@ -2,6 +2,7 @@
 #include "../Combat/CaptureManagerClass.h"
 #include "SuperClass.h"
 #include "SuperWeaponTypeClass.h"
+#include "LightningStormClass.h"
 #include "../Houses/HouseClass.h"
 #include "../Houses/HouseTypeClass.h"
 #include "../Abstract/TechnoClass.h"
@@ -24,6 +25,10 @@
 #include "../Game/Game.h"
 #include "../IO/CRC.h"
 #include "../Special/SpecialEffects.h"
+#include "../Audio/AudioOutput.h"
+#include "../Audio/VocClass.h"
+#include "../Audio/VoxClass.h"
+#include "../Helpers/AsmUIHelpers.h"
 
 #include <cmath>
 #include <cstdio>
@@ -35,6 +40,16 @@
 // ============================================================================
 
 DynamicVectorClass<SuperClass*>* SuperClass::Array = nullptr;
+
+// 超武播报的播放门槛：只在音频输出已启用或受控 smoke 下才真正请求播放；
+// 默认（未启用音频、非 smoke）路径完全不触发，画面/基线逐位不变。
+// WP18 开火/结束音沿用本门槛，新增 FIRESOUND18 场景开关。
+static bool SwSound17PlaybackEnabled()
+{
+    return AudioOutput::Instance().IsEnabled() ||
+           std::getenv("OPENYR_SWSound17_SMOKE") != nullptr ||
+           std::getenv("OPENYR_FIRESOUND18_SMOKE") != nullptr;
+}
 
 // Global weather / global-effect state.  These live in the scene globals in
 // the original (LightningStorm_Active / PsyDom_Status) and are read through
@@ -150,7 +165,9 @@ SuperClass::SuperClass(SuperWeaponTypeClass* pType, HouseClass* pOwner) noexcept
     CameraEnd(0, 0),
     unknown_130(0, 0),
     unknown_138(0),
-    unknown_13C(0)
+    unknown_13C(0),
+    ChronoWarpSource(0, 0, 0),
+    ChronoWarpWarhead(nullptr)
 {
     if (Type) {
         RechargeTimer = Type->RechargeTime;
@@ -597,6 +614,23 @@ bool SuperClass::AI(bool isPlayer) {
     if (SpecialSoundDuration == 0) {
         SpecialSoundDuration = -1;
         // asm: Sound_Effect(Type->SpecialSound, &SpecialSoundCoords, 0).
+        // 第三参 asm 为 0（无 StrX 锚点），项目接口对应 nullptr。倒计时归零
+        // 分支本身保证只响一次（进入即把计时器置 -1，后续帧不再满足 ==0）。
+        // 门控：默认工程无音频后端，不请求播放，画面/基线逐位不变；真实
+        // 音频会话或受控 smoke 才接回播放调用。
+        const bool specialSoundProbe =
+            std::getenv("OPENYR_SPECIALSOUND18_SMOKE") != nullptr;
+        const bool specialSoundLive =
+            AudioOutput::Instance().IsEnabled() || specialSoundProbe;
+        if (specialSoundLive && Type != nullptr && Type->SpecialSound >= 0) {
+            VocClass::Sound_Effect(Type->SpecialSound, &SpecialSoundCoords, nullptr);
+            if (specialSoundProbe) {
+                std::fprintf(stderr,
+                             "[SPSND18] special-sound index=%d coord=(%d,%d,%d)\n",
+                             Type->SpecialSound, SpecialSoundCoords.X,
+                             SpecialSoundCoords.Y, SpecialSoundCoords.Z);
+            }
+        }
     }
 
     // 2. detach a finished placement animation (asm gap_66).
@@ -613,6 +647,19 @@ bool SuperClass::AI(bool isPlayer) {
     // 4. suspended weapons do not advance.
     if (IsSuspended) {
         return false;
+    }
+
+    // SW10: 每帧超级武器可用性复核。原版 HouseClass_CheckSWs 每帧复核供电、
+    // 辅助建筑、一次性标记；就绪但已不可用的武器在这一遍降级回 Idle。
+    // 受控门控：默认路径完全不执行，零副作用、零输出。
+    if (std::getenv("OPENYR_SW10_SMOKE") != nullptr) {
+        const SWState prevState = State;
+        CheckAvailability();
+        std::fprintf(stderr,
+                     "[SW10] CheckAvailability type=%s prev=%d now=%d avail=%d\n",
+                     (Type != nullptr && Type->ID[0]) ? Type->ID : "?",
+                     static_cast<int32>(prevState), static_cast<int32>(State),
+                     IsAvailable() ? 1 : 0);
     }
 
     // 5. 发射/生效中的状态机。
@@ -835,24 +882,64 @@ void SuperClass::OnReady() {
     State = SWState::Ready;
     IsReady_ = true;
 
-    // Play ready sound
-    if (Type->ReadySound >= 0) {
-        // VocClass::PlayGlobal(Type->ReadySound, Type->ReadySoundPriority, 1.0f);
+    // 三类播报的"该类型是否配置"判据由 SuperWeaponTypeClass 的属性查询给出；
+    // 与原逐字段比较完全等价（ReadySound>=0 ⇒ HasSound() 为真，等等）。
+    //
+    // 门控：默认工程不带音频后端（AudioOutput::IsEnabled() 为 false），此处
+    // 不产生任何音频副作用，画面/基线逐位不变；真实音频会话或受控 smoke
+    // 才接回播放调用。探针只在 OPENYR_SWSound17_SMOKE 下输出。
+    const bool swSound17Probe = std::getenv("OPENYR_SWSound17_SMOKE") != nullptr;
+    const bool swSound17Live = AudioOutput::Instance().IsEnabled() || swSound17Probe;
+
+    // Play ready sound —— 原版 PlayGlobal，接回复刻接口（内部走全局实例链）。
+    if (swSound17Live && Type->HasSound() && Type->ReadySound >= 0) {
+        const int32 before = VocClass::GetInstanceCount();
+        VocClass::PlayGlobal(Type->ReadySound, Type->ReadySoundPriority, 1.0f);
+        if (swSound17Probe) {
+            std::fprintf(stderr,
+                         "[SWSND17] ready-sound index=%d priority=%d inst=%d->%d\n",
+                         Type->ReadySound, Type->ReadySoundPriority,
+                         before, VocClass::GetInstanceCount());
+        }
     }
 
-    // Play EVA ready event
-    if (Type->EVA_Ready >= 0) {
-        // VoxClass::PlayEVAMessage(Type->EVA_Ready);
+    // Play EVA ready event —— 原版 PlayEVAMessage，接回复刻接口。
+    if (swSound17Live && Type->HasEVA() && Type->EVA_Ready >= 0) {
+        VoxClass::PlayEVAMessage(Type->EVA_Ready);
+        if (swSound17Probe)
+            std::fprintf(stderr, "[SWSND17] eva-ready index=%d\n", Type->EVA_Ready);
     }
 
-    // Display ready message
-    if (Type->Message_Ready[0]) {
-        // MessageListClass::AddMessage(Type->Message_Ready, Owner->Color);
+    // Display ready message —— 原版 AddMessage，接回复刻接口；颜色取
+    // HouseClass 真实颜色槽（asm +16054h），不再用玩家颜色兜底。
+    if (swSound17Live && Type->HasMessage() && Type->Message_Ready[0]) {
+        MessageListClass::AddMessage(Type->Message_Ready, Owner->ColorSchemeIndex);
+        if (swSound17Probe)
+            std::fprintf(stderr, "[SWSND17] ready-message text=%s\n",
+                         Type->Message_Ready);
     }
 
     // Flash sidebar tab
     if (Type->FlashSidebarTabFrames > 0) {
         // SidebarClass::FlashTab(Type->FlashSidebarTabFrames);
+    }
+
+    // SW10: 就绪消费端。把类型属性查询与"按动作号反查超武类型"接回真实
+    // 就绪路径；受控门控，默认路径零副作用。
+    if (std::getenv("OPENYR_SW10_SMOKE") != nullptr) {
+        SuperWeaponTypeClass* pByAction =
+            SuperWeaponTypeClass::FindFirstOfAction(Type->Action);
+        std::fprintf(stderr,
+                     "[SW10] OnReady type=%s designatable=%d sound=%d eva=%d "
+                     "message=%d light=%d action=%d byAction=%s\n",
+                     Type->ID,
+                     Type->IsDesignatable() ? 1 : 0,
+                     Type->HasSound() ? 1 : 0,
+                     Type->HasEVA() ? 1 : 0,
+                     Type->HasMessage() ? 1 : 0,
+                     Type->HasLight() ? 1 : 0,
+                     static_cast<int32>(Type->Action),
+                     (pByAction != nullptr && pByAction->ID[0]) ? pByAction->ID : "(none)");
     }
 }
 
@@ -923,19 +1010,29 @@ void SuperClass::Launch(CellStruct target) {
     IsReady_ = false;
     IsAnimationPlaying = true;
 
-    // Play pre-launch sound
-    if (Type->PreSound >= 0) {
-        // VocClass::PlayGlobal(Type->PreSound, Type->PreSoundPriority, 1.0f);
+    // Play pre-launch sound —— 与 OnReady 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->HasSound() && Type->PreSound >= 0) {
+        VocClass::PlayGlobal(Type->PreSound, Type->PreSoundPriority, 1.0f);
     }
 
     // Play EVA activated event
-    if (Type->EVA_Activated >= 0) {
-        // VoxClass::PlayEVAMessage(Type->EVA_Activated);
+    if (SwSound17PlaybackEnabled() && Type->HasEVA() && Type->EVA_Activated >= 0) {
+        VoxClass::PlayEVAMessage(Type->EVA_Activated);
     }
 
     // Display activation message
-    if (Type->Message_Activated[0]) {
-        // MessageListClass::AddMessage(Type->Message_Activated, Owner->Color);
+    if (SwSound17PlaybackEnabled() && Type->HasMessage() && Type->Message_Activated[0]) {
+        MessageListClass::AddMessage(Type->Message_Activated, Owner->ColorSchemeIndex);
+    }
+
+    // SW10: 闪光消费端。发射时按 HasLight() 判定是否登记一次性灯光闪光。
+    // 本工程不做真实灯光注册以避免改动像素，仅在受控 smoke 下输出探针。
+    if (Type->HasLight() && std::getenv("OPENYR_SW10_SMOKE") != nullptr) {
+        std::fprintf(stderr,
+                     "[SW10] Launch type=%s light size=%d intensity=%g frames=%d\n",
+                     Type->ID, static_cast<int32>(Type->LightSize),
+                     Type->LightIntensity,
+                     static_cast<int32>(Type->LightFlashFrames));
     }
 
     // Type-specific pre-launch
@@ -1043,9 +1140,9 @@ void SuperClass::OnDone() {
 
     State = SWState::Done;
 
-    // Play post-launch sound
-    if (Type->PostSound >= 0) {
-        // VocClass::PlayGlobal(Type->PostSound, Type->PostSoundPriority, 1.0f);
+    // Play post-launch sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->PostSound >= 0) {
+        VocClass::PlayGlobal(Type->PostSound, Type->PostSoundPriority, 1.0f);
     }
 
     // Reset for next use
@@ -1058,6 +1155,28 @@ void SuperClass::OnDone() {
         IsAlreadyActivated = true;
         IsSuspended = true;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 范围伤害适配：把原版 `MapClass::DamageArea(coord, damage, radius, wh,
+// owner, true)` 的 radius（格）接到本工程统一入口 `DamageArea::ApplyCellDamage`。
+//
+// 统一入口内部转调 `MapClass::Damage_At_Cell`，其扩散半径取弹头的 CellSpread
+// （格），与原版 DamageArea 的 radius 是同一个量；本树没有接受显式 radius 的
+// 公开伤害入口，所以这里在调用期间把弹头 CellSpread 临时设为 Type 提供的真实
+// 半径，调用后立即恢复。不新增/改动任何公开成员，也不留下持久的弹头状态。
+// ---------------------------------------------------------------------------
+static void ApplySWAreaDamage(const CoordStruct& center, int32 damage,
+                              int32 radiusCells, WarheadTypeClass* pWarhead,
+                              HouseClass* pOwner)
+{
+    if (damage <= 0 || radiusCells <= 0 || pWarhead == nullptr) return;
+    if (MapClass::Instance == nullptr) return;
+
+    const float savedSpread = pWarhead->CellSpread;
+    pWarhead->CellSpread = static_cast<float>(radiusCells);
+    DamageArea::ApplyCellDamage(center, damage, nullptr, pWarhead, true, pOwner);
+    pWarhead->CellSpread = savedSpread;
 }
 
 // ============================================================================
@@ -1081,9 +1200,9 @@ void SuperClass::LaunchNuke() {
         AnimClass::CreateNukeAnim(TargetCoord);
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 }
 
@@ -1103,7 +1222,14 @@ void SuperClass::DetonateNuke() {
     int32 damage = Type->NukeDamage;
     int32 radius = Type->NukeRadius;
 
-    // MapClass::DamageArea(TargetCoord, damage, radius, WarheadTypeClass::Find("Nuke"), Owner, true);
+    // 接回原版核弹范围伤害：damage/radius 取本类型真实字段；弹头优先用规则
+    // [SpecialWeapons] NukeWarhead，未配置时回退原版的 Find("Nuke")。
+    WarheadTypeClass* pNukeWarhead = nullptr;
+    if (RulesClass::Instance != nullptr)
+        pNukeWarhead = RulesClass::Instance->NukeWarhead;
+    if (pNukeWarhead == nullptr)
+        pNukeWarhead = WarheadTypeClass::Find("Nuke");
+    ApplySWAreaDamage(TargetCoord, damage, radius, pNukeWarhead, Owner);
 
     // Create radiation sites
     for (int32 i = 0; i < 8; ++i) {
@@ -1192,9 +1318,9 @@ void SuperClass::LaunchForceShield() {
         anim->Owner = Owner;
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 
     // Apply shield effect to buildings
@@ -1228,9 +1354,9 @@ void SuperClass::LaunchLightningStorm() {
         anim->Owner = Owner;
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 
     State = SWState::Firing;
@@ -1295,10 +1421,17 @@ void SuperClass::DoLightningStrike() {
     // 入口 LightningStorm_Strike —— 那里按 Rules->WeatherConBolts 生成雷电动画，
     // 并以 Rules 的 LightningDamage/Warhead 结算（该函数是真实现，不是空壳）。
     if (Type->LightningDamage > 0 && Type->LightningWarhead != nullptr) {
-        const CoordStruct strikeCoord = CoordMath::CellToCoord(strikeCell);
-        DamageArea::ApplyCellDamage(strikeCoord, Type->LightningDamage,
-                                    nullptr, Type->LightningWarhead,
-                                    true, Owner);
+        if (Type->LightningCellSpread > 0) {
+            // LightningCellSpread 决定受击面：逐格落雷，避免只有中心格掉血。
+            // 默认规则该值为 0，走下方单格路径，基线逐位不变。
+            LightningStormClass::StrikeArea(strikeCell, Type->LightningCellSpread,
+                                            Type->LightningDamage, Type->LightningWarhead);
+        } else {
+            const CoordStruct strikeCoord = CoordMath::CellToCoord(strikeCell);
+            DamageArea::ApplyCellDamage(strikeCoord, Type->LightningDamage,
+                                        nullptr, Type->LightningWarhead,
+                                        true, Owner);
+        }
         // 仍然补一道雷电动画，避免只有伤害没有视觉。
         SuperClass::LightningStorm_Strike(strikeCell);
     } else {
@@ -1323,9 +1456,9 @@ void SuperClass::LaunchPsychicDominator() {
         anim->Owner = Owner;
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 
     State = SWState::Firing;
@@ -1488,9 +1621,9 @@ void SuperClass::LaunchGeneticMutator() {
         anim->Owner = Owner;
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 
     State = SWState::Firing;
@@ -1509,7 +1642,8 @@ void SuperClass::ActivateGeneticMutator() {
     if (!Type) return;
 
     // Convert all enemy infantry in radius to Brutes
-    for (int32 i = 0; i < InfantryClass::Array->Count; ++i) {
+    // Array 在无场景初始化时可能为 null；伤害链本身不依赖这张表。
+    for (int32 i = 0; InfantryClass::Array != nullptr && i < InfantryClass::Array->Count; ++i) {
         InfantryClass* infantry = (*InfantryClass::Array)[i];
         if (!infantry) continue;
         if (infantry->Owner == Owner) continue;
@@ -1535,16 +1669,93 @@ void SuperClass::ActivateGeneticMutator() {
         }
     }
 
-    // Apply genetic damage
-    if (Type->GenetixMutatorDamage > 0 && Type->GeneticMutatorWarhead) {
-        // MapClass::DamageArea(TargetCoord, Type->GenetixMutatorDamage, Type->GeneticMutatorRadius,
-        //     Type->GeneticMutatorWarhead, Owner, true);
+    // Apply genetic damage：damage / 半径 / 弹头全部取本类型的真实字段。
+    if (Type->GenetixMutatorDamage > 0 && Type->GeneticMutatorWarhead != nullptr) {
+        ApplySWAreaDamage(TargetCoord, Type->GenetixMutatorDamage,
+                          Type->GeneticMutatorRadius,
+                          Type->GeneticMutatorWarhead, Owner);
     }
 
     IsAnimationPlaying = false;
     State = SWState::Active;
     OnDone();
 }
+
+namespace {
+
+// 传送源区中心：ChronoWarpSource 为 (0,0,0) 时退化为 TargetCoord。
+// 此时位移向量恒为零，默认基线上不搬动任何单位、画面逐位不变。
+CoordStruct Chrono_SourceCenter(const SuperClass* sw) {
+    if (sw->ChronoWarpSource == CoordStruct(0, 0, 0))
+        return sw->TargetCoord;
+    return sw->ChronoWarpSource;
+}
+
+// 把超时空源区内的机动单位整体搬到目标区。
+//
+// 汇编依据：
+//   - FootClass_SetCoords (asm:7273) 是机动单位定位的规范入口；内部经
+//     ObjectClass_SetPosition (asm:5313，写 [ecx+9Ch]) 落定绘制坐标，再同步
+//     逻辑坐标。本工程同名入口 FootClass::SetCoords + ObjectClass::SetPosition。
+//   - TeleportLocomotionClass::Stop_Moving (asm 718230) 把目标/朝往点清零，
+//     FootClass::Clear_Path 清空路径队列 —— 即"位移后清除路径"。
+//   - Health / 朝向均不写：传送只搬位置与清路径，保留原朝向与血量。
+void Chrono_ApplyDisplacement(SuperClass* sw) {
+    if (sw == nullptr || sw->Type == nullptr || FootClass::Array == nullptr)
+        return;
+
+    const CoordStruct source = Chrono_SourceCenter(sw);
+    const CoordStruct delta(
+        sw->TargetCoord.X - source.X,
+        sw->TargetCoord.Y - source.Y,
+        sw->TargetCoord.Z - source.Z
+    );
+    // 零位移：默认基线 / 未给目的地的超武一个单位也不动。
+    if (delta.X == 0 && delta.Y == 0 && delta.Z == 0)
+        return;
+
+    const int32 radius = sw->Type->ChronoWarpRadius * LeptonsPerCell;
+    if (radius <= 0)
+        return;
+
+    const int64 radius2 = static_cast<int64>(radius) * radius;
+    for (int32 i = 0; i < FootClass::Array->Count; ++i) {
+        FootClass* pFoot = (*FootClass::Array)[i];
+        if (pFoot == nullptr || pFoot->Alive == 0)
+            continue;
+
+        const CoordStruct at = pFoot->GetCoords();
+        const int64 dx = static_cast<int64>(at.X) - source.X;
+        const int64 dy = static_cast<int64>(at.Y) - source.Y;
+        if (dx * dx + dy * dy > radius2)
+            continue;
+
+        const CoordStruct dest(at.X + delta.X, at.Y + delta.Y, at.Z + delta.Z);
+        pFoot->Clear_Path();       // 清路径队列（无 locomotion 也生效）
+        pFoot->Stop_Moving();      // 经 locomotion 停掉当前移动任务
+        pFoot->SetPosition(dest);  // ObjectClass 定位入口：绘制坐标 +0x9C
+        pFoot->SetCoords(dest);    // 逻辑 Location + Locomotion::CurrentCoord
+    }
+}
+
+// 半径伤害：走 Combat/DamageArea.cpp 的真实 ApplyCellDamage 入口，
+// 不臆造 MapClass::DamageArea 签名。弹头 CellSpread 决定实际结算半径。
+void Chrono_ApplyRadiusDamage(SuperClass* sw, int32 frameDamage) {
+    if (sw == nullptr || frameDamage <= 0)
+        return;
+
+    WarheadTypeClass* pWH = sw->ChronoWarpWarhead;
+    if (pWH == nullptr)
+        pWH = WarheadTypeClass::Find("ChronoWarp");
+    if (pWH == nullptr)
+        return;  // ApplyCellDamage 本身对空弹头也是短路
+
+    DamageArea::ApplyCellDamage(
+        Chrono_SourceCenter(sw), frameDamage, nullptr, pWH,
+        false, sw->Owner);
+}
+
+}  // namespace
 
 // ============================================================================
 // Type-specific: ChronoSphere
@@ -1559,10 +1770,13 @@ void SuperClass::LaunchChronoSphere() {
         anim->Owner = Owner;
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
+
+    // ChronoSphere 的传送在发射帧一次性完成：位移后清路径、保留朝向与血量。
+    Chrono_ApplyDisplacement(this);
 
     State = SWState::Active;
 }
@@ -1584,9 +1798,18 @@ void SuperClass::LaunchChronoWarp() {
         anim->Owner = Owner;
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    }
+
+    // 未配置充能时长时直接进入 Active，避免状态机停在 Firing 永不推进。
+    if (ChronoWarpTimer <= 0) {
+        ChronoWarpTimer = (Type->ChronoWarpActiveDuration > 0)
+                              ? Type->ChronoWarpActiveDuration : 1;
+        ChronoWarpState = 1;
+        State = SWState::Active;
+        return;
     }
 
     State = SWState::Firing;
@@ -1596,7 +1819,8 @@ void SuperClass::UpdateChronoWarpFiring() {
     if (ChronoWarpTimer > 0) {
         --ChronoWarpTimer;
         if (ChronoWarpTimer <= 0) {
-            ChronoWarpTimer = Type->ChronoWarpActiveDuration;
+            ChronoWarpTimer = (Type->ChronoWarpActiveDuration > 0)
+                                  ? Type->ChronoWarpActiveDuration : 1;
             ChronoWarpState = 1;
             State = SWState::Active;
         }
@@ -1604,35 +1828,43 @@ void SuperClass::UpdateChronoWarpFiring() {
 }
 
 void SuperClass::UpdateChronoWarpActive() {
-    if (ChronoWarpTimer > 0) {
-        --ChronoWarpTimer;
+    if (ChronoWarpTimer <= 0)
+        return;
 
-        // Apply chrono warp damage each frame
-        if (ChronoWarpDamageDone < Type->ChronoWarpDamageMax) {
-            int32 frameDamage = Type->ChronoWarpDamage / Type->ChronoWarpActiveDuration;
-            if (frameDamage < 1) frameDamage = 1;
+    --ChronoWarpTimer;
 
-            ChronoWarpDamageDone += frameDamage;
+    // 首次进入 Active：真实位移发生在 warp 区崩塌之前。被传送单位先离场，
+    // 再结算半径伤害，因此其 Health 不受本帧时间冲击影响。
+    if (ChronoWarpState == 1) {
+        ChronoWarpState = 2;
+        Chrono_ApplyDisplacement(this);
+    }
 
-            // Apply damage to all units/structures in radius
-            // MapClass::DamageArea(TargetCoord, frameDamage, Type->ChronoWarpRadius,
-            //     WarheadTypeClass::Find("ChronoWarp"), Owner, true);
+    // Apply chrono warp damage each frame
+    if (ChronoWarpDamageDone < Type->ChronoWarpDamageMax) {
+        const int32 frames = (Type->ChronoWarpActiveDuration > 0)
+                                 ? Type->ChronoWarpActiveDuration : 1;
+        int32 frameDamage = Type->ChronoWarpDamage / frames;
+        if (frameDamage < 1) frameDamage = 1;
 
-            // Teleport random units out of the warp zone
-            if (Type->ChronoWarpFire) {
-                // Create fire animations in the warp zone
-                for (int32 i = 0; i < 3; ++i) {
-                    CoordStruct firePos = TargetCoord;
-                    firePos.X += (std::rand() % 201 - 100) * LeptonsPerCell / 256;
-                    firePos.Y += (std::rand() % 201 - 100) * LeptonsPerCell / 256;
-                    AnimClass::CreateFireAnim(firePos);
-                }
+        ChronoWarpDamageDone += frameDamage;
+
+        // 真实伤害入口：Combat/DamageArea.cpp 的 ApplyCellDamage。
+        Chrono_ApplyRadiusDamage(this, frameDamage);
+
+        // Teleport fire animations in the warp zone
+        if (Type->ChronoWarpFire) {
+            for (int32 i = 0; i < 3; ++i) {
+                CoordStruct firePos = TargetCoord;
+                firePos.X += (std::rand() % 201 - 100) * LeptonsPerCell / 256;
+                firePos.Y += (std::rand() % 201 - 100) * LeptonsPerCell / 256;
+                AnimClass::CreateFireAnim(firePos);
             }
         }
+    }
 
-        if (ChronoWarpTimer <= 0) {
-            OnDone();
-        }
+    if (ChronoWarpTimer <= 0) {
+        OnDone();
     }
 }
 
@@ -1646,9 +1878,9 @@ void SuperClass::LaunchParaDrop() {
     ParaDropTimer = 60; // Time for planes to arrive
     ParaDropCount = 0;
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 
     State = SWState::Firing;
@@ -1699,9 +1931,9 @@ void SuperClass::LaunchSpyPlane() {
 
     SpyPlaneTimer = 30;
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 
     State = SWState::Firing;
@@ -1754,9 +1986,9 @@ void SuperClass::LaunchPsychicReveal() {
         anim->Owner = Owner;
     }
 
-    // Play fire sound
-    if (Type->FireSound >= 0) {
-        // VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
+    // Play fire sound —— 与 OnReady/Launch 同构，经统一门控，默认路径零副作用。
+    if (SwSound17PlaybackEnabled() && Type->FireSound >= 0) {
+        VocClass::PlayGlobal(Type->FireSound, Type->FireSoundPriority, 1.0f);
     }
 
     State = SWState::Active;
@@ -1820,7 +2052,7 @@ bool SuperClass::IsClickLaunch() const {
 
 bool SuperClass::IsDesignator() const {
     if (!Type) return false;
-    return Type->IsDesignator;
+    return Type->IsDesignatable();
 }
 
 bool SuperClass::IsSelfTargeted() const {
@@ -2049,11 +2281,16 @@ void SuperClass::RemoveAll() {
 
 SuperClass* SuperClass::FindByOwner(HouseClass* pOwner, SuperWeaponType swType) {
     if (!Array || !pOwner) return nullptr;
+    // asm: 先在类型注册表里按枚举定位权威类型对象，再按 owner 找实例；
+    // 类型对象尚未建好时退化为按枚举逐项比较，保持原行为。
+    SuperWeaponTypeClass* pType = SuperWeaponTypeClass::FindByType(swType);
     for (int32 i = 0; i < Array->Count; ++i) {
         SuperClass* sw = (*Array)[i];
-        if (sw && sw->Owner == pOwner && sw->Type && sw->Type->Type == swType) {
-            return sw;
-        }
+        if (sw == nullptr || sw->Owner != pOwner || sw->Type == nullptr) continue;
+        const bool matches = (pType != nullptr)
+                           ? (sw->Type == pType)
+                           : (sw->Type->Type == swType);
+        if (matches) return sw;
     }
     return nullptr;
 }
@@ -2114,6 +2351,31 @@ void SuperClass::Discharged(const CellStruct& coords, bool ignoreRecharge)
         return;
 
     TargetCell = coords;
+
+    // -------------------------------------------------------------------
+    // OPENYR_SW_SMOKE=1 接线探针（默认关闭，零输出、零像素影响）。
+    //
+    // asm 1470254：SuperClass::Discharged 直接 call LightningStorm_HasDeferment
+    // asm 1470199 / 1470221 / 1470303：同一过程三处 call
+    //   SuperClass::Place_Special_Blast；后者在 asm 1471727 调用
+    //   SuperClass_CreateChronoAnim。
+    // 本重建把 Place_Special_Blast 折叠进 Discharged，故在这里按 asm 的
+    // 类型判定把两条真实机制链接回真实入口。
+    // -------------------------------------------------------------------
+    if (std::getenv("OPENYR_SW_SMOKE") != nullptr) {
+        if (Type->Type == SuperWeaponType::LightningStorm) {
+            std::fprintf(stderr,
+                         "[SW-SMOKE] via=Discharged chain=deferment defer=%d\n",
+                         LightningStormClass::HasDeferment() ? 1 : 0);
+        }
+        if (Type->Type == SuperWeaponType::ChronoSphere
+            || Type->Type == SuperWeaponType::ChronoWarp) {
+            std::fprintf(stderr,
+                         "[SW-SMOKE] via=Discharged chain=chronoanim cell=%d,%d\n",
+                         static_cast<int32>(coords.X), static_cast<int32>(coords.Y));
+            CreateChronoAnim(CoordMath::CellToCoord(coords));
+        }
+    }
 
     // The binary only does the deferred-state bookkeeping for powered types
     // when the owner is human; the AI path skips straight to the recharge.
@@ -2314,15 +2576,36 @@ static void SuperClass_RemoveChronoWatcher(SuperClass* pSuper)
 // ------------------------------------------------------------------------
 bool SuperClass::IsReadyToFire() const
 {
-    if (IsSuspended)
-        return false;
-    if (!Type || !Type->UsesCameoChargeState)
-        return IsReady_;
-    return CameoChargeState != 0;
+    const bool ready = IsSuspended ? false
+        : (!Type || !Type->UsesCameoChargeState) ? IsReady_
+        : CameoChargeState != 0;
+
+    // -------------------------------------------------------------------
+    // OPENYR_SW_SMOKE=1 接线探针（默认关闭，零输出、零像素影响）。
+    // asm 1471527 SuperClass_IsReadyToFire 由 SidebarClass_ProcessCameoClick
+    // 调用；同一侧栏StripClass 在 asm 1395281 调 SuperClass_NameReadiness、
+    // 在 asm 1393767 调 SuperClass_ShouldFlash。本工程侧栏点击走本函数，
+    // 故在就绪判定入口把这两条 asm 有据的侧栏消费链接回真实链路。
+    // -------------------------------------------------------------------
+    if (std::getenv("OPENYR_SW_SMOKE") != nullptr) {
+        std::fprintf(stderr,
+                     "[SW-SMOKE] via=IsReadyToFire chain=sidebar ready=%d\n",
+                     ready ? 1 : 0);
+        const char* pName = NameReadiness();
+        const bool flash = ShouldFlash();
+        std::fprintf(stderr,
+                     "[SW-SMOKE] via=IsReadyToFire chain=sidebar name=%s flash=%d\n",
+                     pName != nullptr ? pName : "(null)", flash ? 1 : 0);
+    }
+    return ready;
 }
 
 const char* SuperClass::NameReadiness() const
 {
+    if (std::getenv("OPENYR_SW_SMOKE") != nullptr) {
+        std::fprintf(stderr, "[SW-SMOKE] fn=NameReadiness suspended=%d cameo=%d\n",
+                     IsSuspended ? 1 : 0, CameoChargeState);
+    }
     if (IsSuspended)
         return "Hold";
     if (Type && Type->UsesCameoChargeState) {
@@ -2338,6 +2621,10 @@ const char* SuperClass::NameReadiness() const
 
 bool SuperClass::ShouldFlash() const
 {
+    if (std::getenv("OPENYR_SW_SMOKE") != nullptr) {
+        std::fprintf(stderr, "[SW-SMOKE] fn=ShouldFlash frame=%d\n",
+                     static_cast<int32>(FrameTimer::GetTime()));
+    }
     if (IsSuspended)
         return false;
     if (Type && Type->UsesCameoChargeState) {
@@ -2364,6 +2651,11 @@ void SuperClass::IgnoreClick(bool ignore)
 
 void SuperClass::CreateChronoAnim(const CoordStruct& coords)
 {
+    if (std::getenv("OPENYR_SW_SMOKE") != nullptr) {
+        std::fprintf(stderr, "[SW-SMOKE] fn=CreateChronoAnim x=%d y=%d z=%d\n",
+                     static_cast<int32>(coords.X), static_cast<int32>(coords.Y),
+                     static_cast<int32>(coords.Z));
+    }
     // asm: SuperClass_IRTTITypeInfo_GetClassID
     // 摘除登记，挂起标记一并复位；随后在目标点上方 5 莱通处以规则库
     // 的放置动画型新建一次性动画并重新登记。

@@ -15,7 +15,7 @@ public:
     virtual HRESULT GetClassID(CLSID* pClassID) override;
     virtual int32 Size() override;
 
-    virtual Layer In_Which_Layer() override { return Layer::Ground; }
+    virtual Layer In_Which_Layer() override;
     virtual bool Is_Moving() override;
     virtual CoordStruct Destination() override;
     virtual bool Process() override;

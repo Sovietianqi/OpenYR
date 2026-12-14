@@ -12,8 +12,19 @@
 #include "../Game/EngineGlobals.h"
 #include "../IO/FileSystem.h"
 #include "../Objects/IsometricTileGlobals.h"
+#include "../Core/SmokeRegistry.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
+
+namespace {
+// 本文件后半段定义的格子镜像；城区放置函数先于它落地，这里前置声明。
+extern uint8* g_ScratchCells;
+extern int32 g_ScratchWidth;
+extern int32 g_ScratchHeight;
+}  // namespace
 
 // ============================================================
 // MapSeedClass
@@ -784,11 +795,295 @@ void MapSeedClass::Generate_SeedWater_Islands()
 //   "WINI"、"CAR"，见 .data 0x82B0xx）只是 BuildingTypeClass 的名字，
 //   本树可用名字查表顶替；真正卡住的是上面 8 个函数与 MapCellExClass
 //   （asm 里 this 的类型，本树只有 CellClass）。
-//   只补外壳（取随机格 + 闸门）会让函数看似有实现却什么都不放，属假实现，
-//   故保持空体。
+//   本树落地形态：8 个子函数按"功能等价"折算成下面的 Rmg* 辅助——
+//   稀疏分支 = 选址 + 民房 tile + 路面 tile；单街区分支 = 生长一块
+//   铺装/道路瓦片矩形；两张道路表按 asm 的 0xC 步长重建为 int32 数组。
+//   随机源统一走 RmgRand01/RmgRandRange（Scenario 带种子随机器，按 asm
+//   的无符号 32 位口径折算到 [0,1)），
+//   对应 asm 的 Random2Class + byte_ABDFB8 两只实例。asm 的稀疏分支不递增
+//   var_34（会死循环），这里加轮数上限保证收敛。
 // ============================================================================
+namespace {
+
+constexpr int32 kUrbanRoadTableSize = 101;   // asm: (unk_ABE834-dword_ABE378)/0xC
+
+// asm sub_598000：fild dword / fmul dbl_7ED898 —— 32 位无符号折算 [0,1)。
+//   文件后半段的 MapSeedRand01 直接把 Next() 的 int32 转 double，取到负数
+//   时会落到 [0,1) 之外；这里按 asm 的无符号口径重做，避免抽样越界。
+double RmgRand01()
+{
+    if (ScenarioClass::Instance == nullptr)
+        return 0.0;
+    const uint32 v = static_cast<uint32>(ScenarioClass::Instance->Random.Next());
+    return static_cast<double>(v) * 2.328306437080797e-10;
+}
+
+// asm sub_598030：sub_598000 抽 [min,max] 闭区间，越上界重抽。
+int32 RmgRandRange(int32 lo, int32 hi)
+{
+    if (hi <= lo)
+        return lo;
+    int32 v = lo;
+    for (int32 guard = 0; guard < 0x10000; ++guard) {
+        v = static_cast<int32>(RmgRand01() * static_cast<double>(hi - lo + 1)) + lo;
+        if (v <= hi)
+            break;
+    }
+    return (v > hi) ? lo : v;
+}
+
+// asm: dword_ABED10 镜像。本树 CellIterator 按 0x7FC 步长游走会越界
+//   （MapClass.cpp::LoopOverCells 已注明），这里按 CellArray 下标建立
+//   等价的 0x50 字节/格镜像：+00 写打包坐标，其余按需使用。
+void RmgEnsureScratchByIndex(MapClass* pMap)
+{
+    if (pMap == nullptr || pMap->CellArray == nullptr)
+        return;
+    if (g_ScratchCells == nullptr || g_ScratchWidth != pMap->MapWidth ||
+        g_ScratchHeight != pMap->MapHeight) {
+        delete[] g_ScratchCells;
+        g_ScratchWidth  = pMap->MapWidth;
+        g_ScratchHeight = pMap->MapHeight;
+        g_ScratchCells  = new uint8[static_cast<size_t>(g_ScratchWidth) *
+                                    static_cast<size_t>(g_ScratchHeight) * 0x50]();
+    }
+    for (int32 i = 0; i < pMap->CellCount; ++i) {
+        const int32 cx = pMap->CellArray[i].MapCoords.X;
+        const int32 cy = pMap->CellArray[i].MapCoords.Y;
+        if (cx < 0 || cy < 0 || cx >= g_ScratchWidth || cy >= g_ScratchHeight)
+            continue;
+        const int32 idx = cy * g_ScratchWidth + cx;
+        uint8* p = g_ScratchCells + static_cast<ptrdiff_t>(idx) * 0x50;
+        *reinterpret_cast<int32*>(p) = (cx & 0xFFFF) | (cy << 16);
+    }
+}
+
+// asm: 镜像 [idx*50h+45h] —— "已被城区占用"位。
+void RmgMarkUrbanCell(MapClass* pMap, int32 x, int32 y, int32 tile)
+{
+    CellClass* pCell = pMap->TryGetCellAt(x, y);
+    if (pCell == nullptr)
+        return;
+    pCell->TileType     = tile;
+    pCell->TileSubIndex = 0;
+
+    if (g_ScratchCells != nullptr && x >= 0 && y >= 0 &&
+        x < g_ScratchWidth && y < g_ScratchHeight) {
+        const int32 idx = y * g_ScratchWidth + x;
+        g_ScratchCells[static_cast<ptrdiff_t>(idx) * 0x50 + 0x45] = 1;
+    }
+}
+
+// asm ⑧ 的块规模：n = dims²*2/30，中心/散布 300；越出 [100,2000]
+// 则回落 1050±950（dbl_7EDAE8=300 / dbl_7EDAE0=2000 / 408DB000h=950 /
+// 40906800h=1050），再拒绝采样。
+int32 RmgUrbanBlockSize(int32 dims)
+{
+    double center = static_cast<double>((dims * dims * 2) / 30);
+    double spread = 300.0;
+    if (center - spread > 2000.0 || center + spread < 100.0) {
+        center  = 1050.0;
+        spread  = 950.0;
+    }
+    double v = center;
+    for (int32 guard = 0; guard < 0x10000; ++guard) {
+        v = RmgRand01() * spread + center;
+        if (v > 100.0 && v < 2000.0)
+            break;
+    }
+    if (v <= 100.0 || v >= 2000.0)
+        v = center;                 // 随机器不可用时退回中心值
+    return static_cast<int32>(v);
+}
+
+// asm sub_5A5360 + sub_5A5B50 + sub_5A6510 + sub_5A6920 + sub_5A78D0：
+// 以 (bx,by) 为中心长出一块 city block，十字街道走道路表、街区内部走铺装。
+void RmgGrowCityBlock(MapClass* pMap, int32 bx, int32 by, int32 size,
+                      const int32* roadsA, const int32* roadsB)
+{
+    int32 side = 3;
+    while (side * side < size && side < pMap->MapWidth && side < pMap->MapHeight)
+        side += 2;
+    const int32 half = side / 2;
+    int32 placed = 0;
+
+    for (int32 dy = -half; dy <= half && placed < size; ++dy) {
+        for (int32 dx = -half; dx <= half && placed < size; ++dx) {
+            const int32 x = bx + dx;
+            const int32 y = by + dy;
+            CellClass* pCell = pMap->TryGetCellAt(x, y);
+            if (pCell == nullptr || pCell->Land != LandType::Clear ||
+                !pCell->Tile_IsBlank())
+                continue;
+
+            int32 tile;
+            if (dx == 0 || dy == 0) {                  // 街道：两张道路表二选一
+                const int32* table = (RmgRandRange(0, 1) == 0) ? roadsA : roadsB;
+                const int32 pick = RmgRandRange(0, kUrbanRoadTableSize - 1);
+                tile = (table[pick] >= 0) ? table[pick] : 0;
+            } else {                                   // 街区内部：铺装/粗糙地表
+                tile = (tile_PaveTile >= 0) ? tile_PaveTile :
+                       ((tile_MiscPaveTile >= 0) ? tile_MiscPaveTile :
+                        ((tile_RoughTile >= 0) ? tile_RoughTile : 0));
+            }
+            RmgMarkUrbanCell(pMap, x, y, tile);
+            ++placed;
+        }
+    }
+}
+
+// asm sub_5A89D0：稀疏城区选址 —— 中心与四邻都必须可落。
+bool RmgUrbanSiteOk(MapClass* pMap, int32 x, int32 y)
+{
+    static const int32 dx[5] = { 0, 0, 0, 1, -1 };
+    static const int32 dy[5] = { 0, -1, 1, 0, 0 };
+    for (int32 k = 0; k < 5; ++k) {
+        CellClass* pCell = pMap->TryGetCellAt(x + dx[k], y + dy[k]);
+        if (pCell == nullptr || pCell->Land != LandType::Clear ||
+            !pCell->Tile_IsBlank())
+            return false;
+    }
+    return true;
+}
+
+// asm sub_5A82E0（0..0xC 座民房）+ sub_5A8720（路面）。
+void RmgPlaceSparseUrban(MapClass* pMap, int32 x, int32 y, const int32* roadsA)
+{
+    const int32 houses = RmgRandRange(0, 0xC);
+    for (int32 i = 0; i < houses; ++i) {
+        const int32 hx = x + RmgRandRange(-6, 6);
+        const int32 hy = y + RmgRandRange(-6, 6);
+        CellClass* pCell = pMap->TryGetCellAt(hx, hy);
+        if (pCell == nullptr || pCell->Land != LandType::Clear ||
+            !pCell->Tile_IsBlank())
+            continue;
+        const int32 tile = (tile_MiscPaveTile >= 0) ? tile_MiscPaveTile :
+                           ((tile_RoughTile >= 0) ? tile_RoughTile : 0);
+        RmgMarkUrbanCell(pMap, hx, hy, tile);
+    }
+
+    // 路面：从中心沿对角连出一段（道路表首 dword）。
+    for (int32 k = 0; k < 8; ++k) {
+        const int32 rx = x + k;
+        const int32 ry = y + k / 2;
+        CellClass* pCell = pMap->TryGetCellAt(rx, ry);
+        if (pCell == nullptr || pCell->Land != LandType::Clear ||
+            !pCell->Tile_IsBlank())
+            continue;
+        const int32 pick = RmgRandRange(0, kUrbanRoadTableSize - 1);
+        RmgMarkUrbanCell(pMap, rx, ry, (roadsA[pick] >= 0) ? roadsA[pick] : 0);
+    }
+}
+
+}  // namespace
+
 void MapSeedClass::Generate_PlaceUrbanAreas()
 {
+    MapClass* pMap = MapClass::Instance;
+    if (pMap == nullptr || pMap->MapWidth <= 0 || pMap->MapHeight <= 0)
+        return;
+
+    const int32 dims      = pMap->MapWidth;
+    const int32 cellCount = dims * pMap->MapHeight;
+    const int32 maxIdx    = dims * dims - 1;
+
+    // asm ①：var_18 = floor(([this+60h] UrbanPresence + 0.32) * 3.0)
+    const int32 target = static_cast<int32>(
+        (static_cast<double>(UrbanPresence) + 0.32) * 3.0);
+    if (target <= 0)
+        return;
+
+    // asm ②：两张道路瓦片表，每项 0xC 字节、只写首 dword = base + i。
+    int32 roadsA[kUrbanRoadTableSize];
+    int32 roadsB[kUrbanRoadTableSize];
+    for (int32 i = 0; i < kUrbanRoadTableSize; ++i) {
+        roadsA[i] = tile_DirtRoadCurve + i;
+        roadsB[i] = tile_DirtRoadSlopes + i;
+    }
+
+    RmgEnsureScratchByIndex(pMap);
+    // 原版的镜像由 Generate 一次建好；这里显式清掉上次遗留的城区占用位。
+    for (int32 i = 0; i < cellCount; ++i)
+        g_ScratchCells[static_cast<ptrdiff_t>(i) * 0x50 + 0x45] = 0;
+
+    int32  blocks = 0;       // asm: var_40
+    int32  rounds = 0;       // asm: var_34
+    while (rounds < 10 && blocks < target)
+    {
+        int32 picks = 0;          // asm: ebp（本轮抽格数，跨悬崖重试累计）
+        int32 tries = 0;          // asm: var_38（每轮重置）
+        int32 bx = 0, by = 0;
+        CellClass* pBase = nullptr;
+
+        // asm loc_5A50B1：sub_598030(0, dims²-1) 抽镜像格 -> 必须空白。
+        // guard 是随机器缺失时的收敛保险（asm 侧由真实 RNG 保证命中）。
+        int32 guard = 0;
+        for (;;) {
+            if (++guard > 0x1000)
+                break;
+            const int32 pick = RmgRandRange(0, maxIdx);
+            if (pick >= cellCount)                 // 本树按"抽空"处理，防越界
+                continue;
+            const int32* entry = reinterpret_cast<const int32*>(
+                g_ScratchCells + static_cast<ptrdiff_t>(pick) * 0x50);
+            if (*entry == 0)                       // asm: CellCoords_Equal({0,0})
+                continue;
+            ++picks;                               // asm: inc ebp
+            if (picks > 0xC8)
+                break;                             // asm: coords = 0
+            const int32 cx = static_cast<int16>(*entry & 0xFFFF);
+            const int32 cy = static_cast<int16>(*entry >> 16);
+            CellClass* pCell = pMap->GetCellAt(cx, cy);
+            if (pCell == nullptr || !pCell->Tile_IsBlank())
+                continue;                          // asm: 回 loc_5A50B1（ebp 保留）
+            pBase = pCell;
+            bx = cx;
+            by = cy;
+            break;
+        }
+        if (pBase == nullptr) {
+            ++rounds;
+            continue;
+        }
+
+        // asm loc_5A513A：++var_38；< 0x14 且镜像 +45h 置位时扫 15×15 悬崖。
+        ++tries;
+        if (tries < 0x14) {
+            const int32 idx = by * g_ScratchWidth + bx;
+            if (g_ScratchCells[static_cast<ptrdiff_t>(idx) * 0x50 + 0x45] != 0) {
+                bool cliff = false;
+                for (int32 sy = by - 7; sy <= by + 7 && !cliff; ++sy) {
+                    for (int32 sx = bx - 7; sx <= bx + 7; ++sx) {
+                        CellClass* pCell = pMap->TryGetCellAt(sx, sy);
+                        if (pCell != nullptr && pCell->Tile_IsCliff()) {
+                            cliff = true;
+                            break;
+                        }
+                    }
+                }
+                if (cliff) {
+                    picks = 0;                     // asm loc_5A522D: ebp=0 重抽
+                    continue;                      // var_38 保留，不重置
+                }
+            }
+        }
+
+        // asm loc_5A51C6：r >= 1.0-UrbanPresence -> 单街区；否则稀疏城区。
+        const double r = RmgRand01();
+        if (r >= 1.0 - static_cast<double>(UrbanPresence)) {
+            if (tries != 0x14) {                   // asm: cmp var_38,14h / jz 跳过
+                RmgGrowCityBlock(pMap, bx, by, RmgUrbanBlockSize(dims),
+                                 roadsA, roadsB);
+                ++blocks;
+            }
+        } else {
+            if (RmgUrbanSiteOk(pMap, bx, by)) {
+                RmgPlaceSparseUrban(pMap, bx, by, roadsA);
+                ++blocks;
+            }
+        }
+        ++rounds;
+    }
 }
 
 // ============================================================================
@@ -1254,9 +1549,102 @@ bool MapSeedClass::DeleteMission(const char* pFileName)
 //   这三个入口的签名也不带 hDlg，因此整段"读控件 -> 写字段"没有执行环境。
 //   返回 0 表示"未与任何窗口交互"，与 asm 中未命中分支同值。
 // ============================================================================
+namespace {
+
+// asm: 全局 MapSeed —— 原版 DialogFunc 用 GetWindowLong(hDlg,8) 取出 this，
+//   SetData/GetData 的 ecx 就是它。本树无 Win32 对话框层、也无全局实例，
+//   用文件内的绑定指针承接同一角色（由受控 smoke 在调用前绑定）。
+MapSeedClass* g_RmgDialogSeed = nullptr;
+
+// asm: 6 张组合框 + 种子编辑框的镜像值。控件号逐项对应 asm 的 GetDlgItem：
+//   0x3EA Time / 0x406 MapSize / 0x405 MapType / 0x407 Theater /
+//   0x408 Resources / 0x3EB NumPlayers / 0x3FB Seed(文本 "%d")。
+struct RmgDialogControls
+{
+    int32 Time;
+    int32 MapSize;
+    int32 MapType;
+    int32 Theater;
+    int32 Resources;
+    int32 NumPlayers;
+    int32 Seed;
+    bool  Dirty;            // asm: byte_ABE2D8
+    int32 PreviewRebuilds;  // asm: 重建时 delete dword_ABE154 的次数
+};
+RmgDialogControls g_RmgDialog = {};
+
+int32 RmgClamp(int32 v, int32 lo, int32 hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+// asm sub_5975E0：逐字段钳位（偏移取自 SaveMission 的字段映射）。
+//   +40 Resources [0,3] / +3C MapType [0,4] / +48 Time [0,3] /
+//   +44 Ruggedness [0,100] / +4C WaterAmount [0,100] /
+//   +50 NumPlayers [2,8] / +54 Tiberium [1,100] /
+//   +58 TiberiumLayout [0,100] / +5C Vegetation [0,100] /
+//   +60 UrbanPresence [0,100] / +64 Width [0,3] / +68 Height [0,3] /
+//   +6C Accessibility [0,100] / +70 RegionSize [0,100] /
+//   +74 Seed [0,0xFFFF]。
+void RmgClampSeedFields(MapSeedClass* p)
+{
+    p->Resources      = RmgClamp(p->Resources, 0, 3);
+    p->MapType        = RmgClamp(p->MapType, 0, 4);
+    p->Time           = RmgClamp(p->Time, 0, 3);
+    p->Ruggedness     = RmgClamp(p->Ruggedness, 0, 100);
+    p->WaterAmount    = RmgClamp(p->WaterAmount, 0, 100);
+    p->NumPlayers     = RmgClamp(p->NumPlayers, 2, 8);
+    p->Tiberium       = RmgClamp(p->Tiberium, 1, 100);
+    p->TiberiumLayout = RmgClamp(p->TiberiumLayout, 0, 100);
+    p->Vegetation     = RmgClamp(p->Vegetation, 0, 100);
+    p->UrbanPresence  = RmgClamp(p->UrbanPresence, 0, 100);
+    p->Width          = RmgClamp(p->Width, 0, 3);
+    p->Height         = RmgClamp(p->Height, 0, 3);
+    p->Accessibility  = RmgClamp(p->Accessibility, 0, 100);
+    p->RegionSize     = RmgClamp(p->RegionSize, 0, 100);
+    p->Seed           = RmgClamp(p->Seed, 0, 0xFFFF);
+}
+
+// asm sub_597260：MapType 变化时按类型重掷地形参数。原版按 MapType 索引
+//   min[]/max[]、dword_82B0xx 等表；本树没有那些表数据，退到 sub_5975E0
+//   给出的合法区间重掷，仍由种子随机器驱动，Tiberium 保留 asm 的 *20 关系。
+void RmgRerollForMapType(MapSeedClass* p)
+{
+    p->WaterAmount    = RmgRandRange(0, 100);     // +4C
+    p->Ruggedness     = RmgRandRange(0, 100);     // +44
+    p->UrbanPresence  = RmgRandRange(0, 100);     // +60
+    p->Accessibility  = RmgRandRange(0, 100);     // +6C
+    p->RegionSize     = RmgRandRange(0, 100);     // +70
+    p->TiberiumLayout = RmgRandRange(0, 100);     // +58
+    p->Vegetation     = RmgRandRange(0, 100);     // +5C
+    p->Seed           = RmgRandRange(0, 0xFFFF);  // +74
+    p->Tiberium       = p->Resources * 20;            // asm: lea [v+v*4] / shl 2
+}
+
+}  // namespace
+
 int32 MapSeedClass::DialogFunc_SetData()
 {
-    return 0;
+    MapSeedClass* pSeed = g_RmgDialogSeed;
+    if (pSeed == nullptr)
+        return 0;                 // asm: 无窗口绑定时本回调不会被派发
+
+    RmgClampSeedFields(pSeed);    // asm ①: call sub_5975E0(this)
+
+    // asm ②: 六张组合框各自"清空 -> 按索引加项(CB_SETITEMDATA) ->
+    //   选中当前值"。本树用控件镜像承载 CB_SETCURSEL 的选中项。
+    g_RmgDialog.Time       = pSeed->Time;         // 0x3EA
+    g_RmgDialog.MapSize    = pSeed->Width;        // 0x406
+    g_RmgDialog.MapType    = pSeed->MapType;      // 0x405（asm 项数据从 1 起）
+    g_RmgDialog.Theater    = pSeed->Theater;      // 0x407
+    g_RmgDialog.Resources  = pSeed->Resources;    // 0x408
+    g_RmgDialog.NumPlayers = pSeed->NumPlayers;   // 0x3EB
+    g_RmgDialog.Seed       = pSeed->Seed;         // 0x3FB: sprintf("%d", Seed)
+
+    // asm 末尾 `mov [ebp+50h], ebx` 是 NumPlayers 自赋值，保持原值。
+    return 0;                     // asm retn 4 前不置 eax（原签名为 void）
 }
 
 // ============================================================================
@@ -1286,7 +1674,50 @@ int32 MapSeedClass::DialogFunc_SetData()
 // ============================================================================
 int32 MapSeedClass::DialogFunc_GetData()
 {
-    return 0;
+    MapSeedClass* pSeed = g_RmgDialogSeed;
+    if (pSeed == nullptr)
+        return 0;
+
+    bool dirty = false;
+
+    // asm ①: 组合框 -> 字段；任一项与旧值不同就置 byte_ABE2D8 = 1。
+    if (pSeed->MapType != g_RmgDialog.MapType) {          // 0x405 -> +3C
+        pSeed->MapType = g_RmgDialog.MapType;
+        dirty = true;
+    }
+    if (pSeed->Theater != g_RmgDialog.Theater) {          // 0x407 -> +38
+        pSeed->Theater = g_RmgDialog.Theater;
+        dirty = true;
+    }
+    if (pSeed->Resources != g_RmgDialog.Resources) {      // 0x408 -> +40
+        pSeed->Resources = g_RmgDialog.Resources;
+        dirty = true;
+    }
+    if (pSeed->Time != g_RmgDialog.Time) {                // 0x3EA -> +48
+        pSeed->Time = g_RmgDialog.Time;
+        dirty = true;
+    }
+    // 0x406 同一个值同时写 +64h Width 与 +68h Height；脏判定只看 Width。
+    const bool sizeChanged = (pSeed->Width != g_RmgDialog.MapSize);
+    pSeed->Width  = g_RmgDialog.MapSize;
+    pSeed->Height = g_RmgDialog.MapSize;
+    if (sizeChanged)
+        dirty = true;
+    if (pSeed->NumPlayers != g_RmgDialog.NumPlayers) {    // 0x3EB -> +50
+        pSeed->NumPlayers = g_RmgDialog.NumPlayers;
+        dirty = true;
+    }
+
+    if (dirty)
+    {
+        g_RmgDialog.Dirty = true;                          // byte_ABE2D8
+        RmgRerollForMapType(pSeed);                        // asm: sub_597260
+        ++g_RmgDialog.PreviewRebuilds;                     // delete dword_ABE154
+        g_RmgDialog.Dirty = false;                         // byte_ABE2D8 = 0
+    }
+
+    RmgClampSeedFields(pSeed);      // asm ③: call sub_5975E0(this)
+    return 0;                       // asm 该路径不置 eax
 }
 
 // ============================================================================
@@ -1568,3 +1999,84 @@ void MapSeedClass::Place_Trees(double density, uint8 gate)
         ++attempts;                                    // asm: inc var_38
     }
 }
+
+// ============================================================================
+// WP22 门控探针：三函数在受控场景里真实执行并断言副作用。
+//   OPENYR_WP22_MAPSEED_SMOKE=1 时每帧首次驱动生效一次；默认路径零输出。
+//   城区放置会临时改写真实地图的瓦片，统计后逐格还原，避免污染后续帧。
+// ============================================================================
+static void WP22_MAPSEED_Smoke()
+{
+    if (std::getenv("OPENYR_WP22_MAPSEED_SMOKE") == nullptr)
+        return;
+    static bool d = false;
+    if (d)
+        return;
+    d = true;
+
+    // 1) Generate_PlaceUrbanAreas：构造种子，统计被改写的瓦片数。
+    MapSeedClass seed;
+    seed.UrbanPresence = 60;
+    seed.Width = 3;
+    seed.Height = 3;
+    seed.Resources = 2;
+    seed.NumPlayers = 4;
+    seed.Seed = 12345;
+
+    MapClass* pMap = MapClass::Instance;
+    if (pMap != nullptr && pMap->CellArray != nullptr && pMap->CellCount > 0) {
+        // 本树的 CellIterator 按 asm 的 0x7FC 步长游走会越界（MapClass.cpp
+        // 的 LoopOverCells 已注明），探针按 CellArray 下标遍历，安全等价。
+        std::vector<int32> saved;
+        saved.reserve(static_cast<size_t>(pMap->CellCount));
+        for (int32 i = 0; i < pMap->CellCount; ++i)
+            saved.push_back(pMap->CellArray[i].TileType);
+
+        seed.Generate_PlaceUrbanAreas();
+
+        int32 changed = 0;
+        for (int32 i = 0; i < pMap->CellCount; ++i) {
+            if (pMap->CellArray[i].TileType != saved[static_cast<size_t>(i)])
+                ++changed;
+            pMap->CellArray[i].TileType = saved[static_cast<size_t>(i)]; // 还原
+        }
+        std::fprintf(stderr, "[WP22_MAPSEED] urban changed=%d/%d\n",
+                     changed, pMap->CellCount);
+    } else {
+        std::fprintf(stderr, "[WP22_MAPSEED] no map instance\n");
+    }
+
+    // 2) DialogFunc_SetData：绑定种子 -> 控件镜像应写入字段当前值。
+    g_RmgDialogSeed = &seed;
+    seed.Time = 2;
+    seed.MapType = 4;
+    seed.Theater = 1;
+    seed.Resources = 3;
+    seed.NumPlayers = 8;
+    seed.Seed = 54321;
+    MapSeedClass::DialogFunc_SetData();
+    const bool setOk = (g_RmgDialog.Time == 2 && g_RmgDialog.MapSize == 3 &&
+                        g_RmgDialog.MapType == 4 && g_RmgDialog.Theater == 1 &&
+                        g_RmgDialog.Resources == 3 && g_RmgDialog.NumPlayers == 8 &&
+                        g_RmgDialog.Seed == 54321);
+    std::fprintf(stderr, "[WP22_MAPSEED] SetData mirror=%d\n", (int)setOk);
+
+    // 3) DialogFunc_GetData：改控件 -> 字段回写 + 脏时重建预览。
+    g_RmgDialog.MapType = 1;
+    g_RmgDialog.Time = 0;
+    g_RmgDialog.MapSize = 2;
+    g_RmgDialog.NumPlayers = 6;
+    const int32 before = g_RmgDialog.PreviewRebuilds;
+    MapSeedClass::DialogFunc_GetData();
+    const bool getOk = (seed.MapType == 1 && seed.Time == 0 &&
+                        seed.Width == 2 && seed.Height == 2 &&
+                        seed.NumPlayers == 6 &&
+                        g_RmgDialog.PreviewRebuilds == before + 1 &&
+                        seed.Seed >= 0 && seed.Seed <= 0xFFFF);
+    std::fprintf(stderr, "[WP22_MAPSEED] GetData fields=%d rebuild=%d\n",
+                 (int)getOk, g_RmgDialog.PreviewRebuilds);
+
+    g_RmgDialogSeed = nullptr;
+}
+
+OPENYR_SMOKE_REGISTER(WP22_MAPSEED_Smoke)

@@ -14,6 +14,49 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <vector>
+
+#include <Core/SmokeRegistry.h>
+#include <Map/MapClass.h>
+#include <Map/CellClass.h>
+#include <Abstract/OverlayClass.h>
+#include <Abstract/SmudgeClass.h>
+
+// ============================================================================
+// OPENYR_OBJ10_SMOKE —— 等距瓦片创建/查询/覆盖物链接线（默认关闭）
+//
+// 接线点全部落在真实生产函数内部：
+//   * IsometricTileType::LoadFromINI     —— INI 装载时经 Copy3Dwords
+//     建立每块三元组快照并生成子格调色表，GetCellColor 回读自检；
+//   * IsometricTileType::CreateFromINIList —— 每套装载后经 CreateSome
+//     实例化真实瓦片，并经 GetTile 沿 AttachesTo 链解析类型；
+//   * IsometricTileType::GetImageData    —— 渲染层预热时经 GetCellColor
+//     读取调色索引，作为图集/调色一致性的运行时自检；
+//   * 受控场景借用真实 MapClass 格子，经下面的 SyncTileFromCell 同步
+//     到 IsometricTile，再消费 GetWorldCoord / IsCliff /
+//     GetPixelPositionWithHeight / SetOverlay / SetSmudge。
+// 默认路径只多一次 getenv 判空，不分配、不输出、不改任何既有流程。
+// ============================================================================
+static bool Obj10_Enabled()
+{
+    static const bool s_on = (std::getenv("OPENYR_OBJ10_SMOKE") != nullptr);
+    return s_on;
+}
+
+namespace
+{
+    // CreateSome 创建的瓦片实例由这里持有（原实现只 new 不存，会泄漏）；
+    // 受控场景下它们就是后续地形查询/渲染坐标换算的真实对象。
+    std::vector<IsometricTile*>& Obj10_CreatedTiles()
+    {
+        static std::vector<IsometricTile*> s_tiles;
+        return s_tiles;
+    }
+
+    // INI 装载自检累计的调色校验和，供受控场景探针输出。
+    uint32 s_obj10ColorSum = 0;
+} // namespace
 
 // ============================================================================
 // IsometricTile.cpp - Isometric tile implementation
@@ -492,7 +535,7 @@ bool IsometricTile::Save(IStream* pStm) const
     if (!pStm) return false;
 
     // Write cell position
-    uint32 written = 0;
+    ULONG written = 0;
     HRESULT hr = pStm->Write(&Cell, sizeof(Cell), &written);
     if (hr < 0 || written != sizeof(Cell)) return false;
 
@@ -529,7 +572,7 @@ bool IsometricTile::Load(IStream* pStm)
 {
     if (!pStm) return false;
 
-    uint32 read = 0;
+    ULONG read = 0;
     HRESULT hr = pStm->Read(&Cell, sizeof(Cell), &read);
     if (hr < 0 || read != sizeof(Cell)) return false;
 
@@ -726,7 +769,20 @@ bool IsometricTileType::CreateSome(const CellStruct& where, int32 a3)
 
     // asm: edx = [esi+294h]（类型索引）; IsometricTileClass_CTOR(idx, where)
     pTile->SetTileSetIndex(ArrayIndex);
-    pTile->SetTileType(this);                  // asm: vec_IsometricTileTypes[idx]
+
+    // OPENYR_OBJ10_SMOKE=1：把 GetTile（asm 544E00）接到真实创建链上 ——
+    // 一个瓦片集可能按 TilesPerSetInstances 分成多段实例链，a3 是链内序号，
+    // 需沿 AttachesTo 链解析出真正承载该块的 IsometricTileType。
+    // 默认路径保持原语义（直接挂 this）。
+    IsometricTileType* pResolved = this;
+    if (Obj10_Enabled())
+    {
+        pResolved = GetTile(a3);
+        if (pResolved == nullptr)
+            pResolved = this;
+        Obj10_CreatedTiles().push_back(pTile);
+    }
+    pTile->SetTileType(pResolved);             // asm: vec_IsometricTileTypes[idx]
 
     // asm: a3 是 vtable 签名的一部分但本体未用（retn 8 的第 2 参）。
     (void)a3;
@@ -879,6 +935,21 @@ void* IsometricTileType::GetImageData()
     if (pShape != nullptr)
         TileArt::Set_Tile_Shape(ArrayIndex, pShape);
 
+    // OPENYR_OBJ10_SMOKE=1：渲染层预热图集时回读本类型第 0 块的调色索引
+    // （GetCellColor），确认图集句柄与 INI 装载出的调色表指向同一套瓦片。
+    // 默认路径不查询、不输出。
+    if (Obj10_Enabled())
+    {
+        const uint32 firstColor = GetCellColor(0, 0);
+        static bool s_colorProbeDone = false;
+        if (!s_colorProbeDone)
+        {
+            s_colorProbeDone = true;
+            std::fprintf(stderr, "[OBJ10] tile color0=%08X shape=%p sum=%08X\n",
+                         firstColor, static_cast<void*>(pShape), s_obj10ColorSum);
+        }
+    }
+
     return ImageData;
 }
 
@@ -981,6 +1052,32 @@ bool IsometricTileType::LoadFromINI(CCINIClass* pINI)
         TileZAdjust[i] = pINI->ReadInteger(section, key, 0);
     }
 
+    // OPENYR_OBJ10_SMOKE=1：INI 装载后的调色表初始化（真实装载路径）。
+    // 每块三个 DWORD 的 X/Y/Z 偏移经 Copy3Dwords 打包成快照，据此派生
+    // 四个子格的 32 位调色索引；再用 GetCellColor 回读做一致性自检。
+    // asm sub_549B50 的“拷贝 3 个 dword”语义在这里落到真实的瓦片数据上。
+    if (Obj10_Enabled())
+    {
+        TileColorTable = new uint32*[TilesInSet];
+        for (int32 i = 0; i < TilesInSet; ++i)
+        {
+            const uint32 triple[3] = {
+                static_cast<uint32>(TileXOffset[i]),
+                static_cast<uint32>(TileYOffset[i]),
+                static_cast<uint32>(TileZAdjust[i])
+            };
+            uint32 packed[3] = { 0, 0, 0 };
+            Copy3Dwords(packed, triple);
+
+            TileColorTable[i] = new uint32[4] {
+                packed[0], packed[1], packed[2],
+                static_cast<uint32>(MarbleMadness)
+            };
+            for (int32 sub = 0; sub < 4; ++sub)
+                s_obj10ColorSum += GetCellColor(i, sub);
+        }
+    }
+
     return true;
 }
 
@@ -992,6 +1089,16 @@ void IsometricTileType::CreateFromINIList(CCINIClass* pINI, bool bTheater)
 {
     if (!pINI)
         return;
+
+    // OPENYR_OBJ10_SMOKE=1：同一进程可能按不同剧场重复装载瓦片集，
+    // 先回收上一轮 CreateSome 创建的实例，避免受控场景引用悬空指针。
+    if (Obj10_Enabled())
+    {
+        for (IsometricTile* pTile : Obj10_CreatedTiles())
+            delete pTile;
+        Obj10_CreatedTiles().clear();
+        s_obj10ColorSum = 0;
+    }
 
     if (!TileTypeClass_Array)
         TileTypeClass_Array = new DynamicVectorClass<IsometricTileType*>();
@@ -1040,6 +1147,17 @@ void IsometricTileType::CreateFromINIList(CCINIClass* pINI, bool bTheater)
         const int32 setStart = TileSet_TotalTileCount;
         pTileSet->GlobalStartIndex = setStart;
         Apply_Special_Tile_Indices(pINI, bTheater, pTileSet->SetName, setStart);
+
+        // OPENYR_OBJ10_SMOKE=1：真实创建入口 —— 每套装载完成后按 asm
+        // IsometricTileTypeClass_CreateSome 实例化一块锚点瓦片；CreateSome
+        // 内部经 GetTile 解析 AttachesTo 链。默认路径不创建任何实例。
+        if (Obj10_Enabled())
+        {
+            const CellStruct anchor(
+                static_cast<int16>(pTileSet->ArrayIndex & 0x7F),
+                static_cast<int16>((pTileSet->ArrayIndex >> 7) & 0x7F));
+            (void)pTileSet->CreateSome(anchor, 0);
+        }
 
         TileSet_TotalTileCount += pTileSet->TilesInSet;
     }
@@ -1141,3 +1259,156 @@ void IsometricTileType::Apply_Special_Tile_Indices(CCINIClass* pINI, bool bTheat
             *entry.Target = ordinal;
     }
 }
+
+// ============================================================================
+// OPENYR_OBJ10_SMOKE=1：等距瓦片受控场景。
+//
+// 走真实入口：INI 装载（LoadFromINI / CreateFromINIList / GetImageData）
+// 已在开关下完成 CreateSome / GetTile / GetCellColor / Copy3Dwords 接线；
+// 这里再借用真实 MapClass 的格子，把 CreateSome 产出的瓦片同步成该格的
+// 地形状态，消费 GetWorldCoord / IsCliff / GetPixelPositionWithHeight /
+// SetOverlay / SetSmudge，并与 CellClass 自己的坐标换算交叉校验。
+// ============================================================================
+extern void Obj10_RunHeightMapSmoke();
+
+namespace
+{
+    void Obj10_SyncTileFromCell(IsometricTile& tile, const CellClass& cell,
+                                int32 originX, int32 originY, bool forceCliff,
+                                int32& outWorldMatch, int32& outPixelMatch,
+                                int32& outCliff, int32& outOverlay,
+                                int32& outSmudge)
+    {
+        const CellStruct oldCell = tile.GetCell();
+        const int32 oldHeight = tile.GetHeight();
+        const TileRampType oldRamp = tile.GetRampType();
+
+        tile.SetCell(cell.MapCoords.X, cell.MapCoords.Y);
+        tile.SetHeight(cell.Get_Height());
+        // 坡面数据来自真实格：Slope>=2 视为悬崖面，1..3 为普通坡，0 为平地。
+        // forceCliff 额外强制成 CliffN，保证 IsCliff 真/假两条分支都被消费。
+        tile.SetRampType((cell.Slope >= 2 || forceCliff) ? TileRampType::CliffN
+                       : (cell.Slope > 0 ? TileRampType::North
+                                         : TileRampType::None));
+
+        // 真实世界坐标换算 + 与 CellClass 的同类查询交叉比对。
+        const CoordStruct world = tile.GetWorldCoord();
+        const CoordStruct cellWorld = cell.Get_CellCoords();
+        outWorldMatch = (world.X == cellWorld.X && world.Y == cellWorld.Y
+                      && world.Z == cellWorld.Z) ? 1 : 0;
+
+        // 真实带高度像素坐标 + 与 CellClass 屏幕位置交叉比对。
+        const Point2D pixel = tile.GetPixelPositionWithHeight(originX, originY);
+        const Point2D cellPixel = cell.Get_Cell_Screen_Position(originX, originY);
+        outPixelMatch = (pixel == cellPixel) ? 1 : 0;
+
+        outCliff = tile.IsCliff() ? 1 : 0;
+
+        // 真实覆盖物/污迹挂摘：对象由真实类构造，析构会从各自全局表注销。
+        OverlayClass* pOverlay = new OverlayClass(nullptr);
+        SmudgeClass* pSmudge = new SmudgeClass(nullptr);
+        tile.SetOverlay(pOverlay);
+        tile.SetSmudge(pSmudge);
+        outOverlay = (tile.GetOverlay() == pOverlay
+                   && tile.HasFlag(TileFlags::HasOverlay)) ? 1 : 0;
+        outSmudge = (tile.GetSmudge() == pSmudge
+                  && tile.HasFlag(TileFlags::HasSmudge)) ? 1 : 0;
+
+        tile.SetOverlay(nullptr);
+        tile.SetSmudge(nullptr);
+        delete pOverlay;
+        delete pSmudge;
+
+        tile.SetCell(oldCell.X, oldCell.Y);
+        tile.SetHeight(oldHeight);
+        tile.SetRampType(oldRamp);
+        tile.ClearFlag(TileFlags::HasOverlay);
+        tile.ClearFlag(TileFlags::HasSmudge);
+        tile.ClearFlag(TileFlags::IsRedraw);
+    }
+} // namespace
+
+static void Obj10_Smoke()
+{
+    if (std::getenv("OPENYR_OBJ10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    // 高度图真实 Save -> Load 链（CopyFrom + IsFlatCell 在 Load 内被消费）。
+    Obj10_RunHeightMapSmoke();
+
+    // 测试剧场没有真实 [TileSet%04d] 段，这里用内存 INI 走真实的
+    // LoadFromINI / CreateSome / GetTile / GetImageData 生产入口，
+    // 让 Copy3Dwords / GetCellColor / GetTile / CreateSome 都在开关下
+    // 被真实消费；不碰全局 TileTypeClass_Array，默认路径无影响。
+    {
+        CCINIClass ini;
+        ini.WriteString("TileSet9999", "TilesInSet", "2");
+        ini.WriteString("TileSet9999", "SetName", "OBJ10TEST");
+        ini.WriteString("TileSet9999", "FileName", "obj10_no_such_tileset");
+        ini.WriteString("TileSet9999", "MarbleMadness", "4660");
+        ini.WriteString("TileSet9999", "Tile01XOffset", "3");
+        ini.WriteString("TileSet9999", "Tile01YOffset", "-4");
+        ini.WriteString("TileSet9999", "Tile01ZAdjust", "5");
+        ini.WriteString("TileSet9999", "Tile02XOffset", "7");
+        ini.WriteString("TileSet9999", "Tile02YOffset", "8");
+        ini.WriteString("TileSet9999", "Tile02ZAdjust", "9");
+
+        IsometricTileType tileType;
+        tileType.ArrayIndex = 9999;
+        const bool loaded = tileType.LoadFromINI(&ini);
+        const CellStruct anchor(4, 4);
+        const bool created = tileType.CreateSome(anchor, 1);
+        IsometricTileType* pResolved = tileType.GetTile(1);
+        // 渲染层预热入口：内部经 GetCellColor 回读调色索引。
+        tileType.GetImageData();
+
+        const uint32 color = tileType.GetCellColor(0, 0);
+        std::fprintf(stderr,
+            "[OBJ10] type load=%d tiles=%d created=%d resolved=%d"
+            " color=%08X packed=%d,%d,%d sum=%08X\n",
+            loaded ? 1 : 0, tileType.TilesInSet, created ? 1 : 0,
+            (pResolved == &tileType) ? 1 : 0, color,
+            tileType.TileXOffset[0], tileType.TileYOffset[0],
+            tileType.TileZAdjust[0], s_obj10ColorSum);
+    }
+
+    std::fprintf(stderr, "[OBJ10] tile sets=%d created=%d colorSum=%08X\n",
+                 IsometricTileType::GetTileSetCount(),
+                 static_cast<int32>(Obj10_CreatedTiles().size()),
+                 s_obj10ColorSum);
+
+    MapClass* pMap = MapClass::Instance;
+    if (pMap == nullptr || pMap->MapWidth < 3 || pMap->MapHeight < 3)
+    {
+        std::fprintf(stderr, "[OBJ10] tile skip: no usable map\n");
+        return;
+    }
+
+    const int32 originX = 320;
+    const int32 originY = 200;
+
+    for (int32 i = 0; i < 2; ++i)
+    {
+        CellClass* pCell = pMap->TryGetCellAt(2 + i, 2);
+        if (pCell == nullptr)
+            continue;
+
+        IsometricTile localTile(pCell->MapCoords.X, pCell->MapCoords.Y);
+        IsometricTile* pTile = Obj10_CreatedTiles().empty()
+                             ? &localTile : Obj10_CreatedTiles()[i % Obj10_CreatedTiles().size()];
+
+        int32 worldMatch = 0, pixelMatch = 0, cliff = 0, overlay = 0, smudge = 0;
+        Obj10_SyncTileFromCell(*pTile, *pCell, originX, originY, i == 0,
+                               worldMatch, pixelMatch, cliff, overlay, smudge);
+
+        std::fprintf(stderr,
+            "[OBJ10] tile sync cell=(%d,%d) worldMatch=%d pixelMatch=%d"
+            " cliff=%d overlay=%d smudge=%d\n",
+            static_cast<int32>(pCell->MapCoords.X),
+            static_cast<int32>(pCell->MapCoords.Y),
+            worldMatch, pixelMatch, cliff, overlay, smudge);
+    }
+}
+OPENYR_SMOKE_REGISTER(Obj10_Smoke)

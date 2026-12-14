@@ -26,6 +26,8 @@ class TerrainClass;
 class TagClass;
 class IStream;
 class CRCEngine;
+class Surface;
+class ConvertClass;
 
 // Cell flags bitfield
 enum class CellFlags : uint32 {
@@ -818,6 +820,18 @@ public:
     // Rendering
     void Draw_It(int32 originX, int32 originY) const;
 
+    // asm: void __thiscall CellClass_Draw_Overlay(CellClass *this,
+    //          Point2D *pos, dwLTRB *OtherSurface, int frameIdx)
+    //
+    //  把本格覆盖物（墙 / 矿脉 / 桥 / 一般 overlay）的 SHP 帧贴到目标面。
+    //  asm 先取 OverlayTypeClass[+0x44]，0xA7 / 0xB2 两档直接跳过；再由
+    //  sub_480110 求出净绘制偏移（本树的 Get_Overlay_Draw_Offset），叠加
+    //  格心像素后以 CC_Draw_Shape(flags=4E00h) 落笔，最后把 Frame / 视口
+    //  矩形缓存回格子。本工程没有那套全局缓存字段，改为按传入帧号直接绘制。
+    //  返回是否真的发起了一次绘制（供门控 smoke 观测；不改变画面基线）。
+    bool DrawOverlay(Surface* pSurface, ConvertClass* pConvert,
+                     const Point2D& cellPixel, int32 frameIdx = -1) const;
+
     // Shroud management
     void Set_Shrouded(bool shrouded);
     void Unshroud();
@@ -1180,8 +1194,10 @@ inline bool CellClass::IsOccupied() const {
     //   FirstObject 链上有任何对象就算占住（步兵可以叠放，所以链长不限于 1）。
     //   本树此前只查 Occupier 槽，于是"站着一个兵/一辆车"的格子仍然报空闲，
     //   建筑可以压到单位身上、出厂口会把产品叠进已有单位。
+    //   Occupier 槽经 Get_Occupier_Count() 读取：这是原版 CellClass 的占据计数
+    //   入口（建筑多格占用也只登记这一槽），判据与直接判指针完全一致。
     return FirstObject != nullptr
-        || Occupier != nullptr
+        || Get_Occupier_Count() > 0
         || HasAltFlag(AltCellFlags::ContainsBuilding);
 }
 

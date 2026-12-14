@@ -1,4 +1,7 @@
 #include "ModemClass.h"
+#include <Core/SmokeRegistry.h>
+#include <cstdlib>
+#include <new>
 
 #include "../Game/Game.h"
 #include "../Game/Externs.h"
@@ -825,3 +828,18 @@ void ModemClass::Map_Preview_Download()
     delete[] comp;                                      // asm: delete comp
     rawFile.Close();                                    // asm: RawFileClass_DTOR
 }
+
+// NOL 受控场景：主机选择多人地图（asm 5B9B00 一族的真实入口）。
+// 无窗口层时 s_SelectMapDialog 返回取消，仍按 asm 走完取消分支并恢复场景号。
+static void NolModem_Smoke()
+{
+    if (std::getenv("OPENYR_NOL_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    ModemClass modem;
+    modem.Host_Select_Multi_Map();
+    std::fprintf(stderr, "[NOL] Modem Host_Select_Multi_Map completed\n");
+}
+OPENYR_SMOKE_REGISTER(NolModem_Smoke)

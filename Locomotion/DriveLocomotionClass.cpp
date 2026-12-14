@@ -3,6 +3,8 @@
 #include <cstdlib>
 #include <unordered_map>
 
+#include "../Game/Game.h"
+
 #include <cmath>
 #include <cstdlib>
 
@@ -63,6 +65,30 @@ int32 AllocPathUnitId()
 // 两次路径求解之间的最小间隔（帧）。追击/阻挡重算都受它约束，
 // 保证"30 帧内换路"的同时不会每帧跑一次 A*。
 constexpr int32 kPathRepathCooldownFrames = 6;
+
+// asm: sub_4B0F20 的速度累加器 `[ebp+4Ch]`：`+= FootClass_GetCurrentSpeed()`，
+//   跨格门限 7，位移用 `sub_75F540(..., acc * dbl_7E7FA8)`，
+//   dbl_7E7FA8 = 1/7，一格 = 256 lepton。
+//   所以 1 个 GetCurrentSpeed 单位 = 256/7 lepton，而不是 1 lepton。
+constexpr int32 kSpeedUnitsPerCell = 7;
+constexpr int32 kLeptonPerCell     = 256;
+
+int32 DriveSpeedUnitsToLepton(int32 units)
+{
+    if (units <= 0) {
+        units = 1;
+    }
+    return (units * kLeptonPerCell) / kSpeedUnitsPerCell;
+}
+
+// OPENYR_LOCO_DBG：逐帧位移探针。只跟踪最先出现的若干辆在驾驶的车，
+//   避免每帧为全部载具打印；环境变量不设置时一次 getenv、零输出。
+bool LocoDbgEnabled()
+{
+    static const bool enabled = std::getenv("OPENYR_LOCO_DBG") != nullptr;
+    return enabled;
+}
+
 
 // 对象是否已挂在本格的地面链上。
 bool OnGroundChain(CellClass* pCell, ObjectClass* pObj)
@@ -692,6 +718,8 @@ bool DriveLocomotionClass::Is_Moving_Now()
 
 bool DriveLocomotionClass::Process()
 {
+    const CoordStruct before = CurrentCoord;
+
     // 每帧先把占用登记对齐到当前坐标所在格：
     //   * 停着的车也要保住自己那一格（步兵不能开进来）；
     //   * 被外力挪格（卸载落位 / 传送 / Force_Track）后，下一帧就能自愈，
@@ -699,6 +727,27 @@ bool DriveLocomotionClass::Process()
     SyncCellOccupation();
 
     UpdateDrive();
+
+    if (LocoDbgEnabled()) {
+        // 默认只在 f=1000..1200 的窗口逐帧打印：这段正好覆盖 AI 装甲部队
+        // 出发后 1080 帧的 [ATK] 采样点，又能把输出量控制在可判读范围。
+        const int32 frame = Game::GetCurrentFrame();
+        if (frame >= 1000 && frame <= 1200 && Owner != nullptr) {
+            const int32 dx = CurrentCoord.X - before.X;
+            const int32 dy = CurrentCoord.Y - before.Y;
+            const double step = std::sqrt(static_cast<double>(dx) * dx
+                                        + static_cast<double>(dy) * dy);
+            std::fprintf(stderr,
+                "[LOCO] f=%d this=%p drv=%d rot=%d spd=%d pct=%.3f mv=%.3f "
+                "acc=%d pos=(%d,%d) wp=(%d,%d) dst=(%d,%d) d=(%d,%d) step=%.2f\n",
+                frame, static_cast<const void*>(this),
+                IsDriving ? 1 : 0, IsRotating ? 1 : 0,
+                Speed, static_cast<double>(SpeedPercentage), MovementSpeed,
+                SpeedAccum, CurrentCoord.X, CurrentCoord.Y,
+                Destination.X, Destination.Y, Dest.X, Dest.Y, dx, dy, step);
+        }
+    }
+
     return IsDriving || IsRotating || IsRocking;
 }
 
@@ -755,11 +804,17 @@ void DriveLocomotionClass::UpdateDrive()
     UpdateSlopeSpeed();
 
     // --- 到达减速曲线 ---
-    float targetSpeed = static_cast<float>(Speed) * SpeedPercentage
+    // asm: GetCurrentSpeed 的单位是 1/7 格，不是 lepton（见文件头的
+    //   sub_4B0F20 常量取证）。旧实现拿 LocomotionClass::Speed 的硬编码
+    //   默认值 128 当 lepton/帧，和规则里的 Speed 完全脱钩。
+    const int32 ownerUnits = (Owner != nullptr) ? Owner->GetCurrentSpeed() : 0;
+    const int32 baseSpeed  = DriveSpeedUnitsToLepton(ownerUnits);
+
+    float targetSpeed = static_cast<float>(baseSpeed) * SpeedPercentage
         * static_cast<float>(MovementSpeed);
 
     int32 distToDest = CurrentCoord.DistanceFrom(Destination);
-    const int32 decelDist = (Speed > 0) ? Speed * 4 : 256;
+    const int32 decelDist = baseSpeed * 4;
     if (distToDest < decelDist) {
         float factor = static_cast<float>(distToDest) / static_cast<float>(decelDist);
         targetSpeed *= (0.4f + 0.6f * factor);
@@ -967,8 +1022,10 @@ void DriveLocomotionClass::ApplyTerrainSpeed()
 void DriveLocomotionClass::UpdatePosition()
 {
     if (IsDriving && !IsRotating) {
+        const int32 ownerUnits = (Owner != nullptr) ? Owner->GetCurrentSpeed() : 0;
+        const int32 baseSpeed  = DriveSpeedUnitsToLepton(ownerUnits);
         int32 effectiveSpeed = static_cast<int32>(
-            static_cast<float>(Speed) * SpeedPercentage * MovementSpeed);
+            static_cast<float>(baseSpeed) * SpeedPercentage * MovementSpeed);
 
         CurrentCoord = VectorMath::MoveTowards(CurrentCoord, Destination, effectiveSpeed);
 

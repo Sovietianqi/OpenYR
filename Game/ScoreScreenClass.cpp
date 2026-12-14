@@ -764,9 +764,9 @@ int32 ScoreScreenClass::ScoreScreenDlgProc(void* hDlg, uint32 uMsg,
         // asm: 先倒出 (rect1.left, rect1.top, rect2.right - rect1.left,
         //      rect2.bottom - rect1.top) 四元组；随后 sub_72AA10(&r, -4, -8)
         //      按 x+=dx / y+=dy / w-=2dx / h-=2dy 把矩形外扩。
-        Rectangle pane(rcFirst[0], rcFirst[1],
-                       rcSecond[2] - rcFirst[0],
-                       rcSecond[3] - rcFirst[1]);
+        struct Rectangle pane(rcFirst[0], rcFirst[1],
+                              rcSecond[2] - rcFirst[0],
+                              rcSecond[3] - rcFirst[1]);
         pane.X      -= 4;
         pane.Y      -= 8;
         pane.Width  += 8;

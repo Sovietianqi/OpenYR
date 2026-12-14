@@ -119,3 +119,9 @@ public:
     // +0x24 被控节点链（堆节点指针）。
     DynamicVectorClass<ControlNodeClass*> ControlNodes;
 };
+
+// OPENYR_MIND_SMOKE=1 时构造受控场景，走真实的
+//   EnsureCaptureManager → BulletClass::Apply_Warhead_Special → CaptureUnit →
+//   Can_Fire 门 → OwnerIsDead/Update 恢复 路径，并向 stderr 输出可断言的探针。
+// 默认路径不调用、不产生任何对象与输出。
+void RunMindControlSmokeScenario();

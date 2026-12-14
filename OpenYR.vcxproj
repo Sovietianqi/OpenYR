@@ -1,0 +1,701 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{C4E8A1F2-5D6B-4A3C-8E7F-1B2D3C4E5F60}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>OpenYR</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup>
+    <OutDir>$(SolutionDir)bin\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)obj\$(Platform)\$(Configuration)\</IntDir>
+    <TargetName>gamerecon</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>PLATFORM_WINDOWS;WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;_WINSOCK_DEPRECATED_NO_WARNINGS;_WIN32_WINNT=0x0601;NTDDI_VERSION=0x06010000;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/Zc:__cplusplus /permissive- /utf-8 /wd4068 /wd4244 /wd4305 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>false</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>winmm.lib;ws2_32.lib;ddraw.lib;dxguid.lib;dsound.lib;user32.lib;gdi32.lib;kernel32.lib;advapi32.lib;shell32.lib;comctl32.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="AI/AI11Smoke.cpp" />
+    <ClCompile Include="AI/AITeamClass.cpp" />
+    <ClCompile Include="AI/AITeamTypeClass.cpp" />
+    <ClCompile Include="AI/AITriggerClass.cpp" />
+    <ClCompile Include="AI/AITriggerTypeClass.cpp" />
+    <ClCompile Include="AI/Script14Smoke.cpp" />
+    <ClCompile Include="AI/ScriptClass.cpp" />
+    <ClCompile Include="AI/ScriptTypeClass.cpp" />
+    <ClCompile Include="AI/TActionClass.cpp" />
+    <ClCompile Include="AI/TEventClass.cpp" />
+    <ClCompile Include="AI/TagClass.cpp" />
+    <ClCompile Include="AI/TagTypeClass.cpp" />
+    <ClCompile Include="AI/TaskForceClass.cpp" />
+    <ClCompile Include="AI/TaskForceTypeClass.cpp" />
+    <ClCompile Include="AI/TeamClass.cpp" />
+    <ClCompile Include="AI/TeamTypeClass.cpp" />
+    <ClCompile Include="AI/TriggerClass.cpp" />
+    <ClCompile Include="AI/TriggerTypeClass.cpp" />
+    <ClCompile Include="AI/WP23AIWarheadSmoke.cpp" />
+    <ClCompile Include="Abstract/AbstractClass.cpp" />
+    <ClCompile Include="Abstract/AbstractTypeClass.cpp" />
+    <ClCompile Include="Abstract/Air14Smoke.cpp" />
+    <ClCompile Include="Abstract/AircraftClass.cpp" />
+    <ClCompile Include="Abstract/AircraftTypeClass.cpp" />
+    <ClCompile Include="Abstract/BuildingClass.cpp" />
+    <ClCompile Include="Abstract/BuildingLightClass.cpp" />
+    <ClCompile Include="Abstract/BuildingTypeClass.cpp" />
+    <ClCompile Include="Abstract/FootClass.cpp" />
+    <ClCompile Include="Abstract/InfantryClass.cpp" />
+    <ClCompile Include="Abstract/InfantryTypeClass.cpp" />
+    <ClCompile Include="Abstract/MissionClass.cpp" />
+    <ClCompile Include="Abstract/ObjectClass.cpp" />
+    <ClCompile Include="Abstract/ObjectTypeClass.cpp" />
+    <ClCompile Include="Abstract/OverlayClass.cpp" />
+    <ClCompile Include="Abstract/OverlayTypeClass.cpp" />
+    <ClCompile Include="Abstract/RadioClass.cpp" />
+    <ClCompile Include="Abstract/SmudgeClass.cpp" />
+    <ClCompile Include="Abstract/SmudgeTypeClass.cpp" />
+    <ClCompile Include="Abstract/Struct43C.cpp" />
+    <ClCompile Include="Abstract/TechnoClass.cpp" />
+    <ClCompile Include="Abstract/TechnoTypeClass.cpp" />
+    <ClCompile Include="Abstract/TerrainClass.cpp" />
+    <ClCompile Include="Abstract/TerrainTypeClass.cpp" />
+    <ClCompile Include="Abstract/UnitClass.cpp" />
+    <ClCompile Include="Abstract/UnitTypeClass.cpp" />
+    <ClCompile Include="Abstract/VoxelAnimClass.cpp" />
+    <ClCompile Include="Abstract/VoxelAnimTypeClass.cpp" />
+    <ClCompile Include="Abstract/WP21BlankSmoke.cpp" />
+    <ClCompile Include="Abstract/WP25BuildingSmoke.cpp" />
+    <ClCompile Include="Animations/AnimClass.cpp" />
+    <ClCompile Include="Animations/AnimTypeClass.cpp" />
+    <ClCompile Include="Audio/Au11Smoke.cpp" />
+    <ClCompile Include="Audio/AudFile.cpp" />
+    <ClCompile Include="Audio/Audio.cpp" />
+    <ClCompile Include="Audio/Audio16Smoke.cpp" />
+    <ClCompile Include="Audio/AudioEngineExtras.cpp" />
+    <ClCompile Include="Audio/AudioMixer.cpp" />
+    <ClCompile Include="Audio/AudioOutput.cpp" />
+    <ClCompile Include="Audio/AudioSampleBank.cpp" />
+    <ClCompile Include="Audio/SampleQuery.cpp" />
+    <ClCompile Include="Audio/Theme17Smoke.cpp" />
+    <ClCompile Include="Audio/ThemeClass.cpp" />
+    <ClCompile Include="Audio/VocClass.cpp" />
+    <ClCompile Include="Audio/VoxClass.cpp" />
+    <ClCompile Include="COM/CStreamClass.cpp" />
+    <ClCompile Include="COM/TClassFactory.cpp" />
+    <ClCompile Include="Combat/BombClass.cpp" />
+    <ClCompile Include="Combat/Bullet13Smoke.cpp" />
+    <ClCompile Include="Combat/BulletClass.cpp" />
+    <ClCompile Include="Combat/BulletTypeClass.cpp" />
+    <ClCompile Include="Combat/CaptureManagerClass.cpp" />
+    <ClCompile Include="Combat/DamageArea.cpp" />
+    <ClCompile Include="Combat/DamageFormula.cpp" />
+    <ClCompile Include="Combat/GlobalFiring.cpp" />
+    <ClCompile Include="Combat/ParasiteClass.cpp" />
+    <ClCompile Include="Combat/RadBeamClass.cpp" />
+    <ClCompile Include="Combat/TurretControl.cpp" />
+    <ClCompile Include="Combat/Warhead14Smoke.cpp" />
+    <ClCompile Include="Combat/WarheadTypeClass.cpp" />
+    <ClCompile Include="Combat/WeaponTypeClass.cpp" />
+    <ClCompile Include="Combat/WeaponWaveClass.cpp" />
+    <ClCompile Include="Containers/DiscreteDistributionClass.cpp" />
+    <ClCompile Include="Containers/WP25CoreSmoke.cpp" />
+    <ClCompile Include="Core/ExceptionHandler.cpp" />
+    <ClCompile Include="Core/Memory.cpp" />
+    <ClCompile Include="Core/Random2Class.cpp" />
+    <ClCompile Include="Core/SwizzleManagerClass.cpp" />
+    <ClCompile Include="Core/TimerClass.cpp" />
+    <ClCompile Include="Core/VecOps.cpp" />
+    <ClCompile Include="FileFormats/BitText.cpp" />
+    <ClCompile Include="FileFormats/HVA.cpp" />
+    <ClCompile Include="FileFormats/LCW.cpp" />
+    <ClCompile Include="FileFormats/PCX.cpp" />
+    <ClCompile Include="FileFormats/PCXLoader.cpp" />
+    <ClCompile Include="FileFormats/SHP.cpp" />
+    <ClCompile Include="FileFormats/StringTable.cpp" />
+    <ClCompile Include="FileFormats/TMP.cpp" />
+    <ClCompile Include="FileFormats/VXL.cpp" />
+    <ClCompile Include="Game/CD.cpp" />
+    <ClCompile Include="Game/ChainDebug.cpp" />
+    <ClCompile Include="Game/CopyProtection.cpp" />
+    <ClCompile Include="Game/CountClass.cpp" />
+    <ClCompile Include="Game/EngineGlobals.cpp" />
+    <ClCompile Include="Game/EventClass.cpp" />
+    <ClCompile Include="Game/FrameTimerClass.cpp" />
+    <ClCompile Include="Game/GM11Smoke.cpp" />
+    <ClCompile Include="Game/Game.cpp" />
+    <ClCompile Include="Game/GameCompletionRecord.cpp" />
+    <ClCompile Include="Game/GameInit.cpp" />
+    <ClCompile Include="Game/GameInput.cpp" />
+    <ClCompile Include="Game/GameOptionsClass.cpp" />
+    <ClCompile Include="Game/Globals.cpp" />
+    <ClCompile Include="Game/IPB.cpp" />
+    <ClCompile Include="Game/InitHooks.cpp" />
+    <ClCompile Include="Game/InitList.cpp" />
+    <ClCompile Include="Game/LoadGame.cpp" />
+    <ClCompile Include="Game/LoadOptionsClass.cpp" />
+    <ClCompile Include="Game/LoadProgressMgr.cpp" />
+    <ClCompile Include="Game/LogicClass.cpp" />
+    <ClCompile Include="Game/MPTeams.cpp" />
+    <ClCompile Include="Game/MainLoop.cpp" />
+    <ClCompile Include="Game/PKTNodeClass.cpp" />
+    <ClCompile Include="Game/SaveGameClass.cpp" />
+    <ClCompile Include="Game/SaveHelpers.cpp" />
+    <ClCompile Include="Game/ScoreScreenClass.cpp" />
+    <ClCompile Include="Game/Shell.cpp" />
+    <ClCompile Include="Game/TutorialClass.cpp" />
+    <ClCompile Include="Game/UIHelpers.cpp" />
+    <ClCompile Include="Game/VersionClass.cpp" />
+    <ClCompile Include="Game/Veterancy.cpp" />
+    <ClCompile Include="Game/WP21BlankSmoke.cpp" />
+    <ClCompile Include="Game/WP21GameSmoke.cpp" />
+    <ClCompile Include="Game/WP22Orphan2Smoke.cpp" />
+    <ClCompile Include="Game/WP23EventSmoke.cpp" />
+    <ClCompile Include="Game/WinMain.cpp" />
+    <ClCompile Include="Graphics/GraphicMenuImageItem.cpp" />
+    <ClCompile Include="Graphics/GraphicMenuItem.cpp" />
+    <ClCompile Include="Graphics/MapSelectClass.cpp" />
+    <ClCompile Include="Helpers/AsmGameHelpers.cpp" />
+    <ClCompile Include="Helpers/AsmMath.cpp" />
+    <ClCompile Include="Helpers/AsmPalZero.cpp" />
+    <ClCompile Include="Helpers/AsmUIHelpers.cpp" />
+    <ClCompile Include="Helpers/CounterClass.cpp" />
+    <ClCompile Include="Helpers/Unicode.cpp" />
+    <ClCompile Include="Houses/BaseClass.cpp" />
+    <ClCompile Include="Houses/FactoryClass.cpp" />
+    <ClCompile Include="Houses/HitSound17Smoke.cpp" />
+    <ClCompile Include="Houses/HouseClass.cpp" />
+    <ClCompile Include="Houses/HouseTypeClass.cpp" />
+    <ClCompile Include="Houses/Houses12Smoke.cpp" />
+    <ClCompile Include="Houses/SideClass.cpp" />
+    <ClCompile Include="Houses/WP21HousesSmoke.cpp" />
+    <ClCompile Include="Houses/WP23FactorySmoke.cpp" />
+    <ClCompile Include="INI/INIClass.cpp" />
+    <ClCompile Include="INI/PKeyClass.cpp" />
+    <ClCompile Include="IO/CCFileClass.cpp" />
+    <ClCompile Include="IO/FileSystem.cpp" />
+    <ClCompile Include="IO/Io13Smoke.cpp" />
+    <ClCompile Include="IO/MixFileClass.cpp" />
+    <ClCompile Include="IO/MovieClass.cpp" />
+    <ClCompile Include="IO/Storage.cpp" />
+    <ClCompile Include="IO/WP21BlankSmoke.cpp" />
+    <ClCompile Include="Locomotion/DriveLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/DropPodLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/FlyLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/HoverLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/JumpjetLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/LocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/RocketLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/ShipLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/TeleportLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/TunnelLocomotionClass.cpp" />
+    <ClCompile Include="Locomotion/Walk13Smoke.cpp" />
+    <ClCompile Include="Locomotion/WalkLocomotionClass.cpp" />
+    <ClCompile Include="Map/CellClass.cpp" />
+    <ClCompile Include="Map/CrateClass.cpp" />
+    <ClCompile Include="Map/LightFlashClass.cpp" />
+    <ClCompile Include="Map/Map10Smoke.cpp" />
+    <ClCompile Include="Map/MapClass.cpp" />
+    <ClCompile Include="Map/MapDamageAtCell.cpp" />
+    <ClCompile Include="Map/MapOverlaySmoke.cpp" />
+    <ClCompile Include="Map/MapSeedClass.cpp" />
+    <ClCompile Include="Map/MapSelection.cpp" />
+    <ClCompile Include="Map/Pathfinding.cpp" />
+    <ClCompile Include="Map/TubeClass.cpp" />
+    <ClCompile Include="Map/WaypointPathClass.cpp" />
+    <ClCompile Include="Math/FacingStruct.cpp" />
+    <ClCompile Include="Math/FloatMath.cpp" />
+    <ClCompile Include="Math/Timer.cpp" />
+    <ClCompile Include="Math/Vector3D.cpp" />
+    <ClCompile Include="Network/ConnectionClass.cpp" />
+    <ClCompile Include="Network/GameModeClass.cpp" />
+    <ClCompile Include="Network/GameTypePrefsClass.cpp" />
+    <ClCompile Include="Network/IPXGlobalConnClass.cpp" />
+    <ClCompile Include="Network/IPXManagerClass.cpp" />
+    <ClCompile Include="Network/MPCoopClass.cpp" />
+    <ClCompile Include="Network/MPCtors.cpp" />
+    <ClCompile Include="Network/MPGameModeClass.cpp" />
+    <ClCompile Include="Network/MPModes.cpp" />
+    <ClCompile Include="Network/MPObserverTeam.cpp" />
+    <ClCompile Include="Network/ModemClass.cpp" />
+    <ClCompile Include="Network/Net13Smoke.cpp" />
+    <ClCompile Include="Network/Net16Smoke.cpp" />
+    <ClCompile Include="Network/NetConnSmoke.cpp" />
+    <ClCompile Include="Network/Networking.cpp" />
+    <ClCompile Include="Network/SessionClass.cpp" />
+    <ClCompile Include="Network/WOLProfileClass.cpp" />
+    <ClCompile Include="Network/WOnlineClass.cpp" />
+    <ClCompile Include="Networking/ModemHostClass.cpp" />
+    <ClCompile Include="Networking/MultiplaySync.cpp" />
+    <ClCompile Include="Networking/ScenarioTransfer.cpp" />
+    <ClCompile Include="Objects/BombListClass.cpp" />
+    <ClCompile Include="Objects/HeightMap.cpp" />
+    <ClCompile Include="Objects/IsometricTile.cpp" />
+    <ClCompile Include="Objects/IsometricTileGlobals.cpp" />
+    <ClCompile Include="Objects/LineTrailClass.cpp" />
+    <ClCompile Include="Objects/PassengersClass.cpp" />
+    <ClCompile Include="Particles/Particle16Smoke.cpp" />
+    <ClCompile Include="Particles/ParticleClass.cpp" />
+    <ClCompile Include="Particles/ParticleSystemClass.cpp" />
+    <ClCompile Include="Particles/ParticleSystemTypeClass.cpp" />
+    <ClCompile Include="Particles/ParticleTypeClass.cpp" />
+    <ClCompile Include="Rendering/ConvertClass.cpp" />
+    <ClCompile Include="Rendering/DDrawClass.cpp" />
+    <ClCompile Include="Rendering/DisplayClass.cpp" />
+    <ClCompile Include="Rendering/FontClass.cpp" />
+    <ClCompile Include="Rendering/GScreenClass.cpp" />
+    <ClCompile Include="Rendering/GameScreenClass.cpp" />
+    <ClCompile Include="Rendering/LaserDrawClass.cpp" />
+    <ClCompile Include="Rendering/MouseClass.cpp" />
+    <ClCompile Include="Rendering/MovieHandleClass.cpp" />
+    <ClCompile Include="Rendering/ObjectUI.cpp" />
+    <ClCompile Include="Rendering/PaletteClass.cpp" />
+    <ClCompile Include="Rendering/RadarClass.cpp" />
+    <ClCompile Include="Rendering/RadarEventClass.cpp" />
+    <ClCompile Include="Rendering/Render15Smoke.cpp" />
+    <ClCompile Include="Rendering/Render9Smoke.cpp" />
+    <ClCompile Include="Rendering/RenderSmoke.cpp" />
+    <ClCompile Include="Rendering/Rn11Smoke.cpp" />
+    <ClCompile Include="Rendering/ScreenOutput.cpp" />
+    <ClCompile Include="Rendering/SidebarClass.cpp" />
+    <ClCompile Include="Rendering/Surface.cpp" />
+    <ClCompile Include="Rendering/TabSound19Smoke.cpp" />
+    <ClCompile Include="Rendering/TacticalClass.cpp" />
+    <ClCompile Include="Rendering/TileArt.cpp" />
+    <ClCompile Include="Rendering/UnitArt.cpp" />
+    <ClCompile Include="Rendering/VoxelRaster.cpp" />
+    <ClCompile Include="Rendering/WP24RenderSmoke.cpp" />
+    <ClCompile Include="Rendering/WP25RenderSmoke.cpp" />
+    <ClCompile Include="Rendering/WWMouseClass.cpp" />
+    <ClCompile Include="Rules/Rules15Smoke.cpp" />
+    <ClCompile Include="Rules/RulesClass.cpp" />
+    <ClCompile Include="Rules/WP22VectorsSmoke.cpp" />
+    <ClCompile Include="SW/ActionClass.cpp" />
+    <ClCompile Include="SW/AirstrikeClass.cpp" />
+    <ClCompile Include="SW/Chrono15Smoke.cpp" />
+    <ClCompile Include="SW/ElectricBoltClass.cpp" />
+    <ClCompile Include="SW/FireSound18Smoke.cpp" />
+    <ClCompile Include="SW/IonBlastClass.cpp" />
+    <ClCompile Include="SW/LightningStormClass.cpp" />
+    <ClCompile Include="SW/Nuke15Smoke.cpp" />
+    <ClCompile Include="SW/SpecialSound18Smoke.cpp" />
+    <ClCompile Include="SW/Super13Smoke.cpp" />
+    <ClCompile Include="SW/Super14Smoke.cpp" />
+    <ClCompile Include="SW/SuperClass.cpp" />
+    <ClCompile Include="SW/SuperWeaponTypeClass.cpp" />
+    <ClCompile Include="SW/Sw10Smoke.cpp" />
+    <ClCompile Include="SW/Sw12Smoke.cpp" />
+    <ClCompile Include="SW/SwSound17Smoke.cpp" />
+    <ClCompile Include="Scenario/CampaignClass.cpp" />
+    <ClCompile Include="Scenario/CoopCampaignClass.cpp" />
+    <ClCompile Include="Scenario/Sc13Smoke.cpp" />
+    <ClCompile Include="Scenario/ScenarioClass.cpp" />
+    <ClCompile Include="Scenario/WDTCampaignStats.cpp" />
+    <ClCompile Include="Special/Alpha9Smoke.cpp" />
+    <ClCompile Include="Special/AlphaShapeClass.cpp" />
+    <ClCompile Include="Special/DiskLaserClass.cpp" />
+    <ClCompile Include="Special/EMPulseClass.cpp" />
+    <ClCompile Include="Special/LightSourceClass.cpp" />
+    <ClCompile Include="Special/PixelFXClass.cpp" />
+    <ClCompile Include="Special/RadSiteClass.cpp" />
+    <ClCompile Include="Special/SP11Smoke.cpp" />
+    <ClCompile Include="Special/SlaveManagerClass.cpp" />
+    <ClCompile Include="Special/SpawnManagerClass.cpp" />
+    <ClCompile Include="Special/SpecialEffects.cpp" />
+    <ClCompile Include="Special/TemporalClass.cpp" />
+    <ClCompile Include="Special/TiberiumClass.cpp" />
+    <ClCompile Include="Special/VeinholeMonsterClass.cpp" />
+    <ClCompile Include="Special/WaveClass.cpp" />
+    <ClCompile Include="Terrain/CellTypeClass.cpp" />
+    <ClCompile Include="UI/DropshipLoadoutClass.cpp" />
+    <ClCompile Include="UI/Gadget.cpp" />
+    <ClCompile Include="UI/HotkeyCommands.cpp" />
+    <ClCompile Include="UI/INIViewState.cpp" />
+    <ClCompile Include="UI/KeyboardClass.cpp" />
+    <ClCompile Include="UI/MessageBox.cpp" />
+    <ClCompile Include="UI/MonoScreenClass.cpp" />
+    <ClCompile Include="UI/ProgressBar.cpp" />
+    <ClCompile Include="UI/ShapeButtonClass.cpp" />
+    <ClCompile Include="UI/Slider.cpp" />
+    <ClCompile Include="UI/StartSpotClass.cpp" />
+    <ClCompile Include="UI/TabClass.cpp" />
+    <ClCompile Include="UI/TextButton.cpp" />
+    <ClCompile Include="UI/UI25Smoke.cpp" />
+    <ClCompile Include="UI/UI9Smoke.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="AI/AITeamClass.h" />
+    <ClInclude Include="AI/AITeamTypeClass.h" />
+    <ClInclude Include="AI/AITriggerClass.h" />
+    <ClInclude Include="AI/AITriggerTypeClass.h" />
+    <ClInclude Include="AI/ScriptClass.h" />
+    <ClInclude Include="AI/ScriptTypeClass.h" />
+    <ClInclude Include="AI/TActionClass.h" />
+    <ClInclude Include="AI/TEventClass.h" />
+    <ClInclude Include="AI/TagClass.h" />
+    <ClInclude Include="AI/TagTypeClass.h" />
+    <ClInclude Include="AI/TaskForceClass.h" />
+    <ClInclude Include="AI/TaskForceTypeClass.h" />
+    <ClInclude Include="AI/TeamClass.h" />
+    <ClInclude Include="AI/TeamTypeClass.h" />
+    <ClInclude Include="AI/TriggerClass.h" />
+    <ClInclude Include="AI/TriggerTypeClass.h" />
+    <ClInclude Include="Abstract/AbstractClass.h" />
+    <ClInclude Include="Abstract/AbstractTypeClass.h" />
+    <ClInclude Include="Abstract/AircraftClass.h" />
+    <ClInclude Include="Abstract/AircraftTypeClass.h" />
+    <ClInclude Include="Abstract/BuildingClass.h" />
+    <ClInclude Include="Abstract/BuildingLightClass.h" />
+    <ClInclude Include="Abstract/BuildingTypeClass.h" />
+    <ClInclude Include="Abstract/FootClass.h" />
+    <ClInclude Include="Abstract/InfantryClass.h" />
+    <ClInclude Include="Abstract/InfantryTypeClass.h" />
+    <ClInclude Include="Abstract/MissionClass.h" />
+    <ClInclude Include="Abstract/ObjectClass.h" />
+    <ClInclude Include="Abstract/ObjectTypeClass.h" />
+    <ClInclude Include="Abstract/OverlayClass.h" />
+    <ClInclude Include="Abstract/OverlayTypeClass.h" />
+    <ClInclude Include="Abstract/RadioClass.h" />
+    <ClInclude Include="Abstract/SmudgeClass.h" />
+    <ClInclude Include="Abstract/SmudgeTypeClass.h" />
+    <ClInclude Include="Abstract/Struct43C.h" />
+    <ClInclude Include="Abstract/SuperWeaponTypeClass.h" />
+    <ClInclude Include="Abstract/TechnoClass.h" />
+    <ClInclude Include="Abstract/TechnoTypeClass.h" />
+    <ClInclude Include="Abstract/TerrainClass.h" />
+    <ClInclude Include="Abstract/TerrainTypeClass.h" />
+    <ClInclude Include="Abstract/UnitClass.h" />
+    <ClInclude Include="Abstract/UnitTypeClass.h" />
+    <ClInclude Include="Abstract/VoxelAnimClass.h" />
+    <ClInclude Include="Abstract/VoxelAnimTypeClass.h" />
+    <ClInclude Include="Animations/AnimClass.h" />
+    <ClInclude Include="Animations/AnimTypeClass.h" />
+    <ClInclude Include="Audio/AudFile.h" />
+    <ClInclude Include="Audio/Audio.h" />
+    <ClInclude Include="Audio/Audio9Smoke.h" />
+    <ClInclude Include="Audio/AudioEngineExtras.h" />
+    <ClInclude Include="Audio/AudioMixer.h" />
+    <ClInclude Include="Audio/AudioOutput.h" />
+    <ClInclude Include="Audio/AudioSampleBank.h" />
+    <ClInclude Include="Audio/SampleQuery.h" />
+    <ClInclude Include="Audio/ThemeClass.h" />
+    <ClInclude Include="Audio/VocClass.h" />
+    <ClInclude Include="Audio/VoxClass.h" />
+    <ClInclude Include="COM/CStreamClass.h" />
+    <ClInclude Include="COM/IUnknown.h" />
+    <ClInclude Include="COM/TClassFactory.h" />
+    <ClInclude Include="Combat/AnimTypeClass.h" />
+    <ClInclude Include="Combat/BombClass.h" />
+    <ClInclude Include="Combat/BulletClass.h" />
+    <ClInclude Include="Combat/BulletTypeClass.h" />
+    <ClInclude Include="Combat/CaptureManagerClass.h" />
+    <ClInclude Include="Combat/DamageArea.h" />
+    <ClInclude Include="Combat/DamageFormula.h" />
+    <ClInclude Include="Combat/GlobalFiring.h" />
+    <ClInclude Include="Combat/ParasiteClass.h" />
+    <ClInclude Include="Combat/ParticleTypeClass.h" />
+    <ClInclude Include="Combat/RadBeamClass.h" />
+    <ClInclude Include="Combat/TurretControl.h" />
+    <ClInclude Include="Combat/WarheadTypeClass.h" />
+    <ClInclude Include="Combat/WeaponTypeClass.h" />
+    <ClInclude Include="Combat/WeaponWaveClass.h" />
+    <ClInclude Include="Containers/DiscreteDistributionClass.h" />
+    <ClInclude Include="Containers/DynamicVectorClass.h" />
+    <ClInclude Include="Containers/ListClass.h" />
+    <ClInclude Include="Containers/PriorityQueue.h" />
+    <ClInclude Include="Containers/VectorClass.h" />
+    <ClInclude Include="Core/Definitions.h" />
+    <ClInclude Include="Core/ExceptionHandler.h" />
+    <ClInclude Include="Core/GUID.h" />
+    <ClInclude Include="Core/Macros.h" />
+    <ClInclude Include="Core/Memory.h" />
+    <ClInclude Include="Core/Node.h" />
+    <ClInclude Include="Core/Random2Class.h" />
+    <ClInclude Include="Core/SmokeRegistry.h" />
+    <ClInclude Include="Core/SwizzleManagerClass.h" />
+    <ClInclude Include="Core/TimerClass.h" />
+    <ClInclude Include="Core/VecOps.h" />
+    <ClInclude Include="FileFormats/BitText.h" />
+    <ClInclude Include="FileFormats/HVA.h" />
+    <ClInclude Include="FileFormats/LCW.h" />
+    <ClInclude Include="FileFormats/PCX.h" />
+    <ClInclude Include="FileFormats/PCXLoader.h" />
+    <ClInclude Include="FileFormats/SHP.h" />
+    <ClInclude Include="FileFormats/StringTable.h" />
+    <ClInclude Include="FileFormats/TMP.h" />
+    <ClInclude Include="FileFormats/VXL.h" />
+    <ClInclude Include="Game/CD.h" />
+    <ClInclude Include="Game/ChainDebug.h" />
+    <ClInclude Include="Game/CopyProtection.h" />
+    <ClInclude Include="Game/CountClass.h" />
+    <ClInclude Include="Game/EngineGlobals.h" />
+    <ClInclude Include="Game/EventClass.h" />
+    <ClInclude Include="Game/Externs.h" />
+    <ClInclude Include="Game/FrameTimerClass.h" />
+    <ClInclude Include="Game/Game.h" />
+    <ClInclude Include="Game/GameCompletionRecord.h" />
+    <ClInclude Include="Game/GameInit.h" />
+    <ClInclude Include="Game/GameInput.h" />
+    <ClInclude Include="Game/GameOptionsClass.h" />
+    <ClInclude Include="Game/IPB.h" />
+    <ClInclude Include="Game/InitHooks.h" />
+    <ClInclude Include="Game/InitList.h" />
+    <ClInclude Include="Game/LoadGame.h" />
+    <ClInclude Include="Game/LoadOptionsClass.h" />
+    <ClInclude Include="Game/LoadProgressMgr.h" />
+    <ClInclude Include="Game/LogicClass.h" />
+    <ClInclude Include="Game/MPTeams.h" />
+    <ClInclude Include="Game/MainLoop.h" />
+    <ClInclude Include="Game/PKTNodeClass.h" />
+    <ClInclude Include="Game/SaveGameClass.h" />
+    <ClInclude Include="Game/SaveHelpers.h" />
+    <ClInclude Include="Game/ScoreScreenClass.h" />
+    <ClInclude Include="Game/Shell.h" />
+    <ClInclude Include="Game/TutorialClass.h" />
+    <ClInclude Include="Game/UIHelpers.h" />
+    <ClInclude Include="Game/VersionClass.h" />
+    <ClInclude Include="Game/Veterancy.h" />
+    <ClInclude Include="Graphics/GraphicMenuImageItem.h" />
+    <ClInclude Include="Graphics/GraphicMenuItem.h" />
+    <ClInclude Include="Graphics/MapSelectClass.h" />
+    <ClInclude Include="Helpers/AsmGameHelpers.h" />
+    <ClInclude Include="Helpers/AsmMath.h" />
+    <ClInclude Include="Helpers/AsmPalZero.h" />
+    <ClInclude Include="Helpers/AsmUIHelpers.h" />
+    <ClInclude Include="Helpers/CounterClass.h" />
+    <ClInclude Include="Helpers/Hashing.h" />
+    <ClInclude Include="Helpers/MathHelpers.h" />
+    <ClInclude Include="Helpers/OTimer.h" />
+    <ClInclude Include="Helpers/StringHelpers.h" />
+    <ClInclude Include="Helpers/TimerHelpers.h" />
+    <ClInclude Include="Helpers/Unicode.h" />
+    <ClInclude Include="Houses/BaseClass.h" />
+    <ClInclude Include="Houses/FactoryClass.h" />
+    <ClInclude Include="Houses/HouseClass.h" />
+    <ClInclude Include="Houses/HouseTypeClass.h" />
+    <ClInclude Include="Houses/SideClass.h" />
+    <ClInclude Include="INI/INIClass.h" />
+    <ClInclude Include="INI/PKeyClass.h" />
+    <ClInclude Include="IO/CCFileClass.h" />
+    <ClInclude Include="IO/CRC.h" />
+    <ClInclude Include="IO/FileSystem.h" />
+    <ClInclude Include="IO/MixFileClass.h" />
+    <ClInclude Include="IO/MovieClass.h" />
+    <ClInclude Include="IO/Pipes.h" />
+    <ClInclude Include="IO/Storage.h" />
+    <ClInclude Include="IO/Straws.h" />
+    <ClInclude Include="Locomotion/DriveLocomotionClass.h" />
+    <ClInclude Include="Locomotion/DropPodLocomotionClass.h" />
+    <ClInclude Include="Locomotion/FlyLocomotionClass.h" />
+    <ClInclude Include="Locomotion/HoverLocomotionClass.h" />
+    <ClInclude Include="Locomotion/JumpjetLocomotionClass.h" />
+    <ClInclude Include="Locomotion/LocomotionClass.h" />
+    <ClInclude Include="Locomotion/RocketLocomotionClass.h" />
+    <ClInclude Include="Locomotion/ShipLocomotionClass.h" />
+    <ClInclude Include="Locomotion/TeleportLocomotionClass.h" />
+    <ClInclude Include="Locomotion/TunnelLocomotionClass.h" />
+    <ClInclude Include="Locomotion/WalkLocomotionClass.h" />
+    <ClInclude Include="Map/CellClass.h" />
+    <ClInclude Include="Map/CrateClass.h" />
+    <ClInclude Include="Map/DoorClass.h" />
+    <ClInclude Include="Map/LightFlashClass.h" />
+    <ClInclude Include="Map/MapClass.h" />
+    <ClInclude Include="Map/MapSeedClass.h" />
+    <ClInclude Include="Map/MapSelection.h" />
+    <ClInclude Include="Map/Pathfinding.h" />
+    <ClInclude Include="Map/RadSiteClass.h" />
+    <ClInclude Include="Map/TubeClass.h" />
+    <ClInclude Include="Map/WaypointPathClass.h" />
+    <ClInclude Include="Math/CoordStruct.h" />
+    <ClInclude Include="Math/Facing.h" />
+    <ClInclude Include="Math/FacingStruct.h" />
+    <ClInclude Include="Math/FloatMath.h" />
+    <ClInclude Include="Math/Matrix3D.h" />
+    <ClInclude Include="Math/Point3D.h" />
+    <ClInclude Include="Math/Rectangle.h" />
+    <ClInclude Include="Math/Timer.h" />
+    <ClInclude Include="Math/Vector3D.h" />
+    <ClInclude Include="Math/VectorMath.h" />
+    <ClInclude Include="Network/ConnectionClass.h" />
+    <ClInclude Include="Network/EnumConnectionsClass.h" />
+    <ClInclude Include="Network/GameModeClass.h" />
+    <ClInclude Include="Network/GameTypePrefsClass.h" />
+    <ClInclude Include="Network/IPXGlobalConnClass.h" />
+    <ClInclude Include="Network/IPXManagerClass.h" />
+    <ClInclude Include="Network/MPCoopClass.h" />
+    <ClInclude Include="Network/MPCtors.h" />
+    <ClInclude Include="Network/MPGameModeClass.h" />
+    <ClInclude Include="Network/MPModes.h" />
+    <ClInclude Include="Network/MPObserverTeam.h" />
+    <ClInclude Include="Network/ModemClass.h" />
+    <ClInclude Include="Network/Networking.h" />
+    <ClInclude Include="Network/SessionClass.h" />
+    <ClInclude Include="Network/WOLProfileClass.h" />
+    <ClInclude Include="Network/WOnlineClass.h" />
+    <ClInclude Include="Networking/ModemHostClass.h" />
+    <ClInclude Include="Networking/MultiplaySync.h" />
+    <ClInclude Include="Networking/ScenarioTransfer.h" />
+    <ClInclude Include="Objects/BombListClass.h" />
+    <ClInclude Include="Objects/HeightMap.h" />
+    <ClInclude Include="Objects/IsometricTile.h" />
+    <ClInclude Include="Objects/IsometricTileGlobals.h" />
+    <ClInclude Include="Objects/LineTrailClass.h" />
+    <ClInclude Include="Objects/PassengersClass.h" />
+    <ClInclude Include="Objects/StorageClass.h" />
+    <ClInclude Include="Objects/TiberiumClass.h" />
+    <ClInclude Include="Particles/ParticleClass.h" />
+    <ClInclude Include="Particles/ParticleSystemClass.h" />
+    <ClInclude Include="Particles/ParticleSystemTypeClass.h" />
+    <ClInclude Include="Particles/ParticleTypeClass.h" />
+    <ClInclude Include="Rendering/Blitter.h" />
+    <ClInclude Include="Rendering/BlitterSlot.h" />
+    <ClInclude Include="Rendering/ConvertClass.h" />
+    <ClInclude Include="Rendering/DDrawClass.h" />
+    <ClInclude Include="Rendering/DisplayClass.h" />
+    <ClInclude Include="Rendering/FontClass.h" />
+    <ClInclude Include="Rendering/GScreenClass.h" />
+    <ClInclude Include="Rendering/GameScreenClass.h" />
+    <ClInclude Include="Rendering/LaserDrawClass.h" />
+    <ClInclude Include="Rendering/MouseClass.h" />
+    <ClInclude Include="Rendering/MovieHandleClass.h" />
+    <ClInclude Include="Rendering/ObjectUI.h" />
+    <ClInclude Include="Rendering/PaletteClass.h" />
+    <ClInclude Include="Rendering/RadarClass.h" />
+    <ClInclude Include="Rendering/RadarEventClass.h" />
+    <ClInclude Include="Rendering/Render9Smoke.h" />
+    <ClInclude Include="Rendering/RenderSmoke.h" />
+    <ClInclude Include="Rendering/ScreenOutput.h" />
+    <ClInclude Include="Rendering/SidebarClass.h" />
+    <ClInclude Include="Rendering/Surface.h" />
+    <ClInclude Include="Rendering/TacticalClass.h" />
+    <ClInclude Include="Rendering/TileArt.h" />
+    <ClInclude Include="Rendering/UnitArt.h" />
+    <ClInclude Include="Rendering/VoxelRaster.h" />
+    <ClInclude Include="Rendering/WWMouseClass.h" />
+    <ClInclude Include="Rules/RulesClass.h" />
+    <ClInclude Include="SW/ActionClass.h" />
+    <ClInclude Include="SW/AirstrikeClass.h" />
+    <ClInclude Include="SW/ElectricBoltClass.h" />
+    <ClInclude Include="SW/IonBlastClass.h" />
+    <ClInclude Include="SW/LightningStormClass.h" />
+    <ClInclude Include="SW/SuperClass.h" />
+    <ClInclude Include="SW/SuperWeaponTypeClass.h" />
+    <ClInclude Include="Scenario/CampaignClass.h" />
+    <ClInclude Include="Scenario/CoopCampaignClass.h" />
+    <ClInclude Include="Scenario/ScenarioClass.h" />
+    <ClInclude Include="Scenario/WDTCampaignStats.h" />
+    <ClInclude Include="Special/Alpha9Smoke.h" />
+    <ClInclude Include="Special/AlphaShapeClass.h" />
+    <ClInclude Include="Special/DiskLaserClass.h" />
+    <ClInclude Include="Special/EMPulseClass.h" />
+    <ClInclude Include="Special/LightSourceClass.h" />
+    <ClInclude Include="Special/PixelFXClass.h" />
+    <ClInclude Include="Special/RadSiteClass.h" />
+    <ClInclude Include="Special/SP11Smoke.h" />
+    <ClInclude Include="Special/SlaveManagerClass.h" />
+    <ClInclude Include="Special/SpawnManagerClass.h" />
+    <ClInclude Include="Special/SpecialEffects.h" />
+    <ClInclude Include="Special/TemporalClass.h" />
+    <ClInclude Include="Special/TiberiumClass.h" />
+    <ClInclude Include="Special/VeinholeMonsterClass.h" />
+    <ClInclude Include="Special/WaveClass.h" />
+    <ClInclude Include="Terrain/CellTypeClass.h" />
+    <ClInclude Include="UI/DropshipLoadoutClass.h" />
+    <ClInclude Include="UI/Gadget.h" />
+    <ClInclude Include="UI/HotkeyCommands.h" />
+    <ClInclude Include="UI/INIViewState.h" />
+    <ClInclude Include="UI/KeyboardClass.h" />
+    <ClInclude Include="UI/MessageBox.h" />
+    <ClInclude Include="UI/MonoScreenClass.h" />
+    <ClInclude Include="UI/ProgressBar.h" />
+    <ClInclude Include="UI/ShapeButtonClass.h" />
+    <ClInclude Include="UI/Slider.h" />
+    <ClInclude Include="UI/StartSpotClass.h" />
+    <ClInclude Include="UI/TabClass.h" />
+    <ClInclude Include="UI/TextButton.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+</Project>

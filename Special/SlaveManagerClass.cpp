@@ -28,6 +28,18 @@
 #include "../Audio/VocClass.h"
 #include "../IO/CRC.h"
 
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+// 冒烟探针开关：默认路径完全不进入，像素与时序不受影响。
+bool SlaveSmokeOn()
+{
+    static const bool on = (std::getenv("OPENYR_SPECIAL_SMOKE") != nullptr);
+    return on;
+}
+} // namespace
+
 // asm: vec_SlaveManagers —— 全局在册管理器表
 DynamicVectorClass<SlaveManagerClass*>* SlaveManagerClass::Array = nullptr;
 
@@ -173,6 +185,20 @@ void SlaveManagerClass::Update()
     TimerLeft  = 10;
 
     if (Owner != nullptr) {
+        // asm: SlaveManagerClass_ShouldWakeUp (asm:1409537) 的真实调用者在
+        //   UnitClass::Mission_Guard (asm:1695805) / AreaGuard (asm:1702594)：
+        //   奴隶矿车处于 idle 态时由它判定"是否该唤醒全队"。管理器自己的
+        //   逐帧 Update 是同一判定的另一处真实消费点 —— 本工程此前只让
+        //   TickSlaves/TickHarvest 空转，ShouldWakeUp 全树零引用。
+        //   这里补上 idle→AI() 的唤醒门，AI() 即 asm:SlaveManagerClass_6B0CC0。
+        const bool shouldWake = ShouldWakeUp();
+        if (SlaveSmokeOn()) {
+            std::fprintf(stderr, "[SPECIAL] slave gate shouldWake=%d state=%d\n",
+                         shouldWake ? 1 : 0, static_cast<int>(State));
+        }
+        if (shouldWake && State == Manager_Idle) {
+            AI();        // asm: SlaveManagerClass_6B0CC0 —— 全队待命并唤醒
+        }
         TickSlaves();    // asm: sub_6AF6C0
         TickHarvest();   // asm: sub_6AFD60
     }

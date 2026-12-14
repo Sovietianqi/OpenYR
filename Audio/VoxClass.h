@@ -95,6 +95,16 @@ public:
     static void  PlayFromIndex(int32 index, int32 typeFlags, int32 priorityFlags);
     static void  PlayFromName(const char* pName, int32 typeFlags, int32 priorityFlags);
     static void  PlayEVASideSpecific();
+
+    // 原版超武就绪/发射的 EVA 播报入口（按 Vox 下标），沿用条目自身的
+    // Type/Priority（asm 中 EVA 播报传 -1）。请求侧探针即使语音静音也可观测。
+    static void  PlayEVAMessage(int32 index);
+    static int32 GetPlayEVARequestCount();
+    static int32 GetLastPlayEVAIndex();
+    static void  ResetPlayEVARequests();
+    // 探针：上面两个入口被播报取消/重置链调用的累计次数。
+    static int32 GetLastPlayEVAIndexCallCount();
+    static int32 GetResetPlayEVARequestsCallCount();
     static void  StopIndex(int32 index);
 
     static const char* FindByIndex(int32 index);   // asm: VoxClass_FindByIndex

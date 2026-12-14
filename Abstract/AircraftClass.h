@@ -70,6 +70,10 @@ public:
     virtual int32 GetAltitude() const;
     virtual void SetAltitude(int32 alt);
     virtual void SpawnParachuted(const CoordStruct& coords);
+    // asm: AircraftClass_Paradrop —— 从机舱卸下一名乘员，按朝向把TA投放到
+    //   机体侧后方的一格内，播放欢呼音并解除队伍归属。非虚，仅追加声明，
+    //   不改变虚函数表槽位。
+    int32 Paradrop();
 
     // ========================================================================
     // Bring parent class methods into scope to prevent hiding
@@ -590,4 +594,24 @@ public:
 
     // 最近一次本体绘制的屏幕包围盒（SHP 帧 dst），供血条/选中框定位。
     RectangleStruct LastRenderRect;
+
+    // ========================================================================
+    // [AIR14] Patrol / AreaGuard / ParaDrop / SpyPlane 四类任务状态机专用状态。
+    //
+    //   asm 里这四类任务把阶段记在 +0xB8/+0xBC，把"掠过中/剩余投放次数"记在
+    //   +0x6D2/+0x6D3。本树不复用这些既有字段（它们还被默认场景使用），而是
+    //   在类尾部追加独立状态：默认全 0 → 默认 200 帧场景逐位不变；只有真正
+    //   被 Force_Mission 切到这四类任务时状态才推进。
+    //
+    //   追加在最后一个成员之后：既有 public 成员布局/顺序与 vtable 槽位一律
+    //   不动，函数签名也不变。
+    // ========================================================================
+    int32 AirTaskPhase = 0;          // 阶段：0 进场/守备，1 掠过/交战，2 完成/返航
+    int32 AirTaskTick = 0;           // 本任务已推进的帧数（可观测的推进证据）
+    int32 AirTaskWaypoint = 0;       // 巡逻航点序号 0..7
+    int32 AirTaskDropRemaining = 0;  // 剩余投放/侦查次数
+    CoordStruct AirTaskAnchor{};     // 巡逻圆心/守卫中心/投放点/侦察点
+    // 深化任务用的目标指针：旧 GetTarget() 经 DWORD(+0x7FC) 存指针，在 64 位
+    // 主机会截断。这里保留一份完整指针，深化分支优先读它。
+    AbstractClass* AirTaskTarget = nullptr;
 };

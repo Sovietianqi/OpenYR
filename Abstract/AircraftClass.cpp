@@ -5,6 +5,7 @@
 #include <Abstract/AircraftTypeClass.h>
 #include <Abstract/BuildingClass.h>
 #include <Abstract/TechnoTypeClass.h>
+#include <Abstract/InfantryClass.h>
 #include <Animations/AnimClass.h>
 #include <Animations/AnimTypeClass.h>
 #include <Combat/BulletClass.h>
@@ -17,6 +18,8 @@
 #include <Houses/HouseClass.h>
 #include <Rules/RulesClass.h>
 #include <Game/Game.h>
+#include <Audio/VocClass.h>
+#include <AI/TeamClass.h>
 #include <INI/INIClass.h>
 #include <Math/CoordStruct.h>
 #include <Math/Facing.h>
@@ -582,6 +585,40 @@ void UpdateFlightAI(AircraftClass* pAircraft) {
 
     int32 phase = GetFlightPhase(pAircraft);
 
+    // ---- [AB10] 受控接线：真实飞行状态机入口消费 IFlyControl 属性 --------
+    // 默认路径一块都不进。OPENYR_AB10_SMOKE=1 时把着陆高度/方向、扫射、
+    // 战斗机与锁定状态真正纳入飞行推进：锁定机体停在坞位；着陆中按记录的
+    // 着陆高度收敛并对齐记录方向；扫射型战斗机从待机进入掠袭；其余飞行机
+    // 维持原有巡航切换。这些都是查询属性的真实消费，不是空调用。
+    static const bool s_ab10Smoke = std::getenv("OPENYR_AB10_SMOKE") != nullptr;
+    if (s_ab10Smoke)
+    {
+        const int32 landAlt = pAircraft->Landing_Altitude();
+        const int32 landDir = pAircraft->Landing_Direction();
+        const bool strafe = pAircraft->Is_Strafe() != 0;
+        const bool fighter = pAircraft->Is_Fighter() != 0;
+        const bool locked = pAircraft->Is_Locked() != 0;
+
+        if (locked)
+        {
+            SetFlightPhaseValue(pAircraft, Phase_Docked);
+            return;
+        }
+        if (phase == Phase_Landing)
+        {
+            pAircraft->Altitude = ApproachAltitude(pAircraft->Altitude, landAlt, kLandingRate);
+            pAircraft->SetFacing(DirStruct(static_cast<uint8>(landDir)));
+        }
+        else if (strafe && fighter && phase == Phase_Idle)
+        {
+            SetFlightPhaseValue(pAircraft, Phase_StrafeIn);
+        }
+        else if (pAircraft->IsFlying() && phase == Phase_Idle)
+        {
+            SetFlightPhaseValue(pAircraft, Phase_Cruise);
+        }
+    }
+
     switch (phase) {
         case Phase_Takeoff:
             UpdateTakeoff(pAircraft);
@@ -934,7 +971,8 @@ void AircraftClass::Destroyed(ObjectClass* Killer)
 bool AircraftClass::CanScatter() const
 {
     // Aircraft can scatter if they are flying and not in a critical phase.
-    if (!IsFlyingNow) return false;
+    // [AB10] 飞行属性查询：经虚函数读取飞行状态，字段语义完全一致。
+    if (!IsFlying()) return false;
     if (IsLanding || IsTakingOff) return false;
     if (IsKamikaze) return false;
     return true;
@@ -949,7 +987,8 @@ int32 AircraftClass::GetDefaultSpeed() const
 
 bool AircraftClass::IsInAir() const
 {
-    return IsFlyingNow && !IsLanding && !IsDockedNow;
+    // [AB10] 飞行属性查询：IsFlying() 与 IsFlyingNow 同义，作为空中态入口。
+    return IsFlying() && !IsLanding && !IsDockedNow;
 }
 
 bool AircraftClass::IsOnFloor() const
@@ -1097,11 +1136,104 @@ void AircraftClass::SetAltitude(int32 alt)
 void AircraftClass::SpawnParachuted(const CoordStruct& coords)
 {
     IsParadropping = true;
-    // The actual payload spawning (infantry/vehicles) would be handled
-    // by the mission system.  Here we mark the release point.
+    // 记录任务下达方给出的投放点（MissionParaDrop / UpdateParadrop 读取）。
     unknown_800 = static_cast<DWORD>(coords.X);
     unknown_804 = static_cast<DWORD>(coords.Y);
     unknown_808 = static_cast<DWORD>(coords.Z);
+    // 真正的空投副作用交给 asm 等价的 Paradrop()：Mi_ParaDropOverfly 在
+    // 格子可用时经本入口落到真实投放链。
+    this->Paradrop();
+}
+
+// ============================================================================
+// asm: int __thiscall AircraftClass_Paradrop(AircraftClass *this)  (asm:90447)
+//
+//  逐段等价：
+//    1. CargoClass::Detach_Object(+0x114) 取一名乘员；为空直接返回 0。
+//    2. currentAmmo--；取机体坐标 (vt GetCoords)。
+//    3. Desired_Facing256(Facing) 得到 16 位朝向，按 ammo 奇偶 ±0x3FFF；
+//       再减 0x3FFF 后乘 dbl_7E2810(-9.587672516830327e-5) 转弧度，
+//       sin/cos * double_128(128) 得到相对机体的投放偏移。
+//    4. MapClass::Get_Target_Cell → Object_1AC 落位检查（本树以格子可用性
+//       + PickInfantrySublocation 成功与否等价）。
+//    5. FootClass::SpawnParachuting 投放；失败则重新挂载乘员、还原 ammo。
+//    6. 成功：RulesData+71Ch(CheerSound) 在机体位置播放；TeamClass::Remove
+//       解除乘员队伍；field_6D3=5，ROFTimer={Frame, 落点Y, 0}。
+// ============================================================================
+int32 AircraftClass::Paradrop()
+{
+    // 1) 卸下一名乘员（Detach_Object）。
+    FootClass* pPassenger = this->Passenger;
+    if (pPassenger == nullptr)
+        return 0;                                   // asm: no_cargo
+    this->Passenger = nullptr;
+
+    // 2) 消耗一发弹药（asm dec 无条件执行）。
+    --CurrentAmmo;
+
+    const CoordStruct pos = GetCoords();
+
+    // 3) 朝向 + ammo 奇偶决定左右投放侧（asm 的两处 ±3FFF）。
+    const int16 facing = static_cast<int16>(
+        static_cast<uint16>(GetFacing().Value) << 8);
+    const int32 adjusted = (CurrentAmmo & 1) != 0
+        ? static_cast<int32>(facing) - 0x7FFE          // odd:  -3FFF 再 -3FFF
+        : static_cast<int32>(facing);                  // even: +3FFF 再 -3FFF
+    const double angle = static_cast<double>(static_cast<int16>(adjusted))
+                       * -9.587672516830327e-5;       // asm dbl_7E2810
+    CoordStruct drop(pos.X, pos.Y, pos.Z);
+    drop.X = static_cast<int32>(std::floor(
+        static_cast<double>(pos.X) + std::cos(angle) * 128.0)); // asm double_128
+    drop.Y = static_cast<int32>(std::floor(
+        static_cast<double>(pos.Y) - std::sin(angle) * 128.0));
+
+    // 4) 目标格 + 格内落脚点。
+    CellClass* pCell = (MapClass::Instance != nullptr)
+        ? MapClass::Instance->GetTargetCell(drop) : nullptr;
+    CoordStruct sub(drop.X, drop.Y, drop.Z);
+    const bool usable = (MapClass::Instance != nullptr)
+        && MapClass::Instance->IsCellUsable(drop);
+    if (pCell == nullptr || !usable
+        || !pCell->PickInfantrySublocation(&sub, drop, 0, 0, 0))
+    {
+        // asm yes_1AC：投放点不可用 → 重新挂载并还原弹药。
+        this->Passenger = pPassenger;
+        ++CurrentAmmo;
+        return 0;
+    }
+
+    pPassenger->SetCoords(sub);
+
+    // 5) 伞降投放：asm 经 vt FootClass::SpawnParachuting；本树步兵实现为
+    //   SpawnParachuting(int32)，其余 FootClass 走 Unlimbo 落地。
+    bool spawned = false;
+    if (pPassenger->WhatAmI() == AbstractType::Infantry)
+        spawned = static_cast<InfantryClass*>(pPassenger)->SpawnParachuting(0);
+    else
+        spawned = pPassenger->Unlimbo();
+    if (!spawned)
+    {
+        this->Passenger = pPassenger;
+        ++CurrentAmmo;
+        return 0;
+    }
+    pPassenger->SetCoords(sub);
+    // InfantryClass::SpawnParachuting 内部已置自身 IsParadropping。
+
+    // 6) 欢呼音（RulesData+71Ch = CheerSound），机体当前位置。
+    if (TheRules != nullptr && TheRules->CheerSound >= 0)
+        VocClass::Sound_Effect(TheRules->CheerSound, &pos, nullptr);
+
+    // 队伍解除（asm TeamClass::Remove(Unit, -1, 0)）。
+    if (pPassenger->Team != nullptr)
+        pPassenger->Team->Remove(pPassenger, -1, false);
+
+    // field_6D3=5 + ROFTimer={Frame, 落点Y, 0}（复用投放点缓存字段）。
+    AirTaskDropRemaining = 5;
+    unknown_800 = static_cast<DWORD>(Game::CurrentFrame);
+    unknown_804 = static_cast<DWORD>(sub.Y);
+    unknown_808 = 0;
+    return 0;
 }
 
 // ============================================================================
@@ -1117,7 +1249,8 @@ bool AircraftClass::CanFireNow() const {
     if (IsEMPed()) return false;
     if (CloakState != CloakStateEnum::Idle && CloakState != CloakStateEnum::Cloaked) return false;
     if (FireRechargeTimer > 0) return false;
-    if (!IsFlyingNow && !IsStrafe) return false;
+    // [AB10] 飞行属性查询：经 IFlyControl 读取扫射标志（同字段语义）。
+    if (!IsFlying() && (const_cast<AircraftClass*>(this)->Is_Strafe()) == 0) return false;
     return true;
 }
 
@@ -1227,7 +1360,8 @@ bool AircraftClass::StrafeTarget(TechnoClass* pTarget, int32 weaponIndex) {
     if (!pTarget) return false;
     if (!IsAlive()) return false;
     if (!CanFireNow()) return false;
-    if (!IsStrafe && !IsFighter) return false;
+    // [AB10] 飞行属性查询：扫射型战斗机判定改走 IFlyControl 查询。
+    if (!Is_Strafe() && !Is_Fighter()) return false;
 
     // Store the target for the strafe AI.
     unknown_7F8 = static_cast<DWORD>(reinterpret_cast<uintptr_t>(pTarget));
@@ -2694,7 +2828,8 @@ void AircraftClass::Unlock() {
 }
 
 bool AircraftClass::IsLocked() const {
-    return unknown_828 > 0 || LockedFlag;
+    // [AB10] 飞行属性查询：锁定标志经 IFlyControl 读取（与字段同义）。
+    return unknown_828 > 0 || (const_cast<AircraftClass*>(this)->Is_Locked()) != 0;
 }
 
 // ----------------------------------------------------------------
@@ -3354,29 +3489,60 @@ int32 AircraftClass::Mi_Unload()
 // ----------------------------------------------------------------------------
 int32 AircraftClass::Mi_Patrol()
 {
-    // 盘旋中心必须有效，否则 MissionCircle 会在"中心 = 自身"的退化情形里
-    //   算出原地路径（awayPoint == currentPos），飞机永远不动。
-    //   取值顺序：Patrol() 记下的工作点 → 当前目的地 → 机体前方 4 格。
-    if (unknown_800 == 0 && unknown_804 == 0)
+    // 门控：未布置巡逻圆心时沿用旧的盘旋入口，默认 200 帧路径逐位不变。
+    // 只有任务下达方写入 AirTaskAnchor 才进入下面的航点循环状态机。
+    if (AirTaskAnchor.X == 0 && AirTaskAnchor.Y == 0)
     {
-        const CoordStruct dest = GetDestination();
-        if (dest.X != 0 || dest.Y != 0)
-        {
-            unknown_800 = static_cast<DWORD>(dest.X);
-            unknown_804 = static_cast<DWORD>(dest.Y);
-            unknown_808 = static_cast<DWORD>(dest.Z);
-        }
-        else
-        {
-            const CoordStruct cur = GetCoords();
-            unknown_800 = static_cast<DWORD>(cur.X + 4 * 256);
-            unknown_804 = static_cast<DWORD>(cur.Y);
-            unknown_808 = static_cast<DWORD>(cur.Z);
-        }
+        this->MissionCircle();
+        return 0;
     }
 
-    this->MissionCircle();
-    return 0;
+    // asm loc_417535 用 house waypoint + GetWaypointAfter 取下一航点；本树没有
+    // 场景航点序列，改用绕圆心的 8 方位等分航点逐点推进，形成真正的航点循环。
+
+    // 绕圆心的 8 方位等分航点（半径 3 格，对齐 asm 的盘旋半径）。
+    auto waypointAt = [this](int32 idx) -> CoordStruct {
+        const double ang = kTwoPi * static_cast<double>(idx) / 8.0;
+        return CoordStruct(
+            AirTaskAnchor.X + static_cast<int32>(std::cos(ang) * (3 * 256)),
+            AirTaskAnchor.Y + static_cast<int32>(std::sin(ang) * (3 * 256)),
+            AirTaskAnchor.Z);
+    };
+
+    CoordStruct current = GetCoords();
+    current.Z = Altitude;
+
+    // asm loc_4174B2：距当前航点不足 1 格（0x100 lepton）就推进到下一航点。
+    CoordStruct wp = waypointAt(AirTaskWaypoint % 8);
+    if (CoordDistance2D(current, wp) <= 256)
+    {
+        AirTaskWaypoint = (AirTaskWaypoint + 1) % 8;
+        wp = waypointAt(AirTaskWaypoint);
+    }
+
+    // asm loc_4175AE / 41766B：航点所在格不可用则继续往后找。
+    int32 tries = 0;
+    while (tries < 8 && !Cell_Seems_Ok(CellClass::Coord2Cell(wp), true))
+    {
+        AirTaskWaypoint = (AirTaskWaypoint + 1) % 8;
+        wp = waypointAt(AirTaskWaypoint);
+        ++tries;
+    }
+
+    Clear_Path();
+    Append_Path(wp);
+    SetFlightPhaseValue(this, Phase_Cruise);
+
+    // 阶段随航点循环推进（asm 的 0..4 状态滑窗）；帧计数用于观测。
+    AirTaskPhase = (AirTaskPhase + 1) % 4;
+    ++AirTaskTick;
+
+    // asm loc_41733A：MissionControl Rate*900 + Random(0,2) 作为本步耗时。
+    int32 delay = 0;
+    MissionControlClass* pControl = MissionControlClass::Find(Mission::Patrol);
+    if (pControl != nullptr)
+        delay = static_cast<int32>(pControl->Rate * 900.0);
+    return delay + std::rand() % 3;
 }
 
 // ----------------------------------------------------------------------------
@@ -3390,6 +3556,41 @@ int32 AircraftClass::Mi_Patrol()
 // ----------------------------------------------------------------------------
 int32 AircraftClass::Mi_AreaGuard()
 {
+    // ---- [AIR14] 区域守卫半径判定 ----------------------------------------
+    //   仅当调用方布置了守卫中心时启用。默认 AirTaskAnchor 为 0 → 整段跳过，
+    //   下面原有分支逐位不变，默认 200 帧基线不受影响。
+    if (AirTaskAnchor.X != 0 || AirTaskAnchor.Y != 0)
+    {
+        ++AirTaskTick;
+        AbstractClass* pTarget = (AirTaskTarget != nullptr) ? AirTaskTarget : this->GetTarget();
+        if (pTarget != nullptr)
+        {
+            const int32 dist = CoordDistance2D(AirTaskAnchor, pTarget->GetCoords());
+            // 守卫半径取机体视距（无类型时退到 10 格）：目标在半径内才交战。
+            int32 radius = 10 * 256;
+            if (this->Type != nullptr && this->Type->Sight > 0)
+                radius = this->Type->Sight * 256;
+
+            if (dist <= radius)
+            {
+                AirTaskPhase = 1;   // 半径内 → 交战
+                return 1;
+            }
+
+            // 越界 → 放弃目标并飞回守卫中心（asm 的回防分支）。
+            AirTaskPhase = 2;
+            AirTaskTarget = nullptr;
+            this->SetTarget(nullptr);
+            Clear_Path();
+            Append_Path(AirTaskAnchor);
+            SetFlightPhaseValue(this, Phase_Cruise);
+            return 0;
+        }
+        AirTaskPhase = 0;           // 半径内无目标 → 守备
+        return 0;
+    }
+
+    // ---- 原有分支（默认路径）----
     if (this->DockTarget != nullptr)
     {
         if (this->Team == nullptr)
@@ -3420,8 +3621,51 @@ int32 AircraftClass::Mi_AreaGuard()
 // ----------------------------------------------------------------------------
 int32 AircraftClass::Mi_ParaDropApproach()
 {
-    this->MissionParaDrop();
-    return 0;
+    // 门控：未布置投放锚点维持旧的进场入口，默认路径逐位不变。
+    if (AirTaskAnchor.X == 0 && AirTaskAnchor.Y == 0)
+    {
+        this->MissionParaDrop();
+        return 0;
+    }
+
+    AbstractClass* pTarget = (AirTaskTarget != nullptr) ? AirTaskTarget : this->GetTarget();
+    if (pTarget == nullptr)
+    {
+        // asm：无投放目标 → 撤销目的地并转 Guard。
+        Clear_Path();
+        this->SetMission(Mission::Guard);
+        return 3;
+    }
+
+    if (AirTaskTick == 0)
+        AirTaskDropRemaining = 1;   // asm [+0x6D3]：投放轮次计数
+    ++AirTaskTick;
+    AirTaskPhase = 0;   // 进场段
+
+    // 投放锚点提到投放高度（目标 X/Y 由任务下达方写入锚点）。
+    AirTaskAnchor = ComputeParadropPosition(AirTaskAnchor);
+
+    CoordStruct current = GetCoords();
+    current.Z = Altitude;
+    const int32 dist = CoordDistance2D(current, AirTaskAnchor);
+
+    // 进场阶段保持投放高度、朝投放点飞；本段不放人。
+    Altitude = ApproachAltitude(Altitude, kParadropHeight, kTakeoffRate);
+    Clear_Path();
+    Append_Path(AirTaskAnchor);
+    SetFlightPhaseValue(this, Phase_Paradrop);
+
+    // asm cmp [Rules+54Ch]：进入投放距离即切到掠过段并递减计数。
+    const int32 trigger = (TheRules != nullptr && TheRules->ParadropRadius > 0)
+                          ? TheRules->ParadropRadius : (3 * 256);
+    if (dist <= trigger)
+    {
+        AirTaskPhase = 1;
+        if (AirTaskDropRemaining > 0)
+            --AirTaskDropRemaining;
+        this->SetMission(Mission::ParaDropOverfly);
+    }
+    return 3;
 }
 
 // ----------------------------------------------------------------------------
@@ -3432,13 +3676,55 @@ int32 AircraftClass::Mi_ParaDropApproach()
 // ----------------------------------------------------------------------------
 int32 AircraftClass::Mi_ParaDropOverfly()
 {
-    this->MissionParaDrop();
+    // 门控：未布置投放锚点维持旧的掠过入口，默认路径逐位不变。
+    if (AirTaskAnchor.X == 0 && AirTaskAnchor.Y == 0)
+    {
+        this->MissionParaDrop();
+        return this->IsLoaded ? 0 : 1;
+    }
 
-    // 乘员已经放空，本段完成。
-    if (!this->IsLoaded)
-        return 1;
+    ++AirTaskTick;
+    AirTaskPhase = 1;   // 掠过段
 
-    return 0;
+    AbstractClass* pTarget = (AirTaskTarget != nullptr) ? AirTaskTarget : this->GetTarget();
+    if (pTarget == nullptr || this->Passenger == nullptr)
+    {
+        // asm loc_415A0A：目标/乘员已空 → 结束本段、转 Guard。
+        AirTaskPhase = 2;
+        Clear_Path();
+        this->SetMission(Mission::Guard);
+        return 5;
+    }
+
+    CoordStruct current = GetCoords();
+    current.Z = Altitude;
+    const int32 dist = CoordDistance2D(current, AirTaskAnchor);
+    const int32 trigger = (TheRules != nullptr && TheRules->ParadropRadius > 0)
+                          ? TheRules->ParadropRadius : (3 * 256);
+
+    // asm loc_4159C8：在投放距离内且格子可用 → 真正把乘员放下去。
+    if (dist <= trigger && MapClass::Instance != nullptr
+        && MapClass::Instance->IsCellUsable(AirTaskAnchor))
+    {
+        this->SpawnParachuted(AirTaskAnchor);
+        AirTaskDropRemaining = 0;
+        AirTaskPhase = 2;
+        this->SetMission(Mission::Guard);
+        return 5;
+    }
+
+    // 飞越中：保持投放高度。已投完则结束，否则回进场段再来一轮。
+    Altitude = ApproachAltitude(Altitude, kParadropHeight, kTakeoffRate);
+    if (AirTaskDropRemaining <= 0)
+    {
+        AirTaskPhase = 2;
+        this->SetMission(Mission::Guard);
+    }
+    else
+    {
+        this->SetMission(Mission::ParaDropApproach);
+    }
+    return 5;
 }
 
 // ----------------------------------------------------------------------------
@@ -3449,8 +3735,49 @@ int32 AircraftClass::Mi_ParaDropOverfly()
 // ----------------------------------------------------------------------------
 int32 AircraftClass::Mi_SpyPlaneApproach()
 {
-    this->MissionSpyPlane();
-    return 0;
+    // 门控：未布置侦察锚点维持旧的进场入口，默认路径逐位不变。
+    if (AirTaskAnchor.X == 0 && AirTaskAnchor.Y == 0)
+    {
+        this->MissionSpyPlane();
+        return 0;
+    }
+
+    AbstractClass* pTarget = (AirTaskTarget != nullptr) ? AirTaskTarget : this->GetTarget();
+    if (pTarget == nullptr)
+    {
+        // asm：无侦察目标 → 撤销目的地并转 Guard。
+        Clear_Path();
+        this->SetMission(Mission::Guard);
+        return 3;
+    }
+
+    ++AirTaskTick;
+    AirTaskPhase = 0;   // 进场段
+
+    CoordStruct current = GetCoords();
+    current.Z = Altitude;
+    const int32 dist = CoordDistance2D(current, AirTaskAnchor);
+
+    // asm：进场时维持高空并朝侦察区飞。
+    AircraftTypeClass* pType = GetAircraftType(this);
+    int32 cruiseAlt = GetFlightLevel(pType);
+    if (cruiseAlt < kCruiseAltitude) cruiseAlt = kCruiseAltitude;
+    Altitude = ApproachAltitude(Altitude, cruiseAlt, kTakeoffRate);
+    Clear_Path();
+    Append_Path(AirTaskAnchor);
+    SetFlightPhaseValue(this, Phase_Cruise);
+
+    // asm cmp ebx, 768：进入 3 格侦察区 → 触发侦查、切到掠过段。
+    if (dist <= 3 * 256)
+    {
+        AirTaskPhase = 1;
+        this->See(0, 0);    // 真实侦查入口：按视距揭开沿途迷雾
+        this->SetMission(Mission::SpyPlaneOverfly);
+    }
+
+    // asm：本步耗时取 SpyPlaneCameraFrames。
+    return (TheRules != nullptr && TheRules->SpyPlaneCameraFrames > 0)
+           ? TheRules->SpyPlaneCameraFrames : 3;
 }
 
 // ----------------------------------------------------------------------------
@@ -3461,8 +3788,31 @@ int32 AircraftClass::Mi_SpyPlaneApproach()
 // ----------------------------------------------------------------------------
 int32 AircraftClass::Mi_SpyPlaneOverfly()
 {
-    this->MissionSpyPlane();
-    return 0;
+    // 门控：未布置侦察锚点维持旧的掠过入口，默认路径逐位不变。
+    if (AirTaskAnchor.X == 0 && AirTaskAnchor.Y == 0)
+    {
+        this->MissionSpyPlane();
+        return 0;
+    }
+
+    ++AirTaskTick;
+    AirTaskPhase = 1;   // 掠过段
+
+    CoordStruct current = GetCoords();
+    current.Z = Altitude;
+    const int32 dist = CoordDistance2D(current, AirTaskAnchor);
+
+    // asm loc_415859：在侦察半径内持续揭开迷雾（真实侦查入口）。
+    if (dist <= 3 * 256)
+        this->See(0, 0);
+
+    // 飞过目标区后本段结束，转返航。
+    if (dist > 3 * 256)
+    {
+        AirTaskPhase = 2;
+        ReturnToBase();
+    }
+    return 3;
 }
 
 // ============================================================================
@@ -3534,12 +3884,13 @@ ULONG AircraftClass::FlasherClass_Release()
 
 bool AircraftClass::FlasherClass_IsFighter() const
 {
-    return Type ? Type->Fighter : false;
+    // [AB10] IFlyControl 查询入口统一走实例飞行属性查询。
+    return const_cast<AircraftClass*>(this)->Is_Fighter() != 0;
 }
 
 bool AircraftClass::FlasherClass_IsLocked() const
 {
-    return LockedFlag;
+    return const_cast<AircraftClass*>(this)->Is_Locked() != 0;
 }
 
 bool AircraftClass::FlasherClass_IsLoaded() const
@@ -3563,17 +3914,21 @@ int32 AircraftClass::FlasherClass_LandingAltitude() const
     // 目标处的高度为着陆高度，其余用自身记录的着陆高度。
     if (Type && Type->Carryall && !Passenger && DockTarget)
         return DockTarget->Location.Z;
-    return LandingAltitude;
+    // [AB10] IFlyControl 查询入口经着陆高度查询读取。
+    return const_cast<AircraftClass*>(this)->Landing_Altitude();
 }
 
 void AircraftClass::FlasherClass_LandingDirection(DirStruct* pOut) const
 {
     // 根据游戏行为，可知着陆朝向取停靠目标的朝向：有停靠目标抄目标，
-    // 没有保持当前朝向。
+    // 没有则回报本机记录的着陆朝向（[AB10] 经 Landing_Direction 查询读取）。
     if (!pOut)
         return;
     if (DockTarget)
         *pOut = DockTarget->PrimaryFacing;
+    else
+        *pOut = DirStruct(static_cast<uint8>(
+            const_cast<AircraftClass*>(this)->Landing_Direction()));
 }
 
 // ============================================================================

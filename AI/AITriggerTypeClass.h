@@ -112,6 +112,12 @@ public:
     // asm: AITriggerTypeClass_WriteToTriggerEnable —— 场景存档时把使能位写回 INI。
     void WriteToTriggerEnable(bool enable);
 
+    // OPENYR_AITRIG_SMOKE=1 的受控评估场景（默认关闭）。
+    //   由真实评估入口 ConditionMet 调用一次；就地构造一条触发器类型与运行期
+    //   视图，走与 HouseClass_TryFindEligibleAITriggers 相同的判定/权重链，
+    //   验证本文件与 AITriggerClass 的评估辅助函数确实在链上。
+    static void RunAITriggerSmokeScenario(HouseClass* pHouse);
+
     void FormatForSaving(char* buffer, size_t size) const;
 
     AITriggerTypeClass(const char* pID) noexcept;

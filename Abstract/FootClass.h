@@ -19,7 +19,7 @@ public:
         CurrentTarget(nullptr), Transporter(nullptr),
         IsVisibleNowFlag(false), PlanningToken(-1), PlanningTokenIdx(-1), IsUnselectable(false),
         WalkFrameCounter(0), BalloonHoverTainted(false), MoveSoundPlaying(false),
-        MoveSoundCooldown(0), IsHunting(false)
+        MoveSoundCooldown(0), IsHunting(false), LastThreatCell()
     {
         // +0x578 SpeedPercentage：原版构造为 1.0（"正常速度"）。
         //   本树此前没有初始化，值域里是 0，于是 Walk/Drive 的
@@ -567,11 +567,40 @@ public:
     //   会强制带上"优先锁定可移动目标"的标志，并在找不到目标时自动摘掉。
     bool IsHunting;
 
+    // ========================================================================
+    // 跨区域威胁迁移的上一帧格缓存（asm: FootClass_UpdatePosition, asm:477319）
+    //
+    //  原版在 [esi+55Ch] 缓存单位上一帧所在的格坐标。每帧 UpdatePosition(a2==2)
+    //  时，若缓存非 (0,0)，用 MapClass::Cell_Region 比较"缓存格"与"当前格"的
+    //  区域号；跨区则先 RemoveThreatFromCell(缓存格) 再 AddThreatIntoCell(当前格)，
+    //  把本单位对格子威胁图的贡献从旧区域搬到新区域。
+    //  追加在类尾，不改动任何已有成员偏移与 vtable 顺序。
+    //  (0,0) 是 asm 里 `cmp [esi+55Ch], bx / cmp [edi+2], bx` 的"尚未缓存"哨兵。
+    // ========================================================================
+    CellStruct LastThreatCell;
+
+    // ========================================================================
+    // gamemd.exe ASM 候选符号甄别映射（wp25/foot，9 项）——实现已在本树，
+    // 这里记录对应关系以便后续维护，不新增/改动任何 vtable 槽与公共布局：
+    //   FootClass_CTOR            -> FootClass() / FootClass(noinit_t)（本文件）
+    //   FootClass_DTOR            -> virtual ~FootClass()（本文件）
+    //   FootClass_SDDTOR          -> C++ 编译器生成的标量删除析构（无需手写）
+    //   FootClass_BC              -> SetCoords_Impl / GetCoords_unknown1：
+    //                                TunnelNumber>=0 走隧道口，其余贴地/实际坐标
+    //   FootClass_DC              -> UnInit()（离队）+ ~ObjectClass()（摘显示层/占用链）
+    //   FootClass_Guard           -> FootClass::Mission_Guard()（FootClass.cpp）
+    //   InfantryClass_Guard       -> InfantryClass::Mission_Guard()（InfantryClass.cpp）
+    //   InfantryClass_StopMoving  -> StopMovingAction() + SetTarget() 的姿态复位
+    //                                （IsDeployed_Anim/IsProneNow + PlayAnim，InfantryClass.cpp）
+    //   UnitClass_Deployed        -> UnitClass::IsDeployed()（UnitClass.cpp）
+    // ========================================================================
+
 
 protected:
     explicit __forceinline FootClass(noinit_t) noexcept : TechnoClass(noinit), Pitch(0), CurrentSequence(Sequence::Ready), Locomotion(nullptr),
         Team(nullptr), NextTeamMember(nullptr), IsTeamLeader(false), Recruitable(false), Group(-1),
         IsEnteringBioReactor(false), IsEnteringBattleBunker(false), IsEnteringGarrison(false),
         CurrentTarget(nullptr), Transporter(nullptr),
-        IsVisibleNowFlag(false), PlanningToken(-1), PlanningTokenIdx(-1), IsUnselectable(false) {}
+        IsVisibleNowFlag(false), PlanningToken(-1), PlanningTokenIdx(-1), IsUnselectable(false),
+        LastThreatCell() {}
 };

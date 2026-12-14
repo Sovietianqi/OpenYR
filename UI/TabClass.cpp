@@ -98,6 +98,16 @@ void TabClass::Stop_Flash(int32 index)
         pButton->StopFlash();                  // asm: call ShapeButtonClass_F1
 }
 
+void TabFlash_Tabs(int32 index)
+{
+    TabClass::Flash_Tabs(index);
+}
+
+void TabStop_Flash(int32 index)
+{
+    TabClass::Stop_Flash(index);
+}
+
 // ============================================================================
 // asm: TabClass_SetTab (asm:83)
 //
@@ -126,8 +136,11 @@ void TabClass::SetTab(int32 tab)
 
     // asm: ShapeButtonsTabs[old] -> sub_723EB0（抬起）
     ShapeButtonClass* pOld = Tab_Get_Shape_Button(CurrentTab);
-    if (pOld != nullptr)
+    if (pOld != nullptr) {
         pOld->SetPressed(false);
+        // 抬起态回到基准位置（Draw_Me 取 X+OffsetX / Y+OffsetY）。
+        pOld->SetDrawOffset(0, 0);
+    }
 
     // asm: mov [ebp+539Ch], ebx
     CurrentTab = tab;
@@ -137,6 +150,9 @@ void TabClass::SetTab(int32 tab)
     if (pNew != nullptr)
     {
         pNew->SetPressed(true);
+        // 按下态整体下沉 1px，与 asm 的选中帧下移一致；经由绘制偏移字段
+        // 表达，避免改动按钮的布局坐标。
+        pNew->SetDrawOffset(1, 1);
         pNew->NeedsRedraw = true;              // asm: mov byte ptr [edi+1Ch],1
     }
 

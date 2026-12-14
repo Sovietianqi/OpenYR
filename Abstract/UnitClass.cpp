@@ -14,6 +14,7 @@
 #include <Abstract/UnitTypeClass.h>
 #include <Abstract/InfantryTypeClass.h>
 #include <Abstract/TechnoTypeClass.h>
+#include <Objects/PassengersClass.h>   // wp22: 乘客链查重
 #include <Combat/WeaponTypeClass.h>
 #include <Combat/WarheadTypeClass.h>
 #include <Combat/BulletClass.h>
@@ -2150,6 +2151,14 @@ float UnitClass::GetHealthRatio() const
 
 void UnitClass::Repair(int32 amount)
 {
+    // asm: TechnoClass_Update_Repair 在满血时撤掉修理态。
+    //   用 Repair_Stop 统一收口，避免逐帧状态机与一次性回血各写一份标志。
+    if (Health >= GetMaxHealth())
+    {
+        Repair_Stop();
+        return;
+    }
+
     if (amount <= 0) return;
     if (Health <= 0) return;
 
@@ -2157,7 +2166,9 @@ void UnitClass::Repair(int32 amount)
     int32 maxHp = GetMaxHealth();
     if (Health > maxHp) Health = maxHp;
 
-    RepairActive = true;
+    // 一次性回血后仍处于"被修理"态，但逐帧速率保持 0：
+    //   这里的 amount 就是本次的全部治疗量，不能让 Update_Repair 再计一遍。
+    Repair_Start(0);
 }
 
 void UnitClass::Kill()
@@ -3680,7 +3691,14 @@ bool UnitClass::ReceiveGunner(InfantryClass* pGunner)
 
     // 记下炮手，并按它的兵种切换武器档位。
     this->Gunner = pGunner;
-    this->GunnerWeaponIndex = pGunner->TechnoType != nullptr ? 0 : -1;
+
+    // asm loc_746465 / loc_7464BB：先固定切到 7 号档，再按炮手兵种的
+    // IFVMode 定最终档位。两道调用都走 SwitchGunner 的越界/类型门。
+    SwitchGunner(7);
+    int32 mode = (pGunner->TechnoType != nullptr) ? pGunner->TechnoType->IFVMode : 0;
+    if (mode < 0 || mode >= 18)
+        mode = 0;
+    SwitchGunner(mode);
 
     // 把炮手挪到本车的位置上。
     pGunner->Set_Coord(this->Get_Coord());
@@ -3704,6 +3722,10 @@ bool UnitClass::RemoveGunner(InfantryClass* pGunner)
         return false;
 
     InfantryClass* pLeaving = this->Gunner;
+
+    // asm 1706988：先让 SwitchGunner 在炮手仍在位时把档位复到 0，
+    //   再清 Gunner（函数内部的"无炮手免动"门必须在清之前越过）。
+    SwitchGunner(0);
 
     // 清掉炮手位与武器档位。
     this->Gunner            = nullptr;
@@ -3910,11 +3932,10 @@ void UnitClass::Die(TechnoClass* pKiller)
         return;
     }
 
-    // asm: UnitClass_AutoCrushSomething
-    while (this->PassengerCount > 0 && this->PassengerHead != nullptr) {
-        FootClass* pFoot = this->ExitObject();
-        (void)pFoot;
-    }
+    // asm: UnitClass_Kill_Passengers（1708014 段的载员结算）——
+    //   车毁时乘客不再被"放出来"，而是按同一凶手逐个结算死亡；
+    //   经验、残骸、触发器由 ReceiveDamage 统一处理。
+    Kill_Passengers(pKiller);
 
     // asm: UnitClass_AutoCrushSomething
     this->TechnoClass::Die(pKiller);
@@ -4822,6 +4843,37 @@ int32 UnitClass::Mission_Enter()
             SetDestination(tgt);
             return 0;
         }
+
+        // asm: UnitClass_On_Enter —— 目标是另一辆运兵车且已经贴上时，
+        //   由对方把本单位挂进乘客链。走进这条分支的单位随后处于 limbo，
+        //   本帧结束任务，避免下一帧继续朝已经"消失"的目标移动。
+        if (pTarget->WhatAmI() == AbstractType::Unit)
+        {
+            UnitClass* pTransport = static_cast<UnitClass*>(pTarget);
+            if (pTransport->On_Enter(static_cast<FootClass*>(this)))
+            {
+                SetTarget(nullptr);
+                SetMission(Mission::Stop);
+                return 1;
+            }
+        }
+
+        // asm: HouseClass_FindRepairBay → UnitClass_Mission_Enter →
+        //   TechnoClass_Repair_Start —— 贴上本方维修厂后开启逐帧维修态，
+        //   步长取类型的 GetRepairStep（与建筑维修同一个规则键）。
+        if (pTarget->WhatAmI() == AbstractType::Building)
+        {
+            BuildingClass* pBay = static_cast<BuildingClass*>(pTarget);
+            if (pBay->Type != nullptr && pBay->Type->UnitRepair
+                && (Owner == nullptr || pBay->Owner == Owner)
+                && Type != nullptr)
+            {
+                Repair_Start(Type->GetRepairStep());
+                SetTarget(nullptr);
+                SetMission(Mission::Guard);
+                return 1;
+            }
+        }
     }
 
     return FootClass::Mission_Enter();
@@ -4914,7 +4966,13 @@ int32 UnitClass::Mission_Unload()
         if (PassengerHead != nullptr)
         {
             APCOpenDoor();
-            ExitObject();
+            // asm: UnitClass_On_Exit —— 由载具侧摘链、落车旁空地并解除
+            //   运送关系（含 IFV 炮手复位）。链异常时退回旧的 ExitObject。
+            FootClass* pLeaving = static_cast<FootClass*>(PassengerHead);
+            // asm loc_73D8B7（UnitClass_Unload case 3）：卸人统一走
+            //   RemoveFirstPassenger，它还会顺带复位靠乘客供弹的武器档。
+            if (!On_Exit(pLeaving))
+                RemoveFirstPassenger();
             return 0;
         }
 
@@ -5105,6 +5163,15 @@ bool UnitClass::On_Enter(FootClass* pPassenger)
 
     TechnoClass* pTechno = pPassenger;
 
+    // asm: Passengers_IndexOf —— 同一单位不得重复挂进乘客链。
+    // 本树乘客链头就直接保存在 TechnoClass::PassengerHead，借
+    // PassengersClass 视图走同一段 1-based 查找逻辑。
+    PassengersClass view;
+    view.Capacity = (Type != nullptr) ? Type->Passengers : 0;
+    view.First = PassengerHead;
+    if (view.IndexOf(pTechno) != 0)
+        return false;
+
     pTechno->NextObject = nullptr;
     if (PassengerHead == nullptr)
     {
@@ -5119,6 +5186,19 @@ bool UnitClass::On_Enter(FootClass* pPassenger)
     }
 
     ++PassengerCount;
+
+    // asm: FootClass_EnterAsPassenger — 上车后客位要记在乘客自己身上，
+    //   否则 LetGoOfUnit / Kill_Passengers 找不到"谁运着我"。
+    pPassenger->Transporter = this;
+
+    // asm: UnitClass_ReceiveGunner（被调用方自己做类型/槽位门）：
+    //   步兵进入有武器的运兵车时同时占住炮手位，IFV 靠这一步换武器档。
+    if (pPassenger->WhatAmI() == AbstractType::Infantry
+        && Type != nullptr && Type->IsArmed && Gunner == nullptr)
+    {
+        ReceiveGunner(static_cast<InfantryClass*>(pPassenger));
+    }
+
     pPassenger->Limbo();
 
     return true;
@@ -5160,7 +5240,15 @@ bool UnitClass::On_Exit(FootClass* pPassenger)
     if (PassengerCount > 0)
         --PassengerCount;
 
+    // asm: UnitClass_RemoveGunner — IFV 炮手随乘客一起下车，武器档复位。
+    if (pPassenger->WhatAmI() == AbstractType::Infantry
+        && this->Gunner == pPassenger)
+    {
+        RemoveGunner(static_cast<InfantryClass*>(pPassenger));
+    }
+
     // 落在车旁一格，然后回到地图。
+    pPassenger->LetGoOfUnit();
     const CoordStruct here = GetCoords();
     pPassenger->Move_To(CoordStruct(here.X + 128, here.Y + 128, here.Z));
     pPassenger->Unlimbo();

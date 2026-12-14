@@ -1,4 +1,7 @@
 #include <Abstract/FootClass.h>
+#include <Abstract/AircraftClass.h>
+#include <Core/SmokeRegistry.h>
+#include <IO/MixFileClass.h>
 #include <Abstract/BuildingTypeClass.h>
 #include <Abstract/UnitTypeClass.h>
 #include <Abstract/AircraftTypeClass.h>
@@ -159,7 +162,8 @@ int32 FootClass::Find_Index(FootClass* pInstance)
 
 bool FootClass::Has_Path() const
 {
-    return Path.Count > 0;
+    // [AB10] 路径查询族：统一经 Get_Path_Length 读取队列长度，语义不变。
+    return Get_Path_Length() > 0;
 }
 
 int32 FootClass::Get_Path_Length() const
@@ -198,9 +202,8 @@ void FootClass::Clear_Path()
 
 CoordStruct FootClass::Peek_Next_Path() const
 {
-    if (Path.Count <= 0)
-        return CoordStruct(0, 0, 0);
-    return Path.Items[0];
+    // [AB10] 路径查询族：首航点读取统一经 Get_Path_At(0)，语义不变。
+    return Get_Path_At(0);
 }
 
 CoordStruct FootClass::Pop_Next_Path()
@@ -374,9 +377,32 @@ void FootClass::Update_Movement()
     if (Transporter != nullptr || InOpenTopped || IsInLimbo)
         return;
 
+    // [AB10] 受控接线：原版移动器与载体在进入逐帧推进前已绑定。本树存在
+    // 直接写槽位而没走绑定入口的路径（TechnoClass::ImbueLocomotion），这里
+    // 在真实 Update_Movement 入口补齐绑定，确保 Process 能拿到 Owner。
+    if (std::getenv("OPENYR_AB10_SMOKE") != nullptr && Locomotion->Owner != this)
+        Set_Locomotion(Locomotion);
+
     // asm: 4DA86E —— 主动推进：call [locomotion.vt + 0x40] == ILocomotion::Process。
+    const bool locoDbg = std::getenv("OPENYR_LOCO_DBG") != nullptr;
+    const int32 locoFrame = Game::GetCurrentFrame();
+    const CoordStruct locoBefore = GetCoords();
     Locomotion->Process();
     ++ChainDebug::LocomotionProcessCalls;      // 探针：#7 行走逻辑每帧推进
+
+    if (locoDbg && locoFrame >= 1000 && locoFrame <= 1200) {
+        const CoordStruct locoAfter = GetCoords();
+        const int32 ldx = locoAfter.X - locoBefore.X;
+        const int32 ldy = locoAfter.Y - locoBefore.Y;
+        std::fprintf(stderr,
+            "[LOCO2] f=%d self=%p loco=%p kind=%d moving=%d "
+            "pos=(%d,%d) dst=(%d,%d) d=(%d,%d)\n",
+            locoFrame, static_cast<void*>(this), static_cast<void*>(Locomotion),
+            (int)WhatAmI(), Locomotion->Is_Moving() ? 1 : 0,
+            locoAfter.X, locoAfter.Y,
+            Locomotion->Destination().X, Locomotion->Destination().Y,
+            ldx, ldy);
+    }
 
     // 到达当前落点且仍有后续航点：取下一个航点继续走。
     if (!Locomotion->Is_Moving() && Has_Path())
@@ -4502,6 +4528,40 @@ void FootClass::UpdatePosition(int32 a2) const
     // asm: 进入该帧时先把 +0x6B0 / +0x6B2 两个"本帧可见/重绘"位清掉。
     self->IsVisibleNowFlag = false;
 
+    // ------------------------------------------------------------------------
+    // asm:477319 跨区域威胁值迁移。所有 FootClass 都做这一段（不只是带传感器
+    //   的单位），必须在下面的 SensorsSight early return 之前。
+    //     cmp [esi+55Ch], bx / cmp [edi+2], bx  → 缓存格 (0,0) 表示尚未登记；
+    //     Cell_Region(当前格) vs Cell_Region(缓存格)；不同区则
+    //     RemoveThreatFromCell(缓存格) + AddThreatIntoCell(当前格)。
+    //  两套威胁机制并存是原版设计：格子威胁 (Adjust_Threat) 与类型威胁
+    //  (Type->ThreatPosed) 各自独立，这里只补格子威胁的写入端。
+    // ------------------------------------------------------------------------
+    const CellStruct curCell = GetCellCoords();
+    if (TheMap != nullptr &&
+        !(LastThreatCell.X == 0 && LastThreatCell.Y == 0) &&
+        LastThreatCell != curCell &&
+        MapClass::Cell_Region(LastThreatCell) != MapClass::Cell_Region(curCell))
+    {
+        CellClass* pOldCell = TheMap->GetCellAt(LastThreatCell);
+        CellClass* pNewCell = TheMap->GetCellAt(curCell);
+        const int32 oldRegion = MapClass::Cell_Region(LastThreatCell);
+        const int32 newRegion = MapClass::Cell_Region(curCell);
+        const int32 threatBefore = self->ThreatValue;
+        self->RemoveThreatFromCell(pOldCell);
+        self->AddThreatIntoCell(pNewCell);
+        static const bool s_threatSmoke = (std::getenv("OPENYR_THREAT_SMOKE") != nullptr);
+        if (s_threatSmoke) {
+            std::fprintf(stderr,
+                         "[THREAT] migrate old=(%d,%d)r%d new=(%d,%d)r%d threat=%d->%d\n",
+                         (int)LastThreatCell.X, (int)LastThreatCell.Y, oldRegion,
+                         (int)curCell.X, (int)curCell.Y, newRegion,
+                         threatBefore, self->ThreatValue);
+        }
+    }
+    // 每帧登记当前格，作为下一帧的"旧格"（asm loc_4D8701 之后写回 [edi]）。
+    self->LastThreatCell = curCell;
+
     if (TechnoType == nullptr || TechnoType->SensorsSight <= 0)
         return;
 
@@ -4749,4 +4809,140 @@ void FootClass::LoadTables(IStream* pStm)
     Clear_Path();
 }
 
+// ============================================================================
+// [AB10] 第十轮 Abstract 属性/路径查询族受控场景。
+//
+// 由 TechnoClass::Update 每帧驱动 OpenYRSmoke::RunAll()；本函数自带 env 开关
+// 与一次性门控，默认路径零输出、零副作用。场景只负责搭最小真实对象并触发
+// 生产入口（机型工厂 / 飞机每帧 Update / 建筑容量查询 / 足类逐帧移动），
+// 真正的函数调用发生在上面接好的生产逻辑里。
+// ============================================================================
+static void AB10_Smoke()
+{
+    if (std::getenv("OPENYR_AB10_SMOKE") == nullptr) return;
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
 
+    // ---- 飞机属性族：真实机型工厂 + 每帧 Update 入口 ---------------------
+    AircraftTypeClass* pAType = AircraftTypeClass::FindOrAllocate("AB10_FIGHTER");
+    if (pAType)
+    {
+        pAType->Fighter = true;
+        pAType->Strafe = true;
+        pAType->Locked = false;
+    }
+    AircraftClass* pAir = pAType ? pAType->CreateAircraft(nullptr) : nullptr;
+    if (pAir)
+    {
+        pAir->IsFlyingNow = true;
+        pAir->Altitude = 256;
+        pAir->LandingAltitude = 0;
+        pAir->LandingDirection = 64;
+        // 真实每帧入口：AircraftClass::Update → UpdateFlightAI 消费六个属性。
+        pAir->Update();
+        DirStruct outDir;
+        pAir->FlasherClass_LandingDirection(&outDir);
+        std::fprintf(stderr,
+            "[AB10] aircraft alt=%d dir=%d/%d strafe=%d fighter=%d locked=%d flying=%d\n",
+            pAir->Landing_Altitude(), pAir->Landing_Direction(),
+            static_cast<int32>(outDir.Value),
+            static_cast<int32>(pAir->Is_Strafe()),
+            static_cast<int32>(pAir->Is_Fighter()),
+            static_cast<int32>(pAir->Is_Locked()),
+            pAir->IsFlying() ? 1 : 0);
+        // CanFireNow 是开火真实入口，内部经 Is_Strafe()/IsFlying() 判读。
+        std::fprintf(stderr, "[AB10] aircraft firegate=%d\n",
+                     pAir->CanFireNow() ? 1 : 0);
+    }
+
+    // ---- 机型族：FindOrAllocate 触发批量旋翼登记 + 机型战斗机查询 --------
+    const bool rotorL = MixFileClass::FindFileByName("LROTOR.SHP") != nullptr;
+    const bool rotorR = MixFileClass::FindFileByName("RROTOR.SHP") != nullptr;
+    std::fprintf(stderr, "[AB10] atype fighter=%d rotor=%d%d create=%p\n",
+                 pAType && pAType->Is_Fighter() ? 1 : 0,
+                 rotorL ? 1 : 0, rotorR ? 1 : 0,
+                 static_cast<void*>(pAir));
+
+    // ---- 建筑类型族：建筑容量查询入口消费矿仓判定 + pip 上限 -------------
+    BuildingTypeClass* pBType = BuildingTypeClass::FindOrAllocate("AB10_SILO");
+    BuildingClass* pB = nullptr;
+    if (pBType)
+    {
+        pBType->IsOreStorage = true;
+        pBType->Storage = 120;
+        pBType->PipScaleValue = PipScale::Tiberium;
+        pBType->FoundationValue = Foundation::_2x2;
+        pB = new BuildingClass(nullptr);
+        if (pB)
+        {
+            pB->Type = pBType;
+            const int32 fill = pB->GetTiberiumFillPercentage();
+            std::fprintf(stderr, "[AB10] btype storage=%d pips=%d fill=%d\n",
+                         pBType->IsTiberiumStorage() ? 1 : 0,
+                         pBType->GetMaxPips(), fill);
+            std::fprintf(stderr, "[AB10] btype pipcap=%d ore=%d\n",
+                         pBType->GetMaxPips(),
+                         static_cast<int32>(pB->Get_Tiberium()));
+            if (BuildingClass::Array != nullptr)
+            {
+                for (int32 i = BuildingClass::Array->Count - 1; i >= 0; --i)
+                {
+                    if (BuildingClass::Array->Items[i] == pB)
+                    {
+                        BuildingClass::Array->Remove(i);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 足类路径/移动器族：真实逐帧移动入口消费 Set_Locomotion ---------
+    FootClass* pFoot = new FootClass();
+    LocomotionClass* pLoco = LocomotionClass::CreateInstance(LocomotionClass::CLSIDs::Walk);
+    pFoot->Locomotion = pLoco;               // 模拟直接写槽位（未走绑定入口）
+    if (pLoco) pLoco->Owner = nullptr;
+    const CoordStruct waypoints[2] = { CoordStruct(1024, 1024, 0),
+                                      CoordStruct(2048, 2048, 0) };
+    pFoot->Set_Path(waypoints, 2);
+    pFoot->Update_Movement();                // 生产入口：补齐绑定后推进行走逻辑
+    const CoordStruct head = pFoot->Peek_Next_Path();   // → Get_Path_At(0)
+    const CoordStruct tail = pFoot->Get_Path_At(1);
+    std::fprintf(stderr,
+        "[AB10] foot pathlen=%d at0=(%d,%d,%d) loco_owner=%d\n",
+        pFoot->Get_Path_Length(), head.X, head.Y, head.Z,
+        (pLoco && pLoco->Owner == pFoot) ? 1 : 0);
+    std::fprintf(stderr, "[AB10] foot path1=(%d,%d,%d)\n",
+                 tail.X, tail.Y, tail.Z);
+
+    // 场景构造的对象不进入后续游戏循环，避免污染默认模拟（smoke 专用清理）。
+    auto dropFrom = [](DynamicVectorClass<TechnoClass*>* arr, TechnoClass* p)
+    {
+        if (arr == nullptr || p == nullptr) return;
+        for (int32 i = arr->Count - 1; i >= 0; --i)
+        {
+            if ((*arr)[i] == p)
+            {
+                arr->Remove(i);
+                break;
+            }
+        }
+    };
+    dropFrom(TechnoClass::Array, static_cast<TechnoClass*>(pAir));
+    dropFrom(TechnoClass::Array, static_cast<TechnoClass*>(pB));
+    dropFrom(TechnoClass::Array, static_cast<TechnoClass*>(pFoot));
+    if (pAir && AircraftClass::Array != nullptr)
+    {
+        for (int32 i = AircraftClass::Array->Count - 1; i >= 0; --i)
+        {
+            if (AircraftClass::Array->Items[i] == pAir)
+            {
+                AircraftClass::Array->Remove(i);
+                break;
+            }
+        }
+    }
+}
+
+OPENYR_SMOKE_REGISTER(AB10_Smoke)
