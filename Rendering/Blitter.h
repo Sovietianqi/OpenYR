@@ -77,6 +77,12 @@ public:
     uint16 Table[MaxLevel][256];
 };
 
+// 原版全局表 AlphaLightRemap_Global（asm .data / LightConvertClass 构造时
+// 由 sub_4202F0 建立）。Alpha 族提笔器全部持有它的指针；此前本树传 nullptr，
+// 导致带 alpha 缓冲的混合退化成直接写源色。定义在 ConvertClass.cpp，首次
+// 取用时惰性 BuildTables()。
+AlphaLightingRemapClass* Global_AlphaLight_Remap();
+
 // ============================================================================
 // Blitter - Plain (non-RLE) blitter base class
 // ============================================================================
@@ -96,15 +102,20 @@ public:
                                   uint16 tint) = 0;
 
 protected:
-    // asm: Blit_Copy_Tinted 的通道混合 —— 结果 = (src + tint) / 2（逐通道）。
-    //   原版 blitter 的 tinted 版本就是这条；旧实现直接转调 Blit_Copy，
-    //   把 tint 参数整个丢掉，于是铁幕/超时空/力场染色全都不显示。
-    static uint16 Tint565(uint16 src, uint16 tint) noexcept
+    // asm 对照（gamemd.exe.asm 各 Blitter vftable 槽 +8 的实际实现）：
+    //   零售版绝大多数 Blit_Copy_Tinted 只是把 11 个实参原样转发给
+    //   [vtable+4]（Blit_Copy），多出来的 tint 实参被丢弃 —— 即 tint 对
+    //   这些提笔器是 no-op；只有 BlitTransXlatAlphaZRead（非 RLE）与
+    //   RLEBlitTransXlatAlphaZRead / ZReadWrite 真正消费 tint，且语义是
+    //   把 tint 按位 OR 进写出的 565 像素：
+    //       sub_494C40: mov ax,[eax+ebx*2]
+    //                   or  ax,[esp+14h+arg_20]   ; tint
+    //                   mov [edi],ax
+    //   （见 sub_498150 / sub_499280 的 `or dx, [esp+14h+arg_28]`）。
+    //   之前误用 (src+tint)/2 平均混合，与汇编不符，已改回位或掩码。
+    static uint16 ApplyTint(uint16 color, uint16 tint) noexcept
     {
-        const uint32 r = (((src >> 11) & 0x1Fu) + ((tint >> 11) & 0x1Fu)) >> 1;
-        const uint32 g = (((src >>  5) & 0x3Fu) + ((tint >>  5) & 0x3Fu)) >> 1;
-        const uint32 b = (( src        & 0x1Fu) + ( tint        & 0x1Fu)) >> 1;
-        return static_cast<uint16>((r << 11) | (g << 5) | b);
+        return static_cast<uint16>(color | tint);
     }
 
     static uint16* Lookup_Alpha_Remapper(int32 alvl, AlphaLightingRemapClass* remapper)
@@ -347,13 +358,9 @@ public:
                                   uint16* zbuf, uint16* abuf, int32 alvl, int32 warp,
                                   uint16 tint) override final
     {
-        if (len < 0) return;
-        auto dest = reinterpret_cast<T*>(dst);
-        while (len--)
-        {
-            *dest = Tint565(PaletteData[*src++], tint);
-            ++dest;
-        }
+        // asm: BlitPlainXlat 的 tinted 槽只是 thunk 到 Blit_Copy，忽略 tint。
+        (void)tint;
+        Blit_Copy(dst, src, len, zval, zbuf, abuf, alvl, warp);
     }
 
     virtual void Blit_Move(void* dst, BYTE* src, int32 len, int32 zval,
@@ -398,14 +405,9 @@ public:
                                   uint16* zbuf, uint16* abuf, int32 alvl, int32 warp,
                                   uint16 tint) override final
     {
-        if (len < 0) return;
-        auto dest = reinterpret_cast<T*>(dst);
-        while (len--)
-        {
-            BYTE idx = *src++;
-            if (idx) *dest = Tint565(PaletteData[idx], tint);
-            ++dest;
-        }
+        // asm: BlitTransXlat 的 tinted 槽只是 thunk 到 Blit_Copy，忽略 tint。
+        (void)tint;
+        Blit_Copy(dst, src, len, zval, zbuf, abuf, alvl, warp);
     }
 
     virtual void Blit_Move(void* dst, BYTE* src, int32 len, int32 zval,
@@ -477,8 +479,8 @@ private:
 DEFINE_BLITTER(BlitTransZRemapXlat)
 {
 public:
-    explicit BlitTransZRemapXlat(T* data, BYTE** zRemap) noexcept
-        : PaletteData(data), ZRemapTables(zRemap) {}
+    explicit BlitTransZRemapXlat(T* data, BYTE* const* zRemapSlot) noexcept
+        : PaletteData(data), ZRemapSlot(zRemapSlot) {}
     virtual ~BlitTransZRemapXlat() override final = default;
 
     virtual void Blit_Copy(void* dst, BYTE* src, int32 len, int32 zval,
@@ -486,7 +488,9 @@ public:
     {
         if (len < 0) return;
         auto dest = reinterpret_cast<T*>(dst);
-        BYTE* zrmp = (ZRemapTables && zval >= 0) ? ZRemapTables[zval] : nullptr;
+        // asm: mov eax,[ecx+4] / mov edi,[eax] —— 提笔器持有 &Convert.field_17C，
+        // 解引用一次得到当前 256 字节 z-remap 表；与 zval 无关。
+        const BYTE* zrmp = (ZRemapSlot && *ZRemapSlot) ? *ZRemapSlot : nullptr;
 
         while (len--)
         {
@@ -522,7 +526,7 @@ public:
 
 private:
     T* PaletteData;
-    BYTE** ZRemapTables;
+    BYTE* const* ZRemapSlot;
 };
 
 // ============================================================================
@@ -1912,8 +1916,8 @@ private:
 DEFINE_RLE_BLITTER(RLEBlitTransZRemapXlat)
 {
 public:
-    explicit RLEBlitTransZRemapXlat(T* data, BYTE** zRemap) noexcept
-        : PaletteData(data), ZRemapTables(zRemap) {}
+    explicit RLEBlitTransZRemapXlat(T* data, BYTE* const* zRemapSlot) noexcept
+        : PaletteData(data), ZRemapSlot(zRemapSlot) {}
     virtual ~RLEBlitTransZRemapXlat() override final = default;
 
     virtual void Blit_Copy(void* dst, BYTE* src, int32 len, int32 line,
@@ -1923,9 +1927,12 @@ public:
         auto dest = reinterpret_cast<T*>(dst);
         Process_Pre_Lines<false, false>(dest, src, len, line, zbuf, abuf);
 
-        auto handler = [this](T& d, BYTE s)
+        // asm sub_496170: mov ecx,[ebp+4] / mov ecx,[ecx] —— 解引用一次取
+        // &Convert.field_17C 指向的表；与 zbase 无关，表为空则原样查表。
+        const BYTE* const zrmp = (ZRemapSlot && *ZRemapSlot) ? *ZRemapSlot : nullptr;
+        auto handler = [this, zrmp](T& d, BYTE s)
         {
-            d = PaletteData[s];
+            d = PaletteData[zrmp ? zrmp[s] : s];
         };
         Process_Pixel_Datas<false, false>(dest, src, len, zbase, zbuf, abuf, zadjust, handler);
     }
@@ -1940,7 +1947,7 @@ public:
 
 private:
     T* PaletteData;
-    BYTE** ZRemapTables;
+    BYTE* const* ZRemapSlot;
 };
 // ============================================================================
 // 组合型提笔器（asm SelectBlitter0 的 36/45/10/20/26/37/46 槽）
@@ -1993,7 +2000,34 @@ public:
                                   uint16* zbuf, uint16* abuf, int32 alvl, int32 warp,
                                   uint16 tint) override final
     {
-        Blit_Copy(dst, src, len, zval, zbuf, abuf, alvl, warp);
+        // asm sub_494C40：与 Blit_Copy 相同，但落笔前把 tint 按位 OR 进颜色。
+        if (len < 0) return;
+        auto dest = reinterpret_cast<T*>(dst);
+        uint16* alphaTable = Lookup_Alpha_Remapper(alvl, AlphaRemap);
+        const uint16 zVal = static_cast<uint16>(zval);
+
+        while (len--)
+        {
+            const BYTE idx = *src++;
+            if (idx && ZPass(zVal, zbuf))
+            {
+                const uint16 srcColor = PaletteData[idx];
+                uint16 outColor;
+                if (alphaTable && abuf)
+                {
+                    const uint16 alpha = *abuf++;
+                    const uint16 blended = alphaTable[alpha & 0xFF];
+                    outColor = static_cast<uint16>(BlitterTables::Blend50(*dest, srcColor, blended));
+                }
+                else
+                {
+                    outColor = srcColor;
+                }
+                *dest = static_cast<T>(ApplyTint(outColor, tint));
+            }
+            ++dest;
+            if (zbuf) ++zbuf;
+        }
     }
 
     virtual void Blit_Move(void* dst, BYTE* src, int32 len, int32 zval,
@@ -2006,7 +2040,8 @@ public:
                                   uint16* zbuf, uint16* abuf, int32 alvl, int32 warp,
                                   uint16 tint) override final
     {
-        Blit_Copy(dst, src, len, zval, zbuf, abuf, alvl, warp);
+        // asm sub_494D50：tinted Move 转发到 tinted Copy 槽（[eax+8]）。
+        Blit_Copy_Tinted(dst, src, len, zval, zbuf, abuf, alvl, warp, tint);
     }
 
 private:
@@ -2083,8 +2118,8 @@ private:
 DEFINE_BLITTER(BlitTransZRemapXlatZRead)
 {
 public:
-    explicit BlitTransZRemapXlatZRead(T* data, BYTE** zRemap) noexcept
-        : PaletteData(data), ZRemapTables(zRemap) {}
+    explicit BlitTransZRemapXlatZRead(T* data, BYTE* const* zRemapSlot) noexcept
+        : PaletteData(data), ZRemapSlot(zRemapSlot) {}
     virtual ~BlitTransZRemapXlatZRead() override final = default;
 
     virtual void Blit_Copy(void* dst, BYTE* src, int32 len, int32 zval,
@@ -2092,7 +2127,9 @@ public:
     {
         if (len < 0) return;
         auto dest = reinterpret_cast<T*>(dst);
-        BYTE* zrmp = (ZRemapTables && zval >= 0) ? ZRemapTables[zval] : nullptr;
+        // asm: mov eax,[ecx+4] / mov edi,[eax] —— 提笔器持有 &Convert.field_17C，
+        // 解引用一次得到当前 256 字节 z-remap 表；与 zval 无关。
+        const BYTE* zrmp = (ZRemapSlot && *ZRemapSlot) ? *ZRemapSlot : nullptr;
         const uint16 zVal = static_cast<uint16>(zval);
 
         while (len--)
@@ -2130,15 +2167,15 @@ public:
 
 private:
     T* PaletteData;
-    BYTE** ZRemapTables;
+    BYTE* const* ZRemapSlot;
 };
 
 // --- BlitTransZRemapXlatZReadWrite ---（asm 槽 20）
 DEFINE_BLITTER(BlitTransZRemapXlatZReadWrite)
 {
 public:
-    explicit BlitTransZRemapXlatZReadWrite(T* data, BYTE** zRemap) noexcept
-        : PaletteData(data), ZRemapTables(zRemap) {}
+    explicit BlitTransZRemapXlatZReadWrite(T* data, BYTE* const* zRemapSlot) noexcept
+        : PaletteData(data), ZRemapSlot(zRemapSlot) {}
     virtual ~BlitTransZRemapXlatZReadWrite() override final = default;
 
     virtual void Blit_Copy(void* dst, BYTE* src, int32 len, int32 zval,
@@ -2146,7 +2183,9 @@ public:
     {
         if (len < 0) return;
         auto dest = reinterpret_cast<T*>(dst);
-        BYTE* zrmp = (ZRemapTables && zval >= 0) ? ZRemapTables[zval] : nullptr;
+        // asm: mov eax,[ecx+4] / mov edi,[eax] —— 提笔器持有 &Convert.field_17C，
+        // 解引用一次得到当前 256 字节 z-remap 表；与 zval 无关。
+        const BYTE* zrmp = (ZRemapSlot && *ZRemapSlot) ? *ZRemapSlot : nullptr;
         const uint16 zVal = static_cast<uint16>(zval);
 
         while (len--)
@@ -2185,16 +2224,16 @@ public:
 
 private:
     T* PaletteData;
-    BYTE** ZRemapTables;
+    BYTE* const* ZRemapSlot;
 };
 
 // --- BlitTransZRemapXlatAlpha ---（asm 槽 26）
 DEFINE_BLITTER(BlitTransZRemapXlatAlpha)
 {
 public:
-    explicit BlitTransZRemapXlatAlpha(T* data, BYTE** zRemap,
+    explicit BlitTransZRemapXlatAlpha(T* data, BYTE* const* zRemapSlot,
                                       AlphaLightingRemapClass* alphaRemap) noexcept
-        : PaletteData(data), ZRemapTables(zRemap), AlphaRemap(alphaRemap) {}
+        : PaletteData(data), ZRemapSlot(zRemapSlot), AlphaRemap(alphaRemap) {}
     virtual ~BlitTransZRemapXlatAlpha() override final = default;
 
     virtual void Blit_Copy(void* dst, BYTE* src, int32 len, int32 zval,
@@ -2202,7 +2241,9 @@ public:
     {
         if (len < 0) return;
         auto dest = reinterpret_cast<T*>(dst);
-        BYTE* zrmp = (ZRemapTables && zval >= 0) ? ZRemapTables[zval] : nullptr;
+        // asm: mov eax,[ecx+4] / mov edi,[eax] —— 提笔器持有 &Convert.field_17C，
+        // 解引用一次得到当前 256 字节 z-remap 表；与 zval 无关。
+        const BYTE* zrmp = (ZRemapSlot && *ZRemapSlot) ? *ZRemapSlot : nullptr;
         uint16* alphaTable = Lookup_Alpha_Remapper(alvl, AlphaRemap);
 
         while (len--)
@@ -2249,7 +2290,7 @@ public:
 
 private:
     T* PaletteData;
-    BYTE** ZRemapTables;
+    BYTE* const* ZRemapSlot;
     AlphaLightingRemapClass* AlphaRemap;
 };
 
@@ -2257,9 +2298,9 @@ private:
 DEFINE_BLITTER(BlitTransZRemapXlatAlphaZRead)
 {
 public:
-    explicit BlitTransZRemapXlatAlphaZRead(T* data, BYTE** zRemap,
+    explicit BlitTransZRemapXlatAlphaZRead(T* data, BYTE* const* zRemapSlot,
                                            AlphaLightingRemapClass* alphaRemap) noexcept
-        : PaletteData(data), ZRemapTables(zRemap), AlphaRemap(alphaRemap) {}
+        : PaletteData(data), ZRemapSlot(zRemapSlot), AlphaRemap(alphaRemap) {}
     virtual ~BlitTransZRemapXlatAlphaZRead() override final = default;
 
     virtual void Blit_Copy(void* dst, BYTE* src, int32 len, int32 zval,
@@ -2267,7 +2308,9 @@ public:
     {
         if (len < 0) return;
         auto dest = reinterpret_cast<T*>(dst);
-        BYTE* zrmp = (ZRemapTables && zval >= 0) ? ZRemapTables[zval] : nullptr;
+        // asm: mov eax,[ecx+4] / mov edi,[eax] —— 提笔器持有 &Convert.field_17C，
+        // 解引用一次得到当前 256 字节 z-remap 表；与 zval 无关。
+        const BYTE* zrmp = (ZRemapSlot && *ZRemapSlot) ? *ZRemapSlot : nullptr;
         uint16* alphaTable = Lookup_Alpha_Remapper(alvl, AlphaRemap);
         const uint16 zVal = static_cast<uint16>(zval);
 
@@ -2316,7 +2359,7 @@ public:
 
 private:
     T* PaletteData;
-    BYTE** ZRemapTables;
+    BYTE* const* ZRemapSlot;
     AlphaLightingRemapClass* AlphaRemap;
 };
 
@@ -2324,9 +2367,9 @@ private:
 DEFINE_BLITTER(BlitTransZRemapXlatAlphaZReadWrite)
 {
 public:
-    explicit BlitTransZRemapXlatAlphaZReadWrite(T* data, BYTE** zRemap,
+    explicit BlitTransZRemapXlatAlphaZReadWrite(T* data, BYTE* const* zRemapSlot,
                                                 AlphaLightingRemapClass* alphaRemap) noexcept
-        : PaletteData(data), ZRemapTables(zRemap), AlphaRemap(alphaRemap) {}
+        : PaletteData(data), ZRemapSlot(zRemapSlot), AlphaRemap(alphaRemap) {}
     virtual ~BlitTransZRemapXlatAlphaZReadWrite() override final = default;
 
     virtual void Blit_Copy(void* dst, BYTE* src, int32 len, int32 zval,
@@ -2334,7 +2377,9 @@ public:
     {
         if (len < 0) return;
         auto dest = reinterpret_cast<T*>(dst);
-        BYTE* zrmp = (ZRemapTables && zval >= 0) ? ZRemapTables[zval] : nullptr;
+        // asm: mov eax,[ecx+4] / mov edi,[eax] —— 提笔器持有 &Convert.field_17C，
+        // 解引用一次得到当前 256 字节 z-remap 表；与 zval 无关。
+        const BYTE* zrmp = (ZRemapSlot && *ZRemapSlot) ? *ZRemapSlot : nullptr;
         uint16* alphaTable = Lookup_Alpha_Remapper(alvl, AlphaRemap);
         const uint16 zVal = static_cast<uint16>(zval);
 
@@ -2384,7 +2429,7 @@ public:
 
 private:
     T* PaletteData;
-    BYTE** ZRemapTables;
+    BYTE* const* ZRemapSlot;
     AlphaLightingRemapClass* AlphaRemap;
 };
 

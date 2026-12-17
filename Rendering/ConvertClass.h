@@ -136,7 +136,7 @@ protected:
     // 栈垃圾指针调用 free 而 SIGSEGV（OPENYR_RENDER_SMOKE 已复现）。
     explicit ConvertClass(int) noexcept
         : BytesPerPixel(2), ShadeCount(0), FullColorData(nullptr),
-          PaletteData(nullptr), ByteColorData(nullptr), CurrentZRemap(0),
+          PaletteData(nullptr), ByteColorData(nullptr), CurrentZRemap(nullptr),
           HalfTranslucencyMask(0), QuatTranslucencyMask(0)
     {
         memset(Blitters, 0, sizeof(Blitters));
@@ -157,7 +157,10 @@ public:
     void* FullColorData;
     void* PaletteData;
     void* ByteColorData;
-    DWORD CurrentZRemap;
+    // asm ConvertClass field_17Ch：CC_Draw_Shape(arg_14) 写入的 z-remap
+    // 表指针；所有 ZRemapXlat 族提笔器持有它的地址 (&CurrentZRemap)，
+    // 每次 blit 解引用一次取当前表。
+    BYTE* CurrentZRemap;
     uint16 HalfTranslucencyMask;
     uint16 QuatTranslucencyMask;
 

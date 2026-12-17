@@ -909,7 +909,7 @@ void* IsometricTileType::GetImageData()
     //   theatreData.ext（[Theater] 段的 Extension= 键）；此处按固定表回退，
     //   与 ObjectTypeClass::TheaterSpecificID 的顺序一致。
     static const char* const kTheaterExt[6] = {
-        ".tem", ".sno", ".urb", ".des", ".lun", ".nub"
+        ".tem", ".sno", ".urb", ".des", ".nub", ".lun"
     };
 
     int32 theater = static_cast<int32>(g_Theater);

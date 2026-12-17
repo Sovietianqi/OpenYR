@@ -947,62 +947,34 @@ void Render_Frame()
     if (TheDisplay == nullptr)
         return;
 
-    // ── Phase 0: 战术层 tick（asm L751895 → TacticalClass_Update）──────────
-    //   asm 的调用点在 LogicClass_Update 第 20 步，已由那里的
-    //   TheTactical->Update() 覆盖；这里再挂一次作为渲染阶段的兜底：
-    //   Update() 内部有 `LastAIFrame == Frame` 门，同一帧不会重复执行。
-    if (TheTactical != nullptr)
-        TheTactical->Update();
-
-    // Back buffer for this frame (original: DSurface_CreatePrimary -> back
-    // buffer, blitted to screen at the end of the frame).
+    // 帧序对齐 asm GScreenClass_DrawOnTop（0x4F44xx）：
+    //   ① 战术层绘制（地形 → 对象 → 特效 → 遮罩/迷雾 → 选择/集结点）
+    //   ② UI 层绘制（侧边栏 / 雷达 / 提示 / 光标）
+    //   ③ 后台面 → 全屏面 → 宿主呈现
+    //
+    // 原版把战术层拆成 TacticalClass_Draw(tile, flag, 0/1/2) 三段并在 1、2
+    // 之间插 UI；本树尚无独立的 DSurface_Tile 脏区缓存，因此用一次完整
+    // TacticalClass::Draw() 完成 ①，再由 DisplayClass::Draw 画 ②。
+    // 旧实现依次调 Terrain/MovingAnimating/AllAlt 又让 DisplayClass::Draw
+    // 再调一次 Draw()，同一帧把地形/对象/遮罩重复画 2~3 遍：半透明与阴影
+    // 会叠加变色，且每帧多出数倍像素写入。这里压成每帧严格一遍。
+    //
+    // TacticalClass::Update() 已由 LogicClass_Update 第 20 步按 asm 调用，
+    // 渲染阶段不再重复 tick。
+    // 绘制目标必须是本帧后缓冲：原版 TacticalClass_Draw 直接取全局
+    //   DSurface_Composite（与后缓冲同一张）。本树的 DisplayClass/UI 也
+    //   通过 TacticalClass::Target_Surface() 取面，所以进绘制前先把目标面
+    //   钉到后缓冲上，否则会画到别的 DSurface 上、Flip 出来的仍是黑帧。
     DSurface* pBack = (TheGScreen != nullptr) ? TheGScreen->Get_Back_Buffer() : nullptr;
-
-    // ── Phase 1: Clear back buffer ──────────────────────────────────────
-    if (pBack != nullptr)
+    if (pBack != nullptr && pBack->Buffer != nullptr)
     {
-        pBack->Fill(0);   // black (original clears to the palette index 0)
+        if (TheTactical != nullptr)
+            TheTactical->Set_Draw_Surface(pBack);
     }
 
-    // ── Phase 2: Terrain layer (isometric tiles) ────────────────────────
-    if (TheTactical != nullptr)
-    {
-        TheTactical->Render(pBack, false, TacticalRenderMode::Terrain);
-    }
+    TheDisplay->Draw(true);
 
-    // ── Phase 3: Object layer (buildings/infantry/vehicles/aircraft) ────
-    if (TheTactical != nullptr)
-    {
-        TheTactical->Render(pBack, false, TacticalRenderMode::MovingAnimating);
-    }
-
-    // ── Phase 4: Effect layer (animations / particles / superweapons) ───
-    if (TheTactical != nullptr)
-    {
-        TheTactical->Render(pBack, false, TacticalRenderMode::AllAlt);
-    }
-
-    // ── Phase 5: Shroud / fog overlay ───────────────────────────────────
-    if (TheTactical != nullptr)
-    {
-        TheTactical->Draw_Shroud();
-        TheTactical->Draw_Fog();
-    }
-
-    // ── Phase 5.5: 输入泵 ───────────────────────────────────────────────
-    // 原版在这一步把 WndProc 收下的鼠标按键交给 DisplayClass（见
-    // GScreenClass::GetInputAndUpdate）。SDL 事件已在 ScreenOutput::Present
-    // 里即时分发；这里只跑"需要按帧推进"的部分与无头自证剧本。
-    GameInput::PerFrame();
-    GameInput::AutoplayTick();
-
-    // ── Phase 6: UI layer (radar / sidebar / cursor) ────────────────────
-    if (TheDisplay != nullptr)
-    {
-        TheDisplay->Draw(true);
-    }
-
-    // ── Phase 7: Present back buffer to screen ──────────────────────────
+    // ── Present back buffer to screen ────────────────────────────────────
     if (TheGScreen != nullptr)
     {
         TheGScreen->BlitToScreen();

@@ -1331,6 +1331,15 @@ void MapSeedClass::AddTechBuildings()
 // ============================================================================
 bool MapSeedClass::Generate()
 {
+    // asm MapSeedClass_LoadFromINI（生成链④/⑥）：打开 RMGMD.INI 读 [General]
+    // 的 RMG 参数（矿量/光照/植被/最大树数/矿区贴图名）。此前本树从没有
+    // 任何调用点装载 RMGMD.INI，随机地图相关字段恒为构造函数默认值。
+    if (CCINIClass* pRMG = CCINIClass::LoadINIFile("RMGMD.INI"))
+    {
+        LoadFromINI(pRMG);
+        CCINIClass::UnloadINIFile(pRMG);
+    }
+
     const bool ok = Generate_InitRandomMap();   // asm: call Generate_InitRandomMap(a2)
 
     if (MapType == 3 || MapType == 4) {

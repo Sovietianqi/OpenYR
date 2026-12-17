@@ -156,13 +156,13 @@ InfantryClass::~InfantryClass()
 // ============================================================================
 // IPersistStream
 // ============================================================================
-HRESULT __stdcall InfantryClass::Load(IStream* pStm)
+HRESULT InfantryClass::Load(IStream* pStm)
 {
     if (!pStm) return E_POINTER;
     return FootClass::Load(pStm);
 }
 
-HRESULT __stdcall InfantryClass::Save(IStream* pStm, BOOL fClearDirty)
+HRESULT InfantryClass::Save(IStream* pStm, BOOL fClearDirty)
 {
     if (!pStm) return E_POINTER;
     return FootClass::Save(pStm, fClearDirty);

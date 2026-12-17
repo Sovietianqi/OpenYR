@@ -29,6 +29,8 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <windows.h>
+#include "Game/Game.h"
 #else
 #include <sys/stat.h>
 #endif
@@ -337,6 +339,147 @@ bool WriteBMP(const std::string& path, const Surface* pSource, int32 bpp, int32 
 }
 
 // ----------------------------------------------------------------------------
+// Win32 GDI 呈现后端（仅 Windows 且未启用 SDL2 时编译）
+//
+// 原版通过 DirectDraw 把主面送到显示器；本工程保留 Game::hWnd 作为真实
+// Win32 窗口，在无 SDL2 时用 GDI 把 16bpp(565) 帧缓冲转换为 32bpp DIB 并
+// StretchDIBits 到客户区。每帧顺带泵一次窗口消息，保证 WM_PAINT/关闭/键盘
+// 消息被处理、窗口不会假死。像素内容与内存帧缓冲逐点一致（只做 5/6/5→
+// 8/8/8 满量程展开，与 BMP 导出同一公式），不改变任何引擎绘制语义。
+// ----------------------------------------------------------------------------
+#if defined(_WIN32) && !defined(OPENYR_HAVE_SDL2)
+
+std::vector<uint32> s_GdiPixels;
+int32 s_GdiWidth  = 0;
+int32 s_GdiHeight = 0;
+bool  s_GdiFailed = false;
+
+void PumpWindowsMessages()
+{
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+    {
+        if (msg.message == WM_QUIT)
+            g_QuitRequested = true;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+void PresentGDI(const Surface* pSource)
+{
+    if (s_GdiFailed) return;
+
+    PumpWindowsMessages();
+
+    HWND hwnd = static_cast<HWND>(Game::hWnd);
+    if (hwnd == nullptr || !IsWindow(hwnd)) return;
+
+    const int32 width  = pSource->Width;
+    const int32 height = pSource->Height;
+    if (width <= 0 || height <= 0) return;
+
+    const int32 bpp = SurfaceBytesPerPixel(pSource);
+    const int32 pitch = (pSource->Pitch > 0) ? pSource->Pitch : width * bpp;
+
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (s_GdiWidth != width || s_GdiHeight != height || s_GdiPixels.size() != count)
+    {
+        s_GdiPixels.resize(count);
+        s_GdiWidth = width;
+        s_GdiHeight = height;
+    }
+
+    const BYTE* base = static_cast<const BYTE*>(pSource->Buffer);
+    uint32* out = s_GdiPixels.data();
+
+    for (int32 y = 0; y < height; ++y)
+    {
+        const BYTE* row = base + static_cast<size_t>(y) * static_cast<size_t>(pitch);
+        uint32* dst = out + static_cast<size_t>(y) * static_cast<size_t>(width);
+        if (bpp == 2)
+        {
+            const uint16* px = reinterpret_cast<const uint16*>(row);
+            for (int32 x = 0; x < width; ++x)
+            {
+                const uint32 v = px[x];
+                const uint32 r5 = (v >> 11) & 0x1Fu;
+                const uint32 g6 = (v >> 5) & 0x3Fu;
+                const uint32 b5 = v & 0x1Fu;
+                const uint32 r = (r5 << 3) | (r5 >> 2);
+                const uint32 g = (g6 << 2) | (g6 >> 4);
+                const uint32 b = (b5 << 3) | (b5 >> 2);
+                dst[x] = (r << 16) | (g << 8) | b;   // DIB 内存序 B,G,R,X
+            }
+        }
+        else if (bpp == 4)
+        {
+            const uint32* px = reinterpret_cast<const uint32*>(row);
+            for (int32 x = 0; x < width; ++x)
+                dst[x] = px[x] & 0x00FFFFFFu;
+        }
+        else
+        {
+            for (int32 x = 0; x < width; ++x)
+            {
+                const uint32 v = row[x];
+                dst[x] = (v << 16) | (v << 8) | v;
+            }
+        }
+    }
+
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) return;
+    const int32 cw = rc.right - rc.left;
+    const int32 ch = rc.bottom - rc.top;
+    if (cw <= 0 || ch <= 0) return;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = width;
+    bmi.bmiHeader.biHeight      = -height;   // top-down
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC hdc = GetDC(hwnd);
+    if (hdc == nullptr)
+    {
+        s_GdiFailed = true;
+        std::fprintf(stderr, "[PRESENT] GetDC failed; GDI backend disabled\n");
+        return;
+    }
+
+    SetStretchBltMode(hdc, COLORONCOLOR);
+    const int32 drawn = StretchDIBits(
+        hdc, 0, 0, cw, ch,
+        0, 0, width, height,
+        out, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    ReleaseDC(hwnd, hdc);
+
+    if (drawn == 0)
+    {
+        s_GdiFailed = true;
+        std::fprintf(stderr, "[PRESENT] StretchDIBits failed; GDI backend disabled\n");
+    }
+}
+
+void ShutdownGDI()
+{
+    s_GdiPixels.clear();
+    s_GdiWidth = 0;
+    s_GdiHeight = 0;
+    s_GdiFailed = false;
+}
+
+#else
+
+void PresentGDI(const Surface*) {}
+void ShutdownGDI() {}
+
+#endif
+
+// ----------------------------------------------------------------------------
 // SDL2 窗口后端（OPENYR_HAVE_SDL2 未定义时全部编译掉）
 // ----------------------------------------------------------------------------
 #if defined(OPENYR_HAVE_SDL2)
@@ -580,7 +723,11 @@ void Present(Surface* pSource)
         TraceFrame(pSource, bpp, pitch, s_Frames, s_CrcTrace);
 
     // 宿主窗口（宏未开时为空实现）。
+#if defined(_WIN32) && !defined(OPENYR_HAVE_SDL2)
+    PresentGDI(pSource);
+#else
     PresentSDL(pSource);
+#endif
 
     // BMP 调试导出。
     if (s_DumpEnabled && !s_DumpFailed && s_DumpLimit > 0 &&
@@ -608,6 +755,7 @@ void Shutdown()
     if (s_Shutdown) return;
 
     ShutdownSDL();
+    ShutdownGDI();
 
     s_DumpEnabled = false;
     s_Shutdown = true;

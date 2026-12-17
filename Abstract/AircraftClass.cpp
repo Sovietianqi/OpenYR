@@ -926,13 +926,13 @@ AircraftClass::~AircraftClass()
 // ============================================================================
 // IPersistStream
 // ============================================================================
-HRESULT __stdcall AircraftClass::Load(IStream* pStm)
+HRESULT AircraftClass::Load(IStream* pStm)
 {
     if (!pStm) return E_POINTER;
     return FootClass::Load(pStm);
 }
 
-HRESULT __stdcall AircraftClass::Save(IStream* pStm, BOOL fClearDirty)
+HRESULT AircraftClass::Save(IStream* pStm, BOOL fClearDirty)
 {
     if (!pStm) return E_POINTER;
     return FootClass::Save(pStm, fClearDirty);
@@ -999,32 +999,32 @@ bool AircraftClass::IsOnFloor() const
 // ============================================================================
 // IFlyControl interface
 // ============================================================================
-int32 __stdcall AircraftClass::Landing_Altitude()
+int32 AircraftClass::Landing_Altitude()
 {
     return LandingAltitude;
 }
 
-int32 __stdcall AircraftClass::Landing_Direction()
+int32 AircraftClass::Landing_Direction()
 {
     return LandingDirection;
 }
 
-LONG __stdcall AircraftClass::Is_Loaded()
+LONG AircraftClass::Is_Loaded()
 {
     return IsLoaded ? 1 : 0;
 }
 
-LONG __stdcall AircraftClass::Is_Strafe()
+LONG AircraftClass::Is_Strafe()
 {
     return IsStrafe ? 1 : 0;
 }
 
-LONG __stdcall AircraftClass::Is_Fighter()
+LONG AircraftClass::Is_Fighter()
 {
     return IsFighter ? 1 : 0;
 }
 
-LONG __stdcall AircraftClass::Is_Locked()
+LONG AircraftClass::Is_Locked()
 {
     return LockedFlag ? 1 : 0;
 }

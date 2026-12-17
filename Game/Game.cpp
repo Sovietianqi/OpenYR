@@ -2186,8 +2186,11 @@ bool Game::IsJabberEnabled()
 void Game::ReloadNeutralMIX()
 {
     // 根据游戏行为，可知重载中立包先放旧包再挂新包，槽里始终只有一份。
+    // asm Game_ReloadNeutralMIX：优先 NTRLMD.MIX，缺席才退 NEUTRAL.MIX。
     ReleaseNeutralMIX();
-    Game_pNeutralMix = new MixFileClass("NEUTRAL.MIX");
+    Game_pNeutralMix = MixFileClass::TryMount("NTRLMD.MIX");
+    if (Game_pNeutralMix == nullptr)
+        Game_pNeutralMix = MixFileClass::TryMount("NEUTRAL.MIX");
 }
 
 void Game::ReleaseNeutralMIX()
@@ -2866,13 +2869,65 @@ void Game::UnloadGUISHPs()
 bool Game::Load_ARTMD_INI()
 {
     // 根据游戏行为，可知 artmd.ini 由统一的装载入口读入并挂在全局
-    // art 槽上；装载失败时保留上一次的内容。
-    CCINIClass* pINI = CCINIClass::LoadINIFile("ARTMD.INI");
-    return pINI != nullptr;
+    // art 槽（ART_INI）上；装载失败时保留上一次的内容。
+    // 旧实现新建临时 CCINIClass 读完即漏，既没进 INI_Art 又浪费一次解析。
+    CCFileClass file("ARTMD.INI");
+    if (!file.IsAvailable())
+        return false;
+    return CCINIClass::INI_Art.ReadCCFile(&file, false, false);
 }
+
+namespace {
+// Game_LoadUI 按当前阵营切换的玩家侧 MIX（asm: MixFile_SIDEC_02DMD /
+// MixFile_SIDEC_02D / MixFile_SIDENC_02D）。与 NEUTRAL 一样是全局句柄槽，
+// 换阵营时先释放旧的再挂新的，避免注册表堆积重复档案。
+MixFileClass* g_pSideMdMix = nullptr;
+MixFileClass* g_pSideMix   = nullptr;
+MixFileClass* g_pSideNcMix = nullptr;
+
+void Release_Side_Mixes()
+{
+    if (g_pSideMdMix) { delete g_pSideMdMix; g_pSideMdMix = nullptr; }
+    if (g_pSideMix)   { delete g_pSideMix;   g_pSideMix   = nullptr; }
+    if (g_pSideNcMix) { delete g_pSideNcMix; g_pSideNcMix = nullptr; }
+}
+
+void Mount_Side_Mixes(int32 side)
+{
+    // asm Game_LoadUI：side==2（尤里）先归一成 1；档名参数是 side+1。
+    if (side == 2)
+        side = 1;
+    const int32 idx = side + 1;
+
+    Release_Side_Mixes();
+
+    char name[64];
+    std::snprintf(name, sizeof(name), "SIDEC%02dMD.MIX", static_cast<int>(idx));
+    g_pSideMdMix = MixFileClass::TryMount(name);
+    std::snprintf(name, sizeof(name), "SIDEC%02d.MIX", static_cast<int>(idx));
+    g_pSideMix = MixFileClass::TryMount(name);
+    std::snprintf(name, sizeof(name), "SIDENC%02d.MIX", static_cast<int>(idx));
+    g_pSideNcMix = MixFileClass::TryMount(name);
+}
+}  // namespace
 
 void Game::LoadUI()
 {
+    // asm Game_LoadUI：挂当前阵营的侧边栏 MIX 后把 UIMD.INI 读进 UI_INI。
+    if (Game_pNeutralMix == nullptr)
+        ReloadNeutralMIX();
+
+    const int32 side = (TheScenario != nullptr)
+                           ? static_cast<int32>(TheScenario->PlayerSideIndex)
+                           : 0;
+    Mount_Side_Mixes(side);
+
+    {
+        CCFileClass uiFile("UIMD.INI");
+        if (uiFile.IsAvailable())
+            CCINIClass::INI_UIMD.ReadCCFile(&uiFile, false, false);
+    }
+
     // 根据游戏行为，可知 UI 装载按次序走数据文件、贴图、调色板三步。
     LoadUI_LoadFiles();
     LoadPCXFiles();

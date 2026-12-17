@@ -345,6 +345,16 @@ void FontClass::Draw_Glyph(int32 charIndex, Surface* pSurface,
 
         const uint8* pRow = pGlyph + row * bytesPerRow;
         BYTE* pDstLine = static_cast<BYTE*>(pSurface->Buffer) + dstY * surfPitch;
+        const int32 bpp = pSurface->GetBytesPerPixel();
+        // 8bpp 面直接写调色板索引；16bpp（本引擎战术面默认）按 8bit 灰度
+        // 展开成 565，避免旧实现按单字节像素写到 x/2 偏移处把画面写花。
+        const uint16 color565 = static_cast<uint16>(
+            ((static_cast<uint32>(color) & 0xF8u) << 8) |
+            ((static_cast<uint32>(color) & 0xFCu) << 3) |
+            ((static_cast<uint32>(color) & 0xF8u) >> 3));
+        const uint32 color32 = (static_cast<uint32>(color) << 16) |
+                               (static_cast<uint32>(color) << 8) |
+                               static_cast<uint32>(color);
 
         // Iterate over each pixel column of the glyph.
         for (int32 col = 0; col < glyphW; ++col) {
@@ -358,7 +368,13 @@ void FontClass::Draw_Glyph(int32 charIndex, Surface* pSurface,
             int32 bitIndex  = 7 - (col % 8);
             if (byteIndex < bytesPerRow) {
                 if (pRow[byteIndex] & (1 << bitIndex)) {
-                    pDstLine[dstX] = color;
+                    if (bpp == 1) {
+                        pDstLine[dstX] = color;
+                    } else if (bpp == 2) {
+                        *reinterpret_cast<uint16*>(pDstLine + dstX * 2) = color565;
+                    } else if (bpp == 4) {
+                        *reinterpret_cast<uint32*>(pDstLine + dstX * 4) = color32;
+                    }
                 }
             }
         }

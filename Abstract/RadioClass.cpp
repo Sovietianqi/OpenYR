@@ -136,7 +136,7 @@ RadioClass::~RadioClass()
 //   from live traffic.  OpenYR stores object *ids* instead of raw pointers and
 //   resolves them with AbstractClass::Get_Instance (the swizzle step).
 // =============================================================================
-HRESULT __stdcall RadioClass::Load(IStream* pStm)
+HRESULT RadioClass::Load(IStream* pStm)
 {
     if (!pStm) return E_POINTER;
 
@@ -182,7 +182,7 @@ HRESULT __stdcall RadioClass::Load(IStream* pStm)
 //
 //   Same as Load: LastCommands is not serialised.
 // =============================================================================
-HRESULT __stdcall RadioClass::Save(IStream* pStm, BOOL fClearDirty)
+HRESULT RadioClass::Save(IStream* pStm, BOOL fClearDirty)
 {
     if (!pStm) return E_POINTER;
 

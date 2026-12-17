@@ -62,12 +62,16 @@ BitFontStruct* BitText_LoadFNTFile(const char* pFname)
 
         if (magic == 0x546E6F66) {                      // 'fonT'
             // 固定头：4..18h 直接映射到描述符对应槽。
-            font->Field_08 = *reinterpret_cast<const int32*>(hdr + 0x0C);
+                font->Field_08 = *reinterpret_cast<const int32*>(hdr + 0x0C);
             font->Field_0C = *reinterpret_cast<const int32*>(hdr + 0x10);
             font->Field_04 = *reinterpret_cast<const int32*>(hdr + 0x08);
             font->Field_00 = *reinterpret_cast<const int32*>(hdr + 0x04);
             font->CharSize = *reinterpret_cast<const int32*>(hdr + 0x18);
             font->CharCount = *reinterpret_cast<const int32*>(hdr + 0x14);
+            // 防止后续 count*size 溢出（生产级防御；正常资产均为小值）
+            if (font->CharSize < 0 || font->CharCount < 0 ||
+                (font->CharSize != 0 && font->CharCount > 0x7FFFFFFF / font->CharSize))
+                goto errout;
             if (file.ReadNextBytes(glyph, 0x20000) != 0x20000)
                 goto errout;
             goto readchars;
@@ -87,13 +91,17 @@ BitFontStruct* BitText_LoadFNTFile(const char* pFname)
         nChars = *reinterpret_cast<const int32*>(nh + 0x14);
 
         // asm: lea ecx,[eax+eax*2] / shl ecx,2 —— nChars*12 的区间表
+        if (nChars < 0)                                 // 防御：负数区间数
+            goto errout;
         entries = static_cast<uint8*>(std::malloc(
             static_cast<size_t>(static_cast<uint32>(nChars)) * 12u));
         if (!entries)                                   // asm: cmp edi,ebp / jz errout
             goto errout;
         file.MoveFilePointer(*reinterpret_cast<const int32*>(nh + 0x1C), 0);
-        if (file.ReadNextBytes(entries, nChars * 12) != nChars * 12)
+        if (nChars > 0 && file.ReadNextBytes(entries, nChars * 12) != nChars * 12) {
+            std::free(entries);
             goto errout;
+        }
         font->CharCount = 0;                            // asm: [esi+10h] = 0
 
         // 每个 12 字节区间 {word base, dword first, dword last} 折进索引
@@ -170,7 +178,7 @@ done:                                                  // asm: lct_Done
 // ----------------------------------------------------------------------------
 BitTextClass::BitTextClass(const char* pFilename) noexcept
     : Field_04(nullptr)
-    , Field_08(0)
+    , Field_08(nullptr)
     , Field_0C(0)
     , Field_10(0)
     , Field_14(0)
@@ -193,8 +201,8 @@ BitTextClass::BitTextClass(const char* pFilename) noexcept
     if (Field_04 != nullptr) {
         Field_18 = Field_04->Field_04;                  // asm: mov ecx,[eax+4] / [esi+18h]
         Field_1C = Field_04->Field_0C;                  // asm: mov edx,[eax+0Ch] / [esi+1Ch]
-        // 降级点：asm 随后 call sub_434700(this)（按字模重建位图属性），
-        // 本树尚无该子程序，字模已完整落在描述符里，留待渲染层接入。
+        CharHeight = Field_1C;                          // 行高槽（asm 读 [font+1Ch]）
+        BuildInvertedMask();                            // asm: call sub_434700(this)
     }
     // asm: loc_4338FB —— 失败分支只把上面那组初值再写一遍，此处构造已置同值。
 }
@@ -204,6 +212,10 @@ BitTextClass::BitTextClass(const char* pFilename) noexcept
 BitTextClass::~BitTextClass()
 {
     // asm 先无条件释放 [esi+8]（本树的 +08 槽从不分配，故无动作）。
+    if (Field_08 != nullptr) {
+        std::free(Field_08);
+        Field_08 = nullptr;
+    }
     if (Field_04 != nullptr) {
         if (Field_04->GlyphIndex)
             YRMemory::Deallocate(Field_04->GlyphIndex);
@@ -214,11 +226,67 @@ BitTextClass::~BitTextClass()
     }
 }
 
+// asm sub_4346C0：GlyphIndex[(uint16)ch] 给出 1 基字模号，乘 CharSize 加上
+// CharData 基址。返回 nullptr 表示该字符没有字模。
+const uint8* BitTextClass::Get_Char_Data(char ch) const
+{
+    if (Field_04 == nullptr || Field_04->GlyphIndex == nullptr)
+        return nullptr;
+    const uint16 glyph = Field_04->GlyphIndex[static_cast<uint8>(ch)];
+    if (glyph == 0)
+        return nullptr;
+    const int32 size = Field_04->CharSize;
+    if (size <= 0 || Field_04->CharData == nullptr)
+        return nullptr;
+    const int32 offset = static_cast<int32>(glyph - 1) * size;
+    return Field_04->CharData + offset;
+}
+
+// 字符宽度：每个字模首个字节存像素宽，步进再加字距 Field_2C。
+// 与 asm sub_433CF0 的测宽循环一致：
+//   mov cl,[eax] ; eax = cl ; edx = [this+2Ch] ; esi += edx+eax
 int32 BitTextClass::Get_Char_Width(char ch) const
 {
-    (void)ch;
-    // asm: width = widthTable[(uint8)ch]
-    return 0;
+    const uint8* pGlyph = Get_Char_Data(ch);
+    if (pGlyph == nullptr)
+        return 0;
+    return static_cast<int32>(pGlyph[0]) + Field_2C;
+}
+
+// asm sub_434700：以字符 0xB0（实心块）的字模生成反色掩码缓冲，
+// 布局 = [widthByte][~bitmap..., rows*bytesPerRow]，大小 rows*bytesPerRow+2。
+void BitTextClass::BuildInvertedMask()
+{
+    if (Field_08 != nullptr) {
+        std::free(Field_08);
+        Field_08 = nullptr;
+    }
+    if (Field_04 == nullptr)
+        return;
+
+    const int32 rows = Field_04->Field_08;
+    const int32 cols = Field_04->Field_04;
+    if (rows <= 0 || cols <= 0)
+        return;
+    const int64 total = static_cast<int64>(rows) * cols;
+    if (total > 0x7FFFFFF0)
+        return;
+
+    uint8* pBuf = static_cast<uint8*>(std::malloc(static_cast<size_t>(total) + 2u));
+    if (pBuf == nullptr)
+        return;
+    Field_08 = pBuf;
+
+    const uint8* pGlyph = Get_Char_Data(static_cast<char>(0xB0));
+    if (pGlyph == nullptr)
+        return;
+
+    pBuf[0] = pGlyph[0];
+    const uint8* pSrc = pGlyph + 1;
+    uint8* pDst = pBuf + 1;
+    const int32 count = static_cast<int32>(total);
+    for (int32 i = 0; i < count; ++i)
+        pDst[i] = static_cast<uint8>(~pSrc[i]);
 }
 
 // ----------------------------------------------------------------------------

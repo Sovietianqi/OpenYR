@@ -510,6 +510,19 @@ bool ScenarioClass::Read_Scenario_INI(const char* pFilename)
         Instance->ClearClasses();
     }
 
+    // asm Read_Scenario -> sub_552CC0：读场景前先把 LOADMD.MIX / LOAD.MIX
+    // 挂上（载入界面/过场资源；零售里 LOADMD.MIX 常嵌套在 RA2MD.MIX 内，
+    // CCFileClass 的 MIX 注册表会穿透）。缺席不影响场景读取。
+    {
+        static bool s_LoadMixesMounted = false;
+        if (!s_LoadMixesMounted)
+        {
+            MixFileClass::TryMount("LOADMD.MIX");
+            MixFileClass::TryMount("LOAD.MIX");
+            s_LoadMixesMounted = true;
+        }
+    }
+
     // asm: CCFileClass_CTOR(&ccFile, filename)  —— 文件名作为构造函数源串
     CCFileClass ccFile(pFilename);
 
@@ -534,6 +547,14 @@ bool ScenarioClass::Read_Scenario_INI(const char* pFilename)
                                    : sizeof(Instance->FileName) - 1;
         std::memcpy(Instance->FileName, pFilename, copyLen);
         Instance->FileName[copyLen] = '\0';
+
+        // asm: Scenario->MapFileName 保存场景档路径，同时是 MISSIONMD.INI
+        // 的节名（Name/Briefing/UIName 等任务文本）。
+        const size_t mapLen = (len < sizeof(Instance->MapFileName) - 1)
+                                  ? len
+                                  : sizeof(Instance->MapFileName) - 1;
+        std::memcpy(Instance->MapFileName, pFilename, mapLen);
+        Instance->MapFileName[mapLen] = '\0';
     }
 
     // asm: INIClass_ReadScenario(&ccINI)  —— 第二个参数 IsRandom = 0
@@ -580,6 +601,49 @@ bool ScenarioClass::Read_Scenario_INI(const char* pFilename)
                       static_cast<unsigned>(Instance->SpecialFlags.Raw),
                       static_cast<int>(Instance->NumberStartingPoints),
                       wpDefined);
+
+        // asm INIClass_ReadScenario：MISSIONMD.INI 按 Scenario->MapFileName
+        // 作节名，补 Name / Briefing / UIName 等任务文本（缺键保持原值）。
+        if (CCINIClass* pMission = CCINIClass::LoadINIFile("MISSIONMD.INI"))
+        {
+            const char* sec = Instance->MapFileName;
+            if (pMission->SectionExists(sec))
+            {
+                if (pMission->KeyExists(sec, "Name"))
+                    pMission->GetUnicodeString(sec, "Name", L"",
+                                               Instance->Name,
+                                               sizeof(Instance->Name) /
+                                                   sizeof(Instance->Name[0]) - 1);
+
+                if (pMission->KeyExists(sec, "Briefing"))
+                {
+                    pMission->ReadString(sec, "Briefing", "",
+                                         Instance->BriefingCSF,
+                                         sizeof(Instance->BriefingCSF));
+                    if (Instance->BriefingCSF[0] != '\0')
+                    {
+                        // Get_String 目前是桩（返回 pKey），这里直接把 ASCII
+                        // 档转成宽字符落到 Briefing，保证文本可见。
+                        const char* src = Instance->BriefingCSF;
+                        size_t i = 0;
+                        for (; src[i] != '\0' &&
+                               i < (sizeof(Instance->Briefing) /
+                                    sizeof(Instance->Briefing[0])) - 1; ++i)
+                        {
+                            Instance->Briefing[i] =
+                                static_cast<wchar_t>(static_cast<unsigned char>(src[i]));
+                        }
+                        Instance->Briefing[i] = L'\0';
+                    }
+                }
+
+                if (pMission->KeyExists(sec, "UIName"))
+                    pMission->ReadString(sec, "UIName", "",
+                                         Instance->UIName,
+                                         sizeof(Instance->UIName));
+            }
+            CCINIClass::UnloadINIFile(pMission);
+        }
     }
 
     // ccFile / ccINI 在此按 C++ 规则析构，对应 asm 的两段手工析构。

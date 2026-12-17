@@ -892,6 +892,8 @@ public:
         Buffer = nullptr;
         IsAllocated = false;
         AlphaBuffer = nullptr;
+        Left = 0;
+        Top = 0;
     }
 
     void Allocate(int32 w, int32 h)
@@ -902,7 +904,15 @@ public:
         Pitch = w * 2;
         size_t size = static_cast<size_t>(w) * h * 2;
         Buffer = YRMemory::Allocate(size);
-        if (Buffer) memset(Buffer, 0, size);
+        if (Buffer)
+        {
+            // asm ASurface::ASurface：建面后 FillRect(..., 0x7F)（2bpp 面即
+            // 每像素写一个 word 0x007F），alpha 缓冲默认半透明基准 0x7F；
+            // 旧实现 memset 0 会让默认 alpha 变成全透明。
+            uint16* px = reinterpret_cast<uint16*>(Buffer);
+            const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < count; ++i) px[i] = 0x007F;
+        }
         AlphaBuffer = reinterpret_cast<uint16*>(Buffer);
         IsAllocated = true;
     }
@@ -922,6 +932,8 @@ public:
     }
 
     uint16* AlphaBuffer;
+    int32 Left;
+    int32 Top;
 };
 
 // ============================================================================
@@ -1137,6 +1149,10 @@ public:
 
 // asm: .data 的 dword_887644 —— 全局唯一的战术视口 z 缓冲。
 extern ZBufferClass* ZBuffer_Global;
+
+// asm: dword_87E8A4 —— 战术视口 alpha 缓冲（ASurface，2bpp，每像素低字节是
+// alpha）。由 Set_View_Dimensions 重建；CC_Draw_Shape 逐行把它传给提笔器。
+extern ASurface* ABuffer_Global;
 
 // ============================================================================
 // LTRBStruct - left, top, right, bottom bounds

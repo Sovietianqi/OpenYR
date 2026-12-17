@@ -64,9 +64,16 @@ public:
     int32 Get_Char_Width(char ch) const;
     int32 Get_Char_Height() const { return CharHeight; }
 
+    // asm sub_4346C0：按字符取打包字模数据指针；未登记/无字体返回 nullptr。
+    const uint8* Get_Char_Data(char ch) const;
+
+private:
+    void BuildInvertedMask();
+public:
+
     // ---- original field offsets -------------------------------------------
     BitFontStruct* Field_04;   // asm +0x04 字模描述符（BitText_LoadFNTFile 的返回值）
-    int32   Field_08;       // asm +0x08
+    uint8*  Field_08;       // asm +0x08 sub_434700 反色字模掩码缓冲（malloc）
     int32   Field_0C;       // asm +0x0C
     int32   Field_10;       // asm +0x10
     int32   Field_14;       // asm +0x14

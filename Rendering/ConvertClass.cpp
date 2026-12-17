@@ -47,7 +47,7 @@ ConvertClass::ConvertClass(
     , FullColorData(nullptr)
     , PaletteData(nullptr)
     , ByteColorData(nullptr)
-    , CurrentZRemap(0)
+    , CurrentZRemap(nullptr)
     , HalfTranslucencyMask(0)
     , QuatTranslucencyMask(0)
     , Palette(srcPalette)
@@ -189,24 +189,33 @@ void ConvertClass::BuildTranslucencyMasks()
     QuatTranslucencyMask = 0x7BEF;
 }
 
+AlphaLightingRemapClass* Global_AlphaLight_Remap()
+{
+    static AlphaLightingRemapClass s_table;
+    static const bool s_built = []() { s_table.BuildTables(); return true; }();
+    (void)s_built;
+    return &s_table;
+}
+
 void ConvertClass::BuildBlitters(DSurface* pSurface, bool skipBlitters)
 {
     if (!PaletteData || skipBlitters) return;
 
     uint16* pal = reinterpret_cast<uint16*>(PaletteData);
+    AlphaLightingRemapClass* const pAlphaRemap = Global_AlphaLight_Remap();
 
     // Build plain blitters array
     Blitters[0]  = new BlitTransXlat<uint16>(pal);
     Blitters[1]  = new BlitTransRemapXlat<uint16>(pal, nullptr);
-    Blitters[2]  = new BlitTransZRemapXlat<uint16>(pal, nullptr);
+    Blitters[2]  = new BlitTransZRemapXlat<uint16>(pal, &CurrentZRemap);
     Blitters[3]  = new BlitTransLucent25<uint16>(pal, QuatTranslucencyMask);
     Blitters[4]  = new BlitTransLucent50<uint16>(pal, HalfTranslucencyMask);
     Blitters[5]  = new BlitTransLucent75<uint16>(pal, QuatTranslucencyMask);
     Blitters[6]  = new BlitTransDarken<uint16>(pal, 0xFFFF);
-    Blitters[7]  = new BlitTransXlatAlpha<uint16>(pal, nullptr);
-    Blitters[8]  = new BlitTransLucent25Alpha<uint16>(pal, QuatTranslucencyMask, nullptr);
-    Blitters[9]  = new BlitTransLucent50Alpha<uint16>(pal, HalfTranslucencyMask, nullptr);
-    Blitters[10] = new BlitTransLucent75Alpha<uint16>(pal, QuatTranslucencyMask, nullptr);
+    Blitters[7]  = new BlitTransXlatAlpha<uint16>(pal, pAlphaRemap);
+    Blitters[8]  = new BlitTransLucent25Alpha<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
+    Blitters[9]  = new BlitTransLucent50Alpha<uint16>(pal, HalfTranslucencyMask, pAlphaRemap);
+    Blitters[10] = new BlitTransLucent75Alpha<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
     Blitters[11] = new BlitTransXlatZRead<uint16>(pal);
     Blitters[12] = new BlitTransLucent25ZRead<uint16>(pal, QuatTranslucencyMask);
     Blitters[13] = new BlitTransLucent50ZRead<uint16>(pal, HalfTranslucencyMask);
@@ -215,22 +224,22 @@ void ConvertClass::BuildBlitters(DSurface* pSurface, bool skipBlitters)
     Blitters[16] = new BlitPlainXlat<uint16>(pal);
     Blitters[17] = new BlitTransDarkenZRead<uint16>(pal, 0xFFFF);
     Blitters[18] = new BlitTransDarkenZReadWrite<uint16>(pal, 0xFFFF);
-    Blitters[19] = new BlitPlainXlatAlpha<uint16>(pal, nullptr);
+    Blitters[19] = new BlitPlainXlatAlpha<uint16>(pal, pAlphaRemap);
     Blitters[20] = new BlitPlainXlatZRead<uint16>(pal);
     Blitters[21] = new BlitPlainXlatZReadWrite<uint16>(pal);
     Blitters[22] = new BlitTransRemapDest<uint16>(pal, nullptr);
 
     // ---- 组合槽 23..29 ---------------------------------------------------
-    // 对应 asm SelectBlitter0 的 36/45/10/20/26/37/46 号槽。z-remap 表由
-    // CC_Draw_Shape 通过 Convert->CurrentZRemap 提供，这里先置空（与
-    // BlitTransZRemapXlat 的建法一致：nullptr 时退化为普通查表）。
-    Blitters[23] = new BlitTransXlatAlphaZRead<uint16>(pal, nullptr);
-    Blitters[24] = new BlitTransXlatAlphaZReadWrite<uint16>(pal, nullptr);
-    Blitters[25] = new BlitTransZRemapXlatZRead<uint16>(pal, nullptr);
-    Blitters[26] = new BlitTransZRemapXlatZReadWrite<uint16>(pal, nullptr);
-    Blitters[27] = new BlitTransZRemapXlatAlpha<uint16>(pal, nullptr, nullptr);
-    Blitters[28] = new BlitTransZRemapXlatAlphaZRead<uint16>(pal, nullptr, nullptr);
-    Blitters[29] = new BlitTransZRemapXlatAlphaZReadWrite<uint16>(pal, nullptr, nullptr);
+    // 对应 asm SelectBlitter0 的 36/45/10/20/26/37/46 号槽。asm 构造时
+    // 把 &this+17Ch 传给提笔器（lea edx,[esi+17Ch]），CC_Draw_Shape 再把
+    // arg_14 写进该槽，因此这里统一传 &CurrentZRemap。
+    Blitters[23] = new BlitTransXlatAlphaZRead<uint16>(pal, pAlphaRemap);
+    Blitters[24] = new BlitTransXlatAlphaZReadWrite<uint16>(pal, pAlphaRemap);
+    Blitters[25] = new BlitTransZRemapXlatZRead<uint16>(pal, &CurrentZRemap);
+    Blitters[26] = new BlitTransZRemapXlatZReadWrite<uint16>(pal, &CurrentZRemap);
+    Blitters[27] = new BlitTransZRemapXlatAlpha<uint16>(pal, &CurrentZRemap, pAlphaRemap);
+    Blitters[28] = new BlitTransZRemapXlatAlphaZRead<uint16>(pal, &CurrentZRemap, pAlphaRemap);
+    Blitters[29] = new BlitTransZRemapXlatAlphaZReadWrite<uint16>(pal, &CurrentZRemap, pAlphaRemap);
 
     // ---- 组合槽 30..46 ---------------------------------------------------
     // 对应 asm SelectBlitter0 的 14/15/16、21/22/23、30/31、38..43、47/48/49。
@@ -238,25 +247,25 @@ void ConvertClass::BuildBlitters(DSurface* pSurface, bool skipBlitters)
     // 语义推导见 Rendering/Blitter.h 末尾的注释块。
     // 掩码沿用同档 Lucent 的既有取值（QuatTranslucencyMask 是 25/75 两档共用
     // 的那个"低 2 位清零"掩码，HalfTranslucencyMask 是 50 档的"低 1 位清零"）。
-    Blitters[30] = new BlitTransLucent75ZReadWarp<uint16>(pal, QuatTranslucencyMask, nullptr);
-    Blitters[31] = new BlitTransLucent50ZReadWarp<uint16>(pal, HalfTranslucencyMask, nullptr);
-    Blitters[32] = new BlitTransLucent25ZReadWarp<uint16>(pal, QuatTranslucencyMask, nullptr);
+    Blitters[30] = new BlitTransLucent75ZReadWarp<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
+    Blitters[31] = new BlitTransLucent50ZReadWarp<uint16>(pal, HalfTranslucencyMask, pAlphaRemap);
+    Blitters[32] = new BlitTransLucent25ZReadWarp<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
 
-    Blitters[33] = new BlitTransLucent75ZReadWrite<uint16>(pal, QuatTranslucencyMask, nullptr);
-    Blitters[34] = new BlitTransLucent50ZReadWrite<uint16>(pal, HalfTranslucencyMask, nullptr);
-    Blitters[35] = new BlitTransLucent25ZReadWrite<uint16>(pal, QuatTranslucencyMask, nullptr);
+    Blitters[33] = new BlitTransLucent75ZReadWrite<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
+    Blitters[34] = new BlitTransLucent50ZReadWrite<uint16>(pal, HalfTranslucencyMask, pAlphaRemap);
+    Blitters[35] = new BlitTransLucent25ZReadWrite<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
 
-    Blitters[36] = new BlitTransLucent75AlphaZRead<uint16>(pal, QuatTranslucencyMask, nullptr);
-    Blitters[37] = new BlitTransLucent50AlphaZRead<uint16>(pal, HalfTranslucencyMask, nullptr);
-    Blitters[38] = new BlitTransLucent25AlphaZRead<uint16>(pal, QuatTranslucencyMask, nullptr);
+    Blitters[36] = new BlitTransLucent75AlphaZRead<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
+    Blitters[37] = new BlitTransLucent50AlphaZRead<uint16>(pal, HalfTranslucencyMask, pAlphaRemap);
+    Blitters[38] = new BlitTransLucent25AlphaZRead<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
 
-    Blitters[39] = new BlitTransLucent75AlphaZReadWarp<uint16>(pal, QuatTranslucencyMask, nullptr);
-    Blitters[40] = new BlitTransLucent50AlphaZReadWarp<uint16>(pal, HalfTranslucencyMask, nullptr);
-    Blitters[41] = new BlitTransLucent25AlphaZReadWarp<uint16>(pal, QuatTranslucencyMask, nullptr);
+    Blitters[39] = new BlitTransLucent75AlphaZReadWarp<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
+    Blitters[40] = new BlitTransLucent50AlphaZReadWarp<uint16>(pal, HalfTranslucencyMask, pAlphaRemap);
+    Blitters[41] = new BlitTransLucent25AlphaZReadWarp<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
 
-    Blitters[42] = new BlitTransLucent75AlphaZReadWrite<uint16>(pal, QuatTranslucencyMask, nullptr);
-    Blitters[43] = new BlitTransLucent50AlphaZReadWrite<uint16>(pal, HalfTranslucencyMask, nullptr);
-    Blitters[44] = new BlitTransLucent25AlphaZReadWrite<uint16>(pal, QuatTranslucencyMask, nullptr);
+    Blitters[42] = new BlitTransLucent75AlphaZReadWrite<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
+    Blitters[43] = new BlitTransLucent50AlphaZReadWrite<uint16>(pal, HalfTranslucencyMask, pAlphaRemap);
+    Blitters[44] = new BlitTransLucent25AlphaZReadWrite<uint16>(pal, QuatTranslucencyMask, pAlphaRemap);
 
     // 写 alpha 的两个（asm 槽 30/31）：不读 palette，只写 abuf。
     Blitters[45] = new BlitTransXlatWriteAlpha<uint16>(pal);
@@ -268,11 +277,12 @@ void ConvertClass::BuildBlitters(DSurface* pSurface, bool skipBlitters)
     //   48 BlitTranslucent50NonzeroAlpha —— palette + 50% 掩码
     //   49 BlitTranslucent50ZeroAlpha    —— palette + alpha remap 表
     // 原版构造：47 只传 ConvertClass*，48 传 (ConvertClass*, WORD mask)，
-    // 49 传 (ConvertClass*, AlphaLightingRemapClass*)。AlphaLightRemap_Global
-    // 在本工程尚未建模，与其它 Alpha 族一样传 nullptr（退化为普通查表）。
+    // 49 传 (ConvertClass*, AlphaLightingRemapClass*)。全 Alpha 族统一接
+    // Global_AlphaLight_Remap()（asm 的 AlphaLightRemap_Global，按魔数除法
+    // 预计算 255×256 表；此前传 nullptr 会退化成不透明直接写源色）。
     Blitters[47] = new BlitTranslucentWriteAlpha<uint16>(pal);
     Blitters[48] = new BlitTranslucent50NonzeroAlpha<uint16>(pal, HalfTranslucencyMask);
-    Blitters[49] = new BlitTranslucent50ZeroAlpha<uint16>(pal, nullptr);
+    Blitters[49] = new BlitTranslucent50ZeroAlpha<uint16>(pal, pAlphaRemap);
 
     // Build RLE blitters
     RLEBlitters[0]  = new RLEBlitTransLucent25<uint16>(pal, QuatTranslucencyMask);
@@ -280,12 +290,12 @@ void ConvertClass::BuildBlitters(DSurface* pSurface, bool skipBlitters)
     RLEBlitters[2]  = new RLEBlitTransLucent75<uint16>(pal, QuatTranslucencyMask);
     RLEBlitters[3]  = new RLEBlitTransDarken<uint16>(pal, 0xFFFF);
     RLEBlitters[4]  = new RLEBlitTransXlat<uint16>(pal);
-    RLEBlitters[5]  = new RLEBlitTransXlatAlpha<uint16>(pal, nullptr);
+    RLEBlitters[5]  = new RLEBlitTransXlatAlpha<uint16>(pal, pAlphaRemap);
     RLEBlitters[6]  = new RLEBlitTransXlatZRead<uint16>(pal);
     RLEBlitters[7]  = new RLEBlitTransXlatZReadWrite<uint16>(pal);
     RLEBlitters[8]  = new RLEBlitTransRemapXlat<uint16>(pal, nullptr);
     RLEBlitters[9]  = new RLEBlitTransRemapDest<uint16>(pal, nullptr);
-    RLEBlitters[10] = new RLEBlitTransZRemapXlat<uint16>(pal, nullptr);
+    RLEBlitters[10] = new RLEBlitTransZRemapXlat<uint16>(pal, &CurrentZRemap);
 }
 
 // ============================================================================

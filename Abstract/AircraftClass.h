@@ -20,8 +20,8 @@ public:
     // ========================================================================
     // IPersistStream
     // ========================================================================
-    virtual HRESULT __stdcall Load(IStream* pStm) override;
-    virtual HRESULT __stdcall Save(IStream* pStm, BOOL fClearDirty) override;
+    virtual HRESULT Load(IStream* pStm) override;
+    virtual HRESULT Save(IStream* pStm, BOOL fClearDirty) override;
 
     // ========================================================================
     // Destructor
@@ -41,12 +41,12 @@ public:
     // ========================================================================
     // IFlyControl
     // ========================================================================
-    virtual int32 __stdcall Landing_Altitude() override;
-    virtual int32 __stdcall Landing_Direction() override;
-    virtual LONG __stdcall Is_Loaded() override;
-    virtual LONG __stdcall Is_Strafe() override;
-    virtual LONG __stdcall Is_Fighter() override;
-    virtual LONG __stdcall Is_Locked() override;
+    virtual int32 Landing_Altitude() override;
+    virtual int32 Landing_Direction() override;
+    virtual LONG Is_Loaded() override;
+    virtual LONG Is_Strafe() override;
+    virtual LONG Is_Fighter() override;
+    virtual LONG Is_Locked() override;
 
     // ========================================================================
     // AircraftClass virtuals

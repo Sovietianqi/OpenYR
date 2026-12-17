@@ -246,13 +246,13 @@ BuildingClass::~BuildingClass()
 // ============================================================================
 // IPersistStream
 // ============================================================================
-HRESULT __stdcall BuildingClass::Load(IStream* pStm)
+HRESULT BuildingClass::Load(IStream* pStm)
 {
     if (!pStm) return E_POINTER;
     return TechnoClass::Load(pStm);
 }
 
-HRESULT __stdcall BuildingClass::Save(IStream* pStm, BOOL fClearDirty)
+HRESULT BuildingClass::Save(IStream* pStm, BOOL fClearDirty)
 {
     if (!pStm) return E_POINTER;
     return TechnoClass::Save(pStm, fClearDirty);

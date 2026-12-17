@@ -1136,7 +1136,7 @@ void ObjectTypeClass::Unload_5F77F0()
 void ObjectTypeClass::TheaterSpecificID(const char* pBase, int32 idxTheater, char* pOut) const
 {
     (void)this;
-    static const char* const TheaterExts[] = { ".TMP", ".SNO", ".URB", ".DES", ".LUN", ".NUB" };
+    static const char* const TheaterExts[] = { ".TMP", ".SNO", ".URB", ".DES", ".NUB", ".LUN" };
     const char* pExt = TheaterExts[0];
     if (idxTheater >= 0 && idxTheater < 6) {
         pExt = TheaterExts[idxTheater];

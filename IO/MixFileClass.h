@@ -147,6 +147,10 @@ public:
 
     explicit MixFileClass(const char* pFileName);
 
+    // 便利入口：挂载成功返回已注册对象，档案缺失/损坏返回 nullptr。
+    // 等价于 asm 里 CCFileClass::Is_Available 判真后再 new MixFileClass。
+    static MixFileClass* TryMount(const char* pFileName);
+
  // MixFileClass_CTOR - the two-argument form.  pKey is the
     // archive's encryption key, handed to PKStraw_SetKey when the header's
     // flag bit marks the index as encrypted.  A missing or empty key leaves

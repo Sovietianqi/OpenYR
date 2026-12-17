@@ -16,6 +16,10 @@
 #include <Audio/VoxClass.h>
 #include <Audio/ThemeClass.h>
 #include <INI/INIClass.h>
+#include <IO/CCFileClass.h>
+#include <IO/FileSystem.h>
+#include <IO/MixFileClass.h>
+#include <Scenario/CampaignClass.h>
 #include <Game/Externs.h>
 #include <Game/LogicClass.h>
 
@@ -23,6 +27,7 @@
 #include <cstring>
 #include <ctime>
 #include <cstdio>
+#include <string>
 
 // ============================================================================
 // GameInit.cpp - Game initialization and main loop implementation
@@ -256,10 +261,19 @@ void Init_Game_Load()
     // reference in rules(md).ini, art(md).ini and the unit data files is
     // resolved through the index built here.
     if (g_SoundINIFile && g_SoundINIFile[0]) {
-        CCINIClass* pSoundINI = CCINIClass::LoadINIFile(g_SoundINIFile);
-        if (pSoundINI != nullptr) {
+        if (CCINIClass* pSoundINI = CCINIClass::LoadINIFile(g_SoundINIFile)) {
             VocClass::CreateFromINIList(pSoundINI);
+            CCINIClass::UnloadINIFile(pSoundINI);
         }
+    }
+
+    // asm InitGame: EVAMD.INI -> VoxClass_CreateFromINIList（EVA 语音定义）。
+    if (CCINIClass* pEvaINI = CCINIClass::LoadINIFile("EVAMD.INI")) {
+        VoxClass::CreateFromINIList(pEvaINI);
+        CCINIClass::UnloadINIFile(pEvaINI);
+    } else if (CCINIClass* pEvaBase = CCINIClass::LoadINIFile("EVA.INI")) {
+        VoxClass::CreateFromINIList(pEvaBase);
+        CCINIClass::UnloadINIFile(pEvaBase);
     }
 
 }
@@ -404,6 +418,16 @@ void Init_Sound()
     // 这些文件都可能在 MIX 里，CCFileClass 会穿过去；缺失时只影响可听性，
     // 不影响逻辑（回归 CRC 不受任何影响）。
 
+    // 0) 音频档案：asm Audio_Init 先挂 AUDIOMD.MIX，缺席才退 AUDIO.MIX，
+    //    之后 Audio_Load("audio") 才能经 MIX 注册表找到 audio.idx / audio.bag。
+    static bool s_AudioMixMounted = false;
+    if (!s_AudioMixMounted)
+    {
+        if (MixFileClass::TryMount("AUDIOMD.MIX") == nullptr)
+            MixFileClass::TryMount("AUDIO.MIX");
+        s_AudioMixMounted = true;
+    }
+
     // 1) 采样索引表（名字 → audio.idx 下标）
     Audio_LoadSampleIndex("audio.idx", "");
 
@@ -417,11 +441,17 @@ void Init_Sound()
         }
     }
 
-    // 3) EVA 语音表（ra2md.ini 的 [DialogList]）
-    if (CCINIClass* pLangINI = CCINIClass::LoadINIFile("ra2md.ini"))
+    // 3) EVA 语音表：asm InitGame 读 EVAMD.INI（缺省退 EVA.INI）后交给
+    //    VoxClass_CreateFromINIList。ra2md.ini 是客户端设置档，不是 EVA 表。
+    if (CCINIClass* pEvaINI = CCINIClass::LoadINIFile("EVAMD.INI"))
     {
-        VoxClass::CreateFromINIList(pLangINI);
-        CCINIClass::UnloadINIFile(pLangINI);
+        VoxClass::CreateFromINIList(pEvaINI);
+        CCINIClass::UnloadINIFile(pEvaINI);
+    }
+    else if (CCINIClass* pEvaBase = CCINIClass::LoadINIFile("EVA.INI"))
+    {
+        VoxClass::CreateFromINIList(pEvaBase);
+        CCINIClass::UnloadINIFile(pEvaBase);
     }
 
     // 3b) 主题曲播放列表（THEMEMD.INI 的 [Themes]）。
@@ -801,11 +831,67 @@ void Init_Countries()
 
 void Init_Campaign()
 {
-    // In the original game, this loads:
-    // - Campaign progression data
-    // - Mission list
-    // - Campaign-specific briefings
-    // - Campaign save/load state
+    // asm Init_Campaigns：扫描磁盘 BATTLEMD*.INI，逐个 CCINIClass::Load 后
+    // 立刻 CampaignClass_CreateFromINIList；若这些档案里没有精确的
+    // BATTLEMD.INI，再经 CCFileClass（磁盘→MIX）补装一份 BATTLEMD.INI。
+    // 战役定义就来自这里，之前该函数是空壳，CampaignClass::Array 永远为空。
+    std::string chosen[64];
+    int32 count = 0;
+    bool sawBase = false;
+
+    // 只扫当前目录（原版 FindFirstFileA("BATTLEMD*.INI") 的行为）。
+    FileFindClass finder;
+    if (finder.FindFirst("BATTLEMD*.INI"))
+    {
+        do
+        {
+            if (finder.IsDirectory() || finder.IsHidden())
+                continue;
+            const char* pName = finder.GetFileName();
+            if (pName == nullptr || pName[0] == '\0')
+                continue;
+            if (count < static_cast<int32>(sizeof(chosen) / sizeof(chosen[0])))
+            {
+                chosen[count++] = pName;
+                if (_strcmpi(pName, "BATTLEMD.INI") == 0)
+                    sawBase = true;
+            }
+        }
+        while (finder.FindNext());
+    }
+
+    // 排序保证多次运行结果一致（readdir 顺序不稳定）。
+    for (int32 i = 1; i < count; ++i)
+    {
+        std::string key = chosen[i];
+        int32 j = i - 1;
+        while (j >= 0 && _strcmpi(chosen[j].c_str(), key.c_str()) > 0)
+        {
+            chosen[j + 1] = chosen[j];
+            --j;
+        }
+        chosen[j + 1] = key;
+    }
+
+    for (int32 i = 0; i < count; ++i)
+    {
+        CCINIClass* pINI = CCINIClass::LoadINIFile(chosen[i].c_str());
+        if (pINI == nullptr)
+            continue;
+        CampaignClass::CreateFromINIList(pINI);
+        CCINIClass::UnloadINIFile(pINI);
+    }
+
+    if (!sawBase)
+    {
+        // CCFileClass：磁盘缺席时穿 MIX 取 BATTLEMD.INI。
+        CCINIClass* pBase = CCINIClass::LoadINIFile("BATTLEMD.INI");
+        if (pBase != nullptr)
+        {
+            CampaignClass::CreateFromINIList(pBase);
+            CCINIClass::UnloadINIFile(pBase);
+        }
+    }
 }
 
 // ============================================================================

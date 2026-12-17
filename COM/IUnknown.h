@@ -140,10 +140,10 @@ public:
 
 class IFlyControl : public IUnknown {
 public:
-    virtual int32 __stdcall Landing_Altitude() { return 0; }
-    virtual int32 __stdcall Landing_Direction() { return 0; }
-    virtual LONG __stdcall Is_Loaded() { return 0; }
-    virtual LONG __stdcall Is_Strafe() { return 0; }
-    virtual LONG __stdcall Is_Fighter() { return 0; }
-    virtual LONG __stdcall Is_Locked() { return 0; }
+    virtual int32 Landing_Altitude() { return 0; }
+    virtual int32 Landing_Direction() { return 0; }
+    virtual LONG Is_Loaded() { return 0; }
+    virtual LONG Is_Strafe() { return 0; }
+    virtual LONG Is_Fighter() { return 0; }
+    virtual LONG Is_Locked() { return 0; }
 };

@@ -635,7 +635,7 @@ enum class DamageAreaResult : int32 {
 // Theater types
 enum class TheaterType : int32 {
     Temperate = 0, Snow = 1, Urban = 2, Desert = 3,
-    Lunar = 4, NewUrban = 5
+    NewUrban = 4, Lunar = 5
 };
 
 // Armor types

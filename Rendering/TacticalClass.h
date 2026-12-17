@@ -34,14 +34,25 @@ struct TacticalSelectableStruct
 // ============================================================================
 // TacticalRenderMode - Rendering mode for tactical map
 // ============================================================================
+// 枚举值与 asm TacticalClass_Draw 的第三参数（arg_8）逐值对应：
+//   0 = 地形缓冲准备（原版在 DSurface_Tile/Composite 间切换并预清脏区）
+//   1 = 地形层（画 tiles 并合成到主面，随后 UI 由调用者绘制）
+//   2 = 对象/特效/遮罩等顶层（画在 UI 之上，不重画地形）
+//   3 = 完整一次（地形 + 对象 + 遮罩/选择等，单趟版本）
+// 原版 GScreenClass_DrawOnTop 依次调 0 → 1 → UI → 2。
+// All/Terrain 等旧名保留为别名（Terrain 仍是 1，Objects 与旧
+// MovingAnimating 同为 2，All 与旧 AllAlt 同为 3）。
 enum class TacticalRenderMode : int32
 {
-    All = 0,
+    TerrainPrep = 0,
     Terrain = 1,
-    MovingAnimating = 2,
-    AllAlt = 3,
+    Objects = 2,
+    All = 3,
     StopDrawing = 4,
     Mode5 = 5,
+
+    MovingAnimating = 2,
+    AllAlt = 3,
 };
 
 // ============================================================================
@@ -155,6 +166,9 @@ public:
     Surface* Target_Surface();
 
     void Draw();
+    // 顶层（对象/特效/遮罩/网格/选择/集结点）—— Draw() 的第二半段，
+    // 也供 asm 模式 2 单独调用（UI 画完之后叠加）。
+    void Draw_Top_Layer();
     void Draw_Overlay();
     void Draw_Ground_Decals();
     void Draw_Objects();

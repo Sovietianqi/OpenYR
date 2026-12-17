@@ -21,8 +21,8 @@ public:
     // ========================================================================
     // IPersistStream
     // ========================================================================
-    virtual HRESULT __stdcall Load(IStream* pStm) override;
-    virtual HRESULT __stdcall Save(IStream* pStm, BOOL fClearDirty) override;
+    virtual HRESULT Load(IStream* pStm) override;
+    virtual HRESULT Save(IStream* pStm, BOOL fClearDirty) override;
 
     // ========================================================================
     // Destructor

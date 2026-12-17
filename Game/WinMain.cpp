@@ -111,6 +111,8 @@
     #include <cstdlib>
     #include <ctime>
     #include <cstdio>
+    #include <dirent.h>
+    #include <sys/stat.h>
 #endif
 
 #include <cstring>
@@ -118,6 +120,7 @@
 #include <ctime>
 #include <cctype>
 #include <vector>
+#include <algorithm>
 
 // ── asm: IsoMapPack5 的 LZO 解压入口 ─────────────────────────────────────
 //   原版 DisplayClass::Read_INI 用 LZOStraw 解 [IsoMapPack5] 的 UU 块；
@@ -1336,19 +1339,35 @@ static const char BUILTIN_RULES_INI[] =
 //   还是躺在 ra2md.mix 里都能读到。
 // ───────────────────────────────────────────────────────────────────────────
 
+// 读取一份 INI：先按原路径（散装磁盘优先、MIX 兜底，CCFileClass 的真实
+// 语义），裸档名再补试 ./ra2md/ 子目录（YR 的常见部署形态），最后才落回
+// MIX 注册表直接按 CRC 取。与 asm 的 CCFileClass + MixFileClass 链一致。
 static bool Load_INI_Source(const char* pFileName, CCINIClass& target)
 {
     if (pFileName == nullptr || pFileName[0] == '\0')
         return false;
 
-    // CCFileClass::Open 已经是「MIX 注册表优先、磁盘兜底」，所以这里不再做
-    // 纯磁盘的 FileExists 预判——否则规则表在 ra2md.mix 里时会被直接跳过。
     {
         CCFileClass file(pFileName);
         if (target.ReadCCFile(&file, false, false))
             return true;
     }
 
+    // 裸文件名（不含目录分隔符）：再试 ./ra2md/<name>。
+    bool bare = (std::strchr(pFileName, '/') == nullptr &&
+                 std::strchr(pFileName, '\\') == nullptr);
+    if (bare)
+    {
+        char alt[MAX_PATH_LEN];
+        std::snprintf(alt, sizeof(alt), "ra2md/%s", pFileName);
+        CCFileClass file(alt);
+        if (target.ReadCCFile(&file, false, false))
+            return true;
+    }
+
+    // CCFileClass::Open 是「磁盘优先、MIX 第二」；磁盘与子目录都没有时它
+    // 已经查过 MIX，这里再直接按 CRC 取一次只是双保险（兼容某些只挂在
+    // 辅助注册表里的档案）。
     MixFileClass* pMix = MixFileClass::FindFileByName(pFileName);
     if (pMix == nullptr)
         return false;
@@ -1362,6 +1381,113 @@ static bool Load_INI_Source(const char* pFileName, CCINIClass& target)
                                           static_cast<size_t>(size), false);
     YRMemory::Deallocate(pData);
     return ok;
+}
+
+// ---------------------------------------------------------------------------
+// 目录枚举：收集名字匹配 <prefix>*<suffix>（大小写不敏感）的普通文件。
+// 原版用 Win32 FindFirstFileA("RULEMD*.INI")；Linux 下 FileFindClass 的
+// 通配实现只认 "*.ext" 后缀式，所以这里自己扫目录，保证跨平台一致。
+// ---------------------------------------------------------------------------
+static void Collect_Matching_Files(const char* pPrefix, const char* pSuffix,
+                                   std::vector<std::string>& out,
+                                   bool includeSubDir)
+{
+    static const char* const kDirs[] = { "", "ra2md/" };
+    const int32 dirCount = includeSubDir ? 2 : 1;
+
+    for (int32 d = 0; d < dirCount; ++d)
+    {
+        const char* dir = kDirs[d];
+        const char* scanDir = (dir[0] == '\0') ? "." : dir;
+
+        std::vector<std::string> names;
+
+#if defined(_WIN32)
+        char search[MAX_PATH_LEN];
+        std::snprintf(search, sizeof(search), "%s\\*", scanDir);
+        WIN32_FIND_DATAA fd;
+        std::memset(&fd, 0, sizeof(fd));
+        HANDLE h = ::FindFirstFileA(search, &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    continue;
+                names.push_back(fd.cFileName);
+            }
+            while (::FindNextFileA(h, &fd));
+            ::FindClose(h);
+        }
+#else
+        DIR* pDir = ::opendir(scanDir);
+        if (pDir == nullptr)
+            continue;
+        struct dirent* pEntry = nullptr;
+        while ((pEntry = ::readdir(pDir)) != nullptr)
+        {
+            if (pEntry->d_name[0] == '.')
+                continue;
+            char full[MAX_PATH_LEN];
+            std::snprintf(full, sizeof(full), "%s/%s", scanDir, pEntry->d_name);
+            struct stat st;
+            if (::stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+            names.push_back(pEntry->d_name);
+        }
+        ::closedir(pDir);
+#endif
+
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            const char* n = names[i].c_str();
+            const size_t nlen = names[i].size();
+            const size_t plen = std::strlen(pPrefix);
+            const size_t slen = std::strlen(pSuffix);
+            if (nlen < plen + slen)
+                continue;
+
+            bool match = true;
+            for (size_t k = 0; k < plen; ++k)
+            {
+                if (std::tolower(static_cast<unsigned char>(n[k])) !=
+                    std::tolower(static_cast<unsigned char>(pPrefix[k])))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match)
+                continue;
+            const char* tail = n + nlen - slen;
+            for (size_t k = 0; k < slen; ++k)
+            {
+                if (std::tolower(static_cast<unsigned char>(tail[k])) !=
+                    std::tolower(static_cast<unsigned char>(pSuffix[k])))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match)
+                continue;
+
+            std::string full(names[i]);
+            if (dir[0] != '\0')
+                full = std::string(dir) + names[i];
+            out.push_back(full);
+        }
+    }
+
+    // 去重 + 字典序，保证多次运行选择结果确定（readdir 顺序不稳定）。
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+
+static const char* Base_Name(const std::string& path)
+{
+    const size_t pos = path.find_last_of("/\\");
+    return (pos == std::string::npos) ? path.c_str() : path.c_str() + pos + 1;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1420,6 +1546,13 @@ static bool Try_Load_Rules_File(const char* pPath)
     return true;
 }
 
+static bool   s_ArtIniResolved = false;
+static bool   s_ArtIniLoaded   = false;
+
+// 原版 Init_Rules：先扫描磁盘上的 RULEMD*.INI（mod 可以放多份规则），
+// 若其中没有 RULESMD.INI 再经 CCFileClass（磁盘/MIX）补装一份；只有一份
+// 时直接用它，多份时原版弹对话框让玩家选。无界面/自动化路径给出确定的
+// 选择：优先精确的 RULESMD.INI，否则取字典序第一份，并落日志说明。
 static void Resolve_Rules_INI()
 {
     if (s_RulesIniResolved)
@@ -1429,27 +1562,7 @@ static void Resolve_Rules_INI()
     if (CCINIClass::INI_Rules == nullptr)
         CCINIClass::INI_Rules = new CCINIClass();
 
-    // 原版文件名的优先序：rulesmd.ini（YR）→ rules.ini（RA2）。
-    static const char* const kRulesNames[] = { "rulesmd.ini", "rules.ini" };
-
-    // 搜索序（与需求一致）：./ → ./ra2md/ → OPENYR_RULES 指定路径。
-    //   "" 与 "ra2md/" 两项即可覆盖当前目录与 YR 常见的 ra2md/ 子目录；
-    //   同一目录下的两个文件名按 YR 优先。
-    static const char* const kRulesDirs[] = { "", "ra2md/" };
-
-    for (int32 d = 0; d < 2; ++d)
-    {
-        for (int32 n = 0; n < 2; ++n)
-        {
-            char candidate[MAX_PATH_LEN];
-            std::snprintf(candidate, sizeof(candidate), "%s%s",
-                          kRulesDirs[d], kRulesNames[n]);
-            if (Try_Load_Rules_File(candidate))
-                return;
-        }
-    }
-
-    // 最后一条显式路径：OPENYR_RULES（可指向任意目录 / 任意文件名）。
+    // 0) 显式覆盖：OPENYR_RULES 优先（可指向任意目录 / 文件名）。
     const char* pEnvRules = std::getenv("OPENYR_RULES");
     if (pEnvRules != nullptr && pEnvRules[0] != '\0')
     {
@@ -1463,7 +1576,62 @@ static void Resolve_Rules_INI()
         LogMessage(msg);
     }
 
-    // 散装文件没有，再查已挂载的 MIX（ra2md.mix 内含 rulesmd.ini 的部署形态）。
+    // 1) 固定档名：rulesmd.ini（YR）→ rules.ini（RA2），./ → ./ra2md/。
+    static const char* const kRulesNames[] = { "rulesmd.ini", "rules.ini" };
+    static const char* const kRulesDirs[]  = { "", "ra2md/" };
+
+    for (int32 d = 0; d < 2; ++d)
+    {
+        for (int32 n = 0; n < 2; ++n)
+        {
+            char candidate[MAX_PATH_LEN];
+            std::snprintf(candidate, sizeof(candidate), "%s%s",
+                          kRulesDirs[d], kRulesNames[n]);
+            if (Try_Load_Rules_File(candidate))
+                return;
+        }
+    }
+
+    // 2) 原版主路径：RULEMD*.INI 通配扫描（mod 规则档），优先 RULESMD.INI。
+    {
+        std::vector<std::string> files;
+        Collect_Matching_Files("rulemd", ".ini", files, true);
+
+        std::string chosen;
+        int32 validCount = 0;
+        for (size_t i = 0; i < files.size(); ++i)
+        {
+            CCFileClass probe(files[i].c_str());
+            if (!probe.IsAvailable())
+                continue;
+            CCINIClass probeINI;
+            if (!probeINI.ReadCCFile(&probe, false, false))
+                continue;
+            ++validCount;
+            if (chosen.empty() ||
+                _strcmpi(Base_Name(files[i]), "rulesmd.ini") == 0)
+            {
+                chosen = files[i];
+            }
+        }
+
+        if (!chosen.empty())
+        {
+            if (validCount > 1)
+            {
+                char msg[320];
+                std::snprintf(msg, sizeof(msg),
+                              "Rules INI: %d RULEMD*.INI candidates found; "
+                              "auto-selected %s (original shows a chooser)",
+                              static_cast<int>(validCount), chosen.c_str());
+                LogMessage(msg);
+            }
+            if (Try_Load_Rules_File(chosen.c_str()))
+                return;
+        }
+    }
+
+    // 3) 散装没有（或只有 MIX 里的 RULESMD.INI）：查 MIX 注册表。
     if (Load_INI_Source("rulesmd.ini", *CCINIClass::INI_Rules))
     {
         s_RulesIniFromRealFile = true;
@@ -1473,14 +1641,40 @@ static void Resolve_Rules_INI()
         return;
     }
 
-    // 都没有：退内置兜底集（不是真实数据，日志里明确标注 FALLBACK）。
+    // 4) 都没有：退内置兜底集（不是真实数据，日志里明确标注 FALLBACK）。
     CCINIClass::INI_Rules->LoadFromBuffer(BUILTIN_RULES_INI,
                                           std::strlen(BUILTIN_RULES_INI), false);
     s_RulesIniFromRealFile = false;
     std::snprintf(s_RulesIniSource, sizeof(s_RulesIniSource), "%s",
                   "built-in fallback set");
-    LogMessage("Rules INI FALLBACK: no rulesmd.ini / rules.ini found "
+    LogMessage("Rules INI FALLBACK: no rulesmd.ini / rulemd*.ini found "
                "(cwd, ./ra2md/, OPENYR_RULES, MIX); using built-in minimal set.");
+}
+
+// 原版 Init_Rules 的第二步：ARTMD.INI 一次读入全局 ART_INI；失败即整体
+// 初始化失败。这里保留“缺席不致命”的既有容错，但会在日志明确告警。
+static bool Resolve_Art_INI()
+{
+    if (s_ArtIniResolved)
+        return s_ArtIniLoaded;
+    s_ArtIniResolved = true;
+
+    if (Load_INI_Source("artmd.ini", CCINIClass::INI_Art))
+    {
+        s_ArtIniLoaded = true;
+        LogMessage("Art INI loaded: artmd.ini");
+    }
+    else if (Load_INI_Source("art.ini", CCINIClass::INI_Art))
+    {
+        s_ArtIniLoaded = true;
+        LogMessage("Art INI loaded: art.ini");
+    }
+    else
+    {
+        s_ArtIniLoaded = false;
+        LogMessage("Art INI not available (artmd.ini); art fields keep defaults.");
+    }
+    return s_ArtIniLoaded;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1685,19 +1879,12 @@ bool Init_MixFiles_Impl()
             LogMessage("Warning: string table (ra2md.csf) not found or unreadable.");
     }
 
-    // ── 规则表：rulesmd.ini / artmd.ini ──────────────────────────────────
-    // 原版把 rules(md).ini 读进全局 INI_Rules、art(md).ini 读进 ART_INI，
-    // 第 11 步（Init_GameObjects_Impl）随后用它们铺满各 *TypeClass::Array。
-    // Resolve_Rules_INI 先按「当前目录 → ./ra2md/ → ./ → MIX」找真实文件，
-    // 全都没有才退内置兜底集，并在日志里注明走的是哪条路径。
-    Resolve_Rules_INI();
-
-    // artmd.ini 只提供美术字段，缺席时各 LoadFromINI 保留默认值。
-    if (!Load_INI_Source("artmd.ini", CCINIClass::INI_Art))
-        LogMessage("Art INI not available (artmd.ini).");
-
     // ── Init_SecondaryMixFiles ─────────────────────────────────────────
-    // 原版在规则表之后挂这一批内容档案；它们全部可缺席，失败不影响启动。
+    // asm InitGame：先在 Init_SecondaryMixFiles（InitGame+B3C）挂内容档案，
+    // 之后（+EFC 的 Init_Rules）才读 SOUNDMD/EVAMD/THEMEMD 与规则表。
+    // 因此这里只挂 MIX，不读 rulesmd.ini / artmd.ini —— 规则与美术由
+    // Init_GameObjects_Impl 在内容档案、音频与主题初始化之后装载。
+    // 这一批全部可缺席，失败不影响启动。
     Init_SecondaryMixFiles_Impl();
 
     s_Done = true;
@@ -1745,7 +1932,18 @@ bool Init_SecondaryMixFiles_Impl()
         {
             std::snprintf(md,   sizeof(md),   "MOVMD%02d.MIX",  static_cast<int>(i));
             std::snprintf(base, sizeof(base), "MOVIES%02d.MIX", static_cast<int>(i));
-            if (Mix_MountPair(md, base)) ++mounted;
+            if (Mix_MountPair(md, base))
+            {
+                ++mounted;
+            }
+            else
+            {
+                // asm Init_SecondaryMixFiles：MOVIES01/MOVMD01/MOVMD03 还有
+                // MIXFILES\ 子目录字面量分支。
+                std::snprintf(md,   sizeof(md),   "MIXFILES\\MOVMD%02d.MIX",  static_cast<int>(i));
+                std::snprintf(base, sizeof(base), "MIXFILES\\MOVIES%02d.MIX", static_cast<int>(i));
+                if (Mix_MountPair(md, base)) ++mounted;
+            }
         }
     }
 
@@ -1816,10 +2014,18 @@ static void Load_Theater_Tilesets()
     if (TileTypeClass_Array != nullptr && TileTypeClass_Array->Count > 0)
         return;
 
-    // 顺序与 ObjectTypeClass::TheaterSpecificID 的扩展名表一致。
+    // asm: sprintf("%sMD.INI", theatreData.nameMIX[esi])
+    //   nameMIX 表：TEMPERAT / SNOW / URBAN / DESERT / LUNAR / URBANN
+    //   顺序与 TheaterType 枚举一致（Temperate,Snow,Urban,Desert,NewUrban,Lunar）。
     static const char* const kTheaterIni[6] = {
-        "temperat.ini", "snow.ini", "urbann.ini",
-        "desert.ini", "lunar.ini", "urbann.ini"
+        "TEMPERATMD.INI", "SNOWMD.INI", "URBANMD.INI",
+        "DESERTMD.INI", "URBANNMD.INI", "LUNARMD.INI"
+    };
+    // YR 零售版用 *MD.INI，老 RA2 素材包 / 合成资产用无 MD 后缀的
+    // temperat.ini 等名字；前者找不到时按原名回落，不改变零售版优先顺序。
+    static const char* const kTheaterIniLegacy[6] = {
+        "temperat.ini", "snow.ini", "urban.ini",
+        "desert.ini", "urbann.ini", "lunar.ini"
     };
 
     int32 theater = static_cast<int32>(g_Theater);
@@ -1827,18 +2033,28 @@ static void Load_Theater_Tilesets()
         theater = 0;
 
     static CCINIClass s_TheaterIni;
+    const char* loadedName = kTheaterIni[theater];
     bool loaded = Load_INI_Source(kTheaterIni[theater], s_TheaterIni);
+    if (!loaded)
+    {
+        loaded = Load_INI_Source(kTheaterIniLegacy[theater], s_TheaterIni);
+        loadedName = kTheaterIniLegacy[theater];
+    }
     if (!loaded && theater != 0)
     {
         loaded = Load_INI_Source(kTheaterIni[0], s_TheaterIni);
-        if (loaded)
-            theater = 0;
+        if (loaded) { theater = 0; loadedName = kTheaterIni[0]; }
+        else
+        {
+            loaded = Load_INI_Source(kTheaterIniLegacy[0], s_TheaterIni);
+            if (loaded) { theater = 0; loadedName = kTheaterIniLegacy[0]; }
+        }
     }
 
     if (!loaded)
     {
         std::fprintf(stderr, "[THEATER] no %s; terrain tiles will not be drawn\n",
-                     kTheaterIni[theater]);
+                     kTheaterIniLegacy[theater]);
         return;
     }
 
@@ -1847,7 +2063,7 @@ static void Load_Theater_Tilesets()
     IsometricTileType::CreateFromINIList(&s_TheaterIni, bSnow);
 
     std::fprintf(stderr, "[THEATER] %s: %d set(s), %d tile(s)\n",
-                 kTheaterIni[theater],
+                 loadedName,
                  (TileTypeClass_Array != nullptr)
                      ? static_cast<int>(TileTypeClass_Array->Count) : 0,
                  static_cast<int>(TileSet_TotalTileCount));
@@ -1935,6 +2151,10 @@ bool Init_Keyboard_Impl()
     KeyboardClass::RegisterCommand(&s_DeployCommand);
     KeyboardClass::RegisterCommand(&s_StopCommand);
 
+    // asm Init_Commands+1AEE：登记完命令后立即读 KEYBOARDMD.INI 的 [Hotkey]
+    // 建绑定表。此前从未调用，热键表恒为空。
+    KeyboardClass::LoadFromINI();
+
     LogMessage("Keyboard handler initialized.");
     return true;
 }
@@ -1995,6 +2215,12 @@ bool Init_Sound_Impl()
         LogMessage("Sound disabled by user.");
         return true;
     }
+
+    // asm InitGame：SOUNDMD.INI / EVAMD.INI / THEMEMD.INI 与 AUDIOMD.MIX 必须
+    // 在 Init_Rules 之前装载（规则里的音效/主题引用经这些表解析）。这里直接
+    // 走真实的 Init_Sound（幂等：后续 Init_Game 再调会立即返回）。
+    extern void Init_Sound();
+    Init_Sound();
 
     LogMessage("Sound system initialized.");
     return true;
@@ -2437,6 +2663,11 @@ bool Init_GameObjects_Impl()
                       s_RulesIniFromRealFile ? "real data file" : "FALLBACK");
         LogMessage(msg);
     }
+
+    // asm: Init_Rules 先 CCINIClass::Load(ARTMD.INI) 再跑 RulesClass_Addition；
+    //   *TypeClass::LoadFromINI 会读 INI_Art 的美术字段，所以必须先把 art
+    //   表装好。
+    Resolve_Art_INI();
 
     // asm: HouseTypeClass::One_Time runs before the rule set is parsed.
     //   TechnoTypeClass's `Owner=` key is turned into an owner bitmask through

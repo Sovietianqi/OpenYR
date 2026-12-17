@@ -1759,9 +1759,27 @@ CCINIClass* CCINIClass::LoadINIFile(const char* pFileName)
     // artmd.ini 在零售版里就躺在 ra2md.mix 内部。ReadCCFile 走的是
     // CCFileClass::Open（先查 MIX 注册表、再落磁盘），失败会返回 false。
     CCFileClass* pFile = new CCFileClass(pFileName);
-    pINI->ReadCCFile(pFile, false, false);
+    bool loaded = pINI->ReadCCFile(pFile, false, false);
     delete pFile;
 
+    // 裸档名在 cwd/MIX 都没找到时，再试 YR 常见的 ./ra2md/ 子目录
+    // （与 WinMain 的规则表搜索序一致，避免子目录部署下 evamd.ini /
+    //  soundmd.ini / battlemd.ini 静默失踪）。
+    if (!loaded && pFileName != nullptr &&
+        std::strchr(pFileName, '/') == nullptr &&
+        std::strchr(pFileName, '\\') == nullptr)
+    {
+        char alt[MAX_PATH_LEN];
+        std::snprintf(alt, sizeof(alt), "ra2md/%s", pFileName);
+        CCFileClass altFile(alt);
+        loaded = pINI->ReadCCFile(&altFile, false, false);
+    }
+
+    if (!loaded)
+    {
+        delete pINI;
+        return nullptr;
+    }
     return pINI;
 }
 
@@ -4187,7 +4205,7 @@ LandType CCINIClass::GetLand(const char* pSection, const char* pKey, LandType nD
 TheaterType CCINIClass::GetTheater(const char* pSection, const char* pKey, TheaterType nDefault)
 {
     static const char* const theaters[] = {
-        "TEMPERATE", "SNOW", "URBAN", "DESERT", "LUNAR", "NEWURBAN"
+        "TEMPERATE", "SNOW", "URBAN", "DESERT", "NEWURBAN", "LUNAR"
     };
 
     char buffer[0x80];
@@ -4333,7 +4351,7 @@ bool CCINIClass::WriteBuildCat(const char* pSection, const char* pKey, BuildCat 
 bool CCINIClass::WriteTheater(const char* pSection, const char* pKey, TheaterType nValue)
 {
     static const char* const theaters[] = {
-        "TEMPERATE", "SNOW", "URBAN", "DESERT", "LUNAR", "NEWURBAN"
+        "TEMPERATE", "SNOW", "URBAN", "DESERT", "NEWURBAN", "LUNAR"
     };
     int32 idx = static_cast<int32>(nValue);
     if (idx < 0 || idx > 5) idx = 0;

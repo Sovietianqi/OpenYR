@@ -184,13 +184,13 @@ UnitClass::~UnitClass()
 // =============================================================================
 // IPersistStream
 // =============================================================================
-HRESULT __stdcall UnitClass::Load(IStream* pStm)
+HRESULT UnitClass::Load(IStream* pStm)
 {
     if (!pStm) return E_POINTER;
     return FootClass::Load(pStm);
 }
 
-HRESULT __stdcall UnitClass::Save(IStream* pStm, BOOL fClearDirty)
+HRESULT UnitClass::Save(IStream* pStm, BOOL fClearDirty)
 {
     if (!pStm) return E_POINTER;
     return FootClass::Save(pStm, fClearDirty);

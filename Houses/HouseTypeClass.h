@@ -31,8 +31,8 @@ public:
     // ========================================================================
     // IPersistStream
     // ========================================================================
-    virtual HRESULT __stdcall Load(IStream* pStm) override;
-    virtual HRESULT __stdcall Save(IStream* pStm, BOOL fClearDirty) override;
+    virtual HRESULT Load(IStream* pStm) override;
+    virtual HRESULT Save(IStream* pStm, BOOL fClearDirty) override;
     // asm: HouseTypeClass_GetMaxSize —— 返回固定结构字节数 0x1B4。
     HRESULT GetMaxSize(uint64* pcbSize);
 
@@ -47,10 +47,10 @@ public:
     virtual bool LoadFromINI(CCINIClass* pINI) override;
     virtual bool SaveToINI(CCINIClass* pINI) override;
     virtual int32 Size() const override;
-    virtual HRESULT __stdcall GetClassID(CLSID* pClassID) override;
+    virtual HRESULT GetClassID(CLSID* pClassID) override;
  // HouseTypeClass_IsDirty (xxx): the stream is never dirty - a type
     //   record is rebuilt from the INI rather than round-tripped through a save.
-    virtual HRESULT __stdcall IsDirty() override { return 0; }
+    virtual HRESULT IsDirty() override { return 0; }
     virtual AbstractType WhatAmI() const override;
     virtual void ComputeCRC(CRCEngine& crc) const override;
     // asm: HouseTypeClass_GetArrayIndex —— 返回本类型的注册序号。
@@ -284,7 +284,7 @@ inline HouseTypeClass::~HouseTypeClass() {
 // ============================================================================
 // GetClassID
 // ============================================================================
-inline HRESULT __stdcall HouseTypeClass::GetClassID(CLSID* pClassID) {
+inline HRESULT HouseTypeClass::GetClassID(CLSID* pClassID) {
     if (!pClassID) return -1;
     pClassID->Data1 = 0x1A3B5500;
     pClassID->Data2 = 0x4F2E;
@@ -306,7 +306,7 @@ inline HRESULT __stdcall HouseTypeClass::GetClassID(CLSID* pClassID) {
 // asm: HouseTypeClass_Load —— AbstractClass_Load 后依次读取三张老兵类型表
 //   （Infantry / Units / Aircraft），每张表先读 DWORD 计数再逐个读指针。
 //   按本批简报：AbstractClass::Load 为纯虚，实体落在 AbstractTypeClass。
-inline HRESULT __stdcall HouseTypeClass::Load(IStream* pStm) {
+inline HRESULT HouseTypeClass::Load(IStream* pStm) {
     if (!pStm) return E_POINTER;
 
     HRESULT hr = AbstractTypeClass::Load(pStm);
@@ -315,7 +315,7 @@ inline HRESULT __stdcall HouseTypeClass::Load(IStream* pStm) {
     return 0;
 }
 
-inline HRESULT __stdcall HouseTypeClass::Save(IStream* pStm, BOOL fClearDirty) {
+inline HRESULT HouseTypeClass::Save(IStream* pStm, BOOL fClearDirty) {
     if (!pStm) return E_POINTER;
 
     HRESULT hr = AbstractTypeClass::Save(pStm, fClearDirty);

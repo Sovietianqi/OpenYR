@@ -946,6 +946,43 @@ bool FileFindClass::FindFirst(const char* pSearchPath)
 #endif
 }
 
+// Windows 风格通配匹配（大小写不敏感，支持 * 与 ?），供 Linux/Unix 路径
+// 的 FileFindClass 与 Win32 FindFirstFileA 行为对齐。
+static bool WildcardMatchCI(const char* pPattern, const char* pName)
+{
+    const char* pStar = nullptr;
+    const char* pRetry = nullptr;
+
+    while (*pName != '\0')
+    {
+        if (*pPattern == '*')
+        {
+            pStar  = pPattern++;
+            pRetry = pName;
+        }
+        else if (*pPattern == '?' ||
+                 std::tolower(static_cast<unsigned char>(*pPattern)) ==
+                 std::tolower(static_cast<unsigned char>(*pName)))
+        {
+            ++pPattern;
+            ++pName;
+        }
+        else if (pStar != nullptr)
+        {
+            pPattern = pStar + 1;
+            pName = ++pRetry;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    while (*pPattern == '*')
+        ++pPattern;
+    return *pPattern == '\0';
+}
+
 bool FileFindClass::FindNext()
 {
     if (!m_pHandle)
@@ -1015,37 +1052,17 @@ bool FileFindClass::FindNext()
         }
         else
         {
-            // Simple suffix matching: e.g., "*.ext" -> match files ending with ".ext"
-            const char* pExt = std::strrchr(pattern, '.');
-            if (pExt && pExt > pattern)
+            // Windows FindFirstFileA 语义：* / ? 通配且大小写不敏感。
+            // 原实现只认 "*.ext" 后缀且区分大小写，导致 RULEMD*.INI /
+            // *.MAP（大写）这类调用在 Linux 上直接落空。
+            if (WildcardMatchCI(pattern, pEntry->d_name))
             {
-                // Check if the pattern starts with "*"
-                if (pattern[0] == '*')
-                {
-                    const char* pFileExt = std::strrchr(pEntry->d_name, '.');
-                    if (pFileExt && std::strcmp(pFileExt, pExt) == 0)
-                    {
-                        std::strncpy(m_FindName, pEntry->d_name, MAX_PATH_LEN - 1);
-                        m_FindName[MAX_PATH_LEN - 1] = '\0';
-                        m_IsDirectory = (pEntry->d_type == DT_DIR);
-                        m_IsHidden = (pEntry->d_name[0] == '.');
-                        IsFindValid = true;
-                        return true;
-                    }
-                }
-            }
-            else
-            {
-                // Exact match
-                if (std::strcmp(pEntry->d_name, pattern) == 0)
-                {
-                    std::strncpy(m_FindName, pEntry->d_name, MAX_PATH_LEN - 1);
-                    m_FindName[MAX_PATH_LEN - 1] = '\0';
-                    m_IsDirectory = (pEntry->d_type == DT_DIR);
-                    m_IsHidden = (pEntry->d_name[0] == '.');
-                    IsFindValid = true;
-                    return true;
-                }
+                std::strncpy(m_FindName, pEntry->d_name, MAX_PATH_LEN - 1);
+                m_FindName[MAX_PATH_LEN - 1] = '\0';
+                m_IsDirectory = (pEntry->d_type == DT_DIR);
+                m_IsHidden = (pEntry->d_name[0] == '.');
+                IsFindValid = true;
+                return true;
             }
         }
     }

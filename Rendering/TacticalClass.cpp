@@ -50,6 +50,7 @@
 #include "Helpers/AsmMath.h"
 #include "../Combat/WeaponWaveClass.h"   // wp22: 消费波束段渲染队列
 #include "../Objects/LineTrailClass.h"   // wp22: 推进并绘制尾迹
+#include "../Combat/RadBeamClass.h"    // asm TacticalClass_Draw: RadBeam_DrawAll
 
 #include <cstring>
 #include <cwchar>
@@ -841,31 +842,32 @@ int32 TacticalClass::GetCellFlags(const CellStruct& coords, CellStruct* pWat)
 // =============================================================================
 void TacticalClass::Draw()
 {
-    if (Redrawing) return;
+    // 重入保护：Draw 会经 Draw_Overlay/Draw_Objects 回调注册可见格等，
+    //   但不是 asm 的 Redrawing 字段。asm 里 Redrawing(+0D7Dh) 是
+    //   "需要整屏重画"的脏标志：滚动/改视口时置 1，TacticalClass_Draw
+    //   结束时（0x6D3AAB 附近 `mov byte ptr [ebp+0D7Dh], 0`）清 0。
+    //   本树旧实现把它当重入锁（`if (Redrawing) return;`），而 Update()
+    //   一改视口就把它置 1，结果 Draw() 从第二帧起永远提前返回——
+    //   瞬态对象、网格、选择框、集结点路径全部不画（只有 Render 分步
+    //   路径绕过它才画出地形/对象）。这里按 asm 语义改成独立重入锁，
+    //   Redrawing 只作脏标志并在末尾清零。
+    static bool s_inDraw = false;
+    if (s_inDraw) return;
+    s_inDraw = true;
 
-    // 同一逻辑帧只画一次。
-    //   本工程的驱动侧有两处会走到这里：MainLoop 的 Phase 4
-    //   （TheTactical->Render）与 DisplayClass::Draw（原版是前者唯一入口，
-    //   后者只负责 UI）。两处都跑时，Draw_Overlay 会把每格**再登记一遍**
-    //   VisibleCells，VisibleCellCount 翻倍，直到撞上 800 上限后与
-    //   Draw_Shroud 的遍历范围错位 —— 实测表现为几十帧后堆被写坏
-    //   （glibc sysmalloc 断言）。用帧号门把它压成一次。
-    {
-        static int32 s_lastDrawnFrame = -1;
-        const int32 frameNow = Game::GetCurrentFrame();
-        if (s_lastDrawnFrame == frameNow)
-            return;
-        s_lastDrawnFrame = frameNow;
-    }
+    // asm: TacticalClass_Draw (asm:385) 先画地形层，再叠加对象/遮罩/迷雾等。
+    Draw_Overlay();
+    Draw_Top_Layer();
 
-    Redrawing = true;
+    Redrawing = false;
+    s_inDraw = false;
+}
 
-    // asm: TacticalClass_Draw (asm:385) 先重建本帧可见集与对象层，
-    // 再依次叠加 Overlay / 对象 / 遮罩 / 迷雾 / 网格。
+void TacticalClass::Draw_Top_Layer()
+{
     Visible_Objects();
     YSortObjects();
 
-    Draw_Overlay();
     Draw_Objects();
     Draw_Transient_Objects();
     Draw_Shroud();
@@ -877,8 +879,6 @@ void TacticalClass::Draw()
     // asm: TacticalClass_Draw 的末段会画建筑物的集结点连线（原版紧跟选择框
     //   之后）。之前这个函数写好了却没人调用 —— 打开集结点开关也看不到线。
     Draw_RallyPoint_Paths_6DA9D0(0);
-
-    Redrawing = false;
 }
 
 // =============================================================================
@@ -1584,6 +1584,11 @@ void TacticalClass::Draw_Transient_Objects()
     // ---- 尾迹（UseLineTrail 对象，按 Decrement 逐帧淡出） ---------------
     UpdateLineTrails();
     DrawLineTrails(pSrf, origin);
+
+    // ---- 辐射/雷达波束（asm: TacticalClass_Draw +959 -> RadBeam_DrawAll）---
+    //   DrawAll 同时负责逐帧推进并在波束结束后从 vec_RadBeams 回收；
+    //   此前该入口从未被调用，波束既不显示也不会被回收。
+    RadBeamClass::DrawAll();
 }
 
 // =============================================================================
@@ -1962,18 +1967,21 @@ void TacticalClass::Render(DSurface* pSurface, bool flag, TacticalRenderMode eMo
     // StopDrawing: Skip rendering entirely
 
     switch (eMode) {
-        case TacticalRenderMode::All:
-            Draw();
+        case TacticalRenderMode::TerrainPrep:
+            // asm arg 0：仅准备地形缓冲/脏区（本树地形每帧直接重画到目标面，
+            // 无独立 DSurface_Tile 缓存可 blit，故本阶段不改像素）。
             break;
         case TacticalRenderMode::Terrain:
+            // asm arg 1：只画地形层。
             Draw_Overlay();
             break;
-        case TacticalRenderMode::MovingAnimating:
-            Draw_Objects();
+        case TacticalRenderMode::Objects:
+            // asm arg 2：只画对象/特效/遮罩等顶层（不重画地形）。
+            Draw_Top_Layer();
             break;
-        case TacticalRenderMode::AllAlt:
-            Draw_Overlay();
-            Draw_Objects();
+        case TacticalRenderMode::All:
+            // asm arg 3：完整一趟。
+            Draw();
             break;
         case TacticalRenderMode::StopDrawing:
             break;
@@ -2784,6 +2792,10 @@ void TacticalClass::Set_View_Dimensions(const Rectangle& view)
     delete ZBuffer_Global;
     ZBuffer_Global = nullptr;
 
+    // asm: "Deleting ABuffer" -> ASurface 析构 + delete
+    delete ABuffer_Global;
+    ABuffer_Global = nullptr;
+
     // asm: "Allocating ZBuffer (%dx%d)" -> 按新视口重建
     ViewRect = view;
     if (view.Width > 0 && view.Height > 0)
@@ -2796,6 +2808,12 @@ void TacticalClass::Set_View_Dimensions(const Rectangle& view)
             ZBuffer_Global = nullptr;
         }
         ZBufferFrame = -1;                    // 新缓冲必须重清
+
+        // asm: "Allocating ABuffer (%dx%d)" -> ASurface(view)（初始 0x7F）
+        ABuffer_Global = new ASurface();
+        ABuffer_Global->Left = view.X;
+        ABuffer_Global->Top = view.Y;
+        ABuffer_Global->Allocate(view.Width, view.Height);
     }
 }
 

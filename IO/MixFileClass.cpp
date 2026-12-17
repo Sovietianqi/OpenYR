@@ -109,6 +109,20 @@ MixFileClass::MixFileClass(const char* pFileName)
 {
 }
 
+MixFileClass* MixFileClass::TryMount(const char* pFileName)
+{
+    if (pFileName == nullptr || pFileName[0] == '\0')
+        return nullptr;
+
+    MixFileClass* pMix = new MixFileClass(pFileName);
+    if (pMix->GetFileCount() > 0)
+        return pMix;
+
+    // 构造失败（头/索引不可解析）时对象没有进注册表，可直接释放。
+    delete pMix;
+    return nullptr;
+}
+
 MixFileClass::~MixFileClass() noexcept
 {
     // asm: MixFileClass_SDDTOR detaches the node from list_MixFiles, releases

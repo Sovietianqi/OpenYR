@@ -454,7 +454,6 @@ void CC_Draw_Shape(
     int32 Brightness, int32 TintColor,
     SHPStruct* ZShape, int32 ZShapeFrame, int32 XOffset, int32 YOffset)
 {
-    (void)Remap;
     (void)Brightness;
     if (pSurface == nullptr || SHP == nullptr || Position == nullptr)
         return;
@@ -485,9 +484,11 @@ void CC_Draw_Shape(
             return;
     }
 
-    // ---- ③ z 梯度索引写回转换器（原版 [Convert+17Ch]）---------------------
+    // ---- ③ arg_14 写回转换器（原版 [Convert+17Ch]）------------------------
+    // asm: mov ecx,[esp+...+arg_14] / mov [esi+ConvertClass.field_17C], ecx
+    // arg_14 是当前 256 字节 z-remap 表指针（由 ZRemapXlat 族提笔器解引用）。
     if (Palette != nullptr)
-        Palette->CurrentZRemap = static_cast<DWORD>(ZGradientDescIndex);
+        Palette->CurrentZRemap = reinterpret_cast<BYTE*>(static_cast<intptr_t>(Remap));
 
     // ---- ④ 帧头 -----------------------------------------------------------
     int32 frameW = 0;
@@ -506,7 +507,10 @@ void CC_Draw_Shape(
     const int32 canvasW = (shp->Width  > 0) ? static_cast<int32>(shp->Width)  : frameW;
     const int32 canvasH = (shp->Height > 0) ? static_cast<int32>(shp->Height) : frameH;
 
-    const uint32 f = static_cast<uint32>(Flags);
+    uint32 f = static_cast<uint32>(Flags);
+    // asm: arg_14 非零 → flags |= 0x10（ZRead），再进 SelectBlitter0/1。
+    if (Remap != 0)
+        f |= static_cast<uint32>(BlitterFlags::ZRead);
     const bool centered = (f & static_cast<uint32>(BlitterFlags::Centered)) != 0;
 
     if (centered)
@@ -545,7 +549,7 @@ void CC_Draw_Shape(
     if (Palette == nullptr || Palette->PaletteData == nullptr)
         return;
 
-    Blitter* pBlitter = Palette->SelectPlainBlitter(Flags);
+    Blitter* pBlitter = Palette->SelectPlainBlitter(static_cast<BlitterFlags>(f));
     if (pBlitter == nullptr)
         return;
 
@@ -565,10 +569,12 @@ void CC_Draw_Shape(
     const int32 dstPitch = pSurface->GetPitch();
     BYTE* dstBase = static_cast<BYTE*>(pSurface->Buffer);
 
-    // 染色：原版把 TintColor 交给 blitter 的 Blit_Copy_Tinted。
-    //   Flags 没带 TintColor 时忽略（避免把 0x1000 这类标记当颜色用）。
-    const bool useTint = (TintColor != 0) &&
-                         ((f & static_cast<uint32>(BlitterFlags::TintColor)) != 0);
+    // 染色：对照 asm CC_Draw_Shape(0x4AED80) 与 BSurface_DrawSHPFrame：
+    //   TintColor 无条件作为 a15 传入，帧绘制函数只做 `test ax, ax`
+    //   （低 16 位非零即走 [vtable+8] 的 tinted 槽），不检查任何 flags 位。
+    //   旧实现额外要求 BlitterFlags::TintColor(0x80) 置位，与汇编不符。
+    const uint16 tintWord = static_cast<uint16>(TintColor);
+    const bool useTint = (tintWord != 0);
 
     // ---- ⑫ z 值 / 逐行 zbuf ---------------------------------------------
     //
@@ -601,16 +607,34 @@ void CC_Draw_Shape(
         if (zLine != nullptr && static_cast<int32>(drawRect.X - pSurface->ZLeft) + copyW > pSurface->Get_Z_Width())
             zLine = nullptr;
 
+        // 逐行 alpha 缓冲（asm：由全局 ABuffer 按视口原点偏移取行）。
+        // 非 alpha 提笔器不读它；alpha 族（0x800）与写 alpha 槽（30/31）
+        // 必须拿到真实缓冲，否则永远退化为不透明直写 / 写不进去。
+        uint16* aLine = nullptr;
+        if (ABuffer_Global != nullptr && ABuffer_Global->Buffer != nullptr &&
+            ABuffer_Global->Width > 0 && ABuffer_Global->Height > 0)
+        {
+            const int32 ay = drawRect.Y + row - ABuffer_Global->Top;
+            const int32 ax = drawRect.X - ABuffer_Global->Left;
+            if (ay >= 0 && ay < ABuffer_Global->Height &&
+                ax >= 0 && ax + copyW <= ABuffer_Global->Width)
+            {
+                aLine = reinterpret_cast<uint16*>(ABuffer_Global->Buffer)
+                      + static_cast<size_t>(ay) * static_cast<size_t>(ABuffer_Global->Width)
+                      + static_cast<size_t>(ax);
+            }
+        }
+
         if (useTint)
         {
             pBlitter->Blit_Copy_Tinted(dstLine, srcLine, copyW,
-                                       static_cast<int32>(zValue), zLine, nullptr, 0, 0,
-                                       static_cast<uint16>(TintColor));
+                                       static_cast<int32>(zValue), zLine, aLine, 0, 0,
+                                       tintWord);
         }
         else
         {
             pBlitter->Blit_Copy(dstLine, srcLine, copyW,
-                                static_cast<int32>(zValue), zLine, nullptr, 0, 0);
+                                static_cast<int32>(zValue), zLine, aLine, 0, 0);
         }
     }
 
@@ -649,6 +673,7 @@ DSurface* ChronoScreenEffectSurf = nullptr;
 // TacticalClass::Set_View_Dimensions（对应原版 DisplayClass::Set_View_Dimensions）
 // 销毁重建；空指针 = 本树当前没有 z 缓冲，提笔器按"不做深度测试"处理。
 ZBufferClass* ZBuffer_Global = nullptr;
+ASurface* ABuffer_Global = nullptr;
 
 // ============================================================================
 // ZBufferClass —— 见 Surface.h 顶部的反汇编对照
