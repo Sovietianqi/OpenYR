@@ -13,6 +13,7 @@
 #include "Game/MainLoop.h"
 #include "Game/EventClass.h"
 #include "Game/CopyProtection.h"
+#include "Game/PKTNodeClass.h"
 
 #include "Core/Definitions.h"
 #include "Core/Macros.h"
@@ -113,6 +114,7 @@
     #include <cstdio>
     #include <dirent.h>
     #include <sys/stat.h>
+    #include <unistd.h>
 #endif
 
 #include <cstring>
@@ -234,6 +236,58 @@ inline int32 Count_Of(const DynamicVectorClass<T*>* pArray)
 }   // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 合成兜底门控
+//
+// 生产运行只认真实素材：找不到零售版档案（rulesmd.ini / 调色板 / 剧场瓦片 /
+// 地图）时直接报错退出，不再偷偷生成内置规则、程序化地形或 64×64 假地图。
+// 只有回归/冒烟脚本（设置了 OPENYR_SEED / OPENYR_MAX_FRAMES）或显式
+// OPENYR_ALLOW_FALLBACK=1 时才允许走合成兜底。
+// ═══════════════════════════════════════════════════════════════════════════
+static bool Allow_Synthetic_Fallback()
+{
+    static int s_Cached = -1;
+    if (s_Cached >= 0)
+        return s_Cached != 0;
+
+    const char* pAllow = std::getenv("OPENYR_ALLOW_FALLBACK");
+    const bool explicitAllow = (pAllow != nullptr && pAllow[0] != '\0' &&
+                                std::strcmp(pAllow, "0") != 0);
+    const char* pSeed = std::getenv("OPENYR_SEED");
+    const char* pMaxFrames = std::getenv("OPENYR_MAX_FRAMES");
+    const bool testRun = (pSeed != nullptr && pSeed[0] != '\0') ||
+                         (pMaxFrames != nullptr && pMaxFrames[0] != '\0');
+
+    s_Cached = (explicitAllow || testRun) ? 1 : 0;
+    return s_Cached != 0;
+}
+
+static bool Set_Data_Directory_From_Env()
+{
+    const char* pGameDir = std::getenv("OPENYR_GAMEDIR");
+    if (pGameDir == nullptr || pGameDir[0] == '\0')
+        return true;
+
+#if defined(PLATFORM_WINDOWS)
+    if (!::SetCurrentDirectoryA(pGameDir))
+    {
+        std::fprintf(stderr,
+                     "[GAME] ERROR: OPENYR_GAMEDIR not accessible: %s\n",
+                     pGameDir);
+        return false;
+    }
+#else
+    if (chdir(pGameDir) != 0)
+    {
+        std::fprintf(stderr,
+                     "[GAME] ERROR: OPENYR_GAMEDIR not accessible: %s\n",
+                     pGameDir);
+        return false;
+    }
+#endif
+    return true;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Platform-specific entry point
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -324,7 +378,8 @@ int WINAPI WinMain(
     // ── Step 13: Scenario ────────────────────────────────────────────────
     if (!Init_Scenario_Impl())
     {
-        LogMessage("Warning: No scenario loaded. Starting in skirmish mode.");
+        FatalError("Failed to initialize scenario (real map required).");
+        return 1;
     }
 
     // ── Step 14: AI ──────────────────────────────────────────────────────
@@ -907,7 +962,8 @@ int main(int argc, char* argv[])
     // ── Step 12: Scenario ────────────────────────────────────────────────
     if (!Init_Scenario_Impl())
     {
-        LogMessage("Warning: No scenario loaded. Starting in skirmish mode.");
+        FatalError("Failed to initialize scenario (real map required).");
+        return 1;
     }
 
     // ── Step 13: AI ──────────────────────────────────────────────────────
@@ -975,12 +1031,19 @@ bool Init_OS_Environment_Impl()
         SetCurrentDirectoryW(exePath);
     }
 
+    // 允许把 exe 放在别处、用 OPENYR_GAMEDIR 指向真实零售版根目录。
+    if (!Set_Data_Directory_From_Env())
+        return false;
+
 #elif defined(PLATFORM_LINUX)
     // Set process priority
     // nice(-10) would be typical but requires root; we skip it
 
     // Set working directory
-    // On Linux, the working directory is already set by the shell
+    // On Linux, the working directory is already set by the shell;
+    // OPENYR_GAMEDIR can override it to point at a retail install.
+    if (!Set_Data_Directory_From_Env())
+        return false;
 #endif
 
     LogMessage("OS environment initialized.");
@@ -1641,7 +1704,22 @@ static void Resolve_Rules_INI()
         return;
     }
 
-    // 4) 都没有：退内置兜底集（不是真实数据，日志里明确标注 FALLBACK）。
+    // 4) 都没有：生产模式直接失败；仅测试模式退内置兜底集。
+    if (!Allow_Synthetic_Fallback())
+    {
+        s_RulesIniFromRealFile = false;
+        std::snprintf(s_RulesIniSource, sizeof(s_RulesIniSource), "%s",
+                      "missing (no real rulesmd.ini / rules.ini found)");
+        std::fprintf(stderr,
+                     "[GAME] ERROR: real rulesmd.ini / rules.ini not found "
+                     "(checked OPENYR_RULES, cwd, ./ra2md/, MIX).\n"
+                     "       Put the retail data next to the executable, "
+                     "or set OPENYR_GAMEDIR=/path/to/yuris-revenge, "
+                     "or OPENYR_RULES=/path/to/rulesmd.ini.\n"
+                     "       OPENYR_ALLOW_FALLBACK=1 only exists for tests "
+                     "and enables synthetic placeholder data.\n");
+        return;
+    }
     CCINIClass::INI_Rules->LoadFromBuffer(BUILTIN_RULES_INI,
                                           std::strlen(BUILTIN_RULES_INI), false);
     s_RulesIniFromRealFile = false;
@@ -1748,6 +1826,40 @@ static bool Find_Scenario_Map(char* pOut, size_t nOutSize)
         }
     }
 
+    // 零售版的地图不在磁盘根目录，而是打包在 MULTIMD.MIX / MAPSMD##.MIX /
+    //   RA2MD.MIX 里。MIX 索引只存 CRC 没有文件名，所以原版通过
+    //   Game_ParsePKTs 读 MISSIONSMD.PKT（本身也在 MIX 里，CCFileClass 能
+    //   命中的话）和 *.PKT / *.YRO / *.YRM 得到 <NAME>.MAP 清单，再用该
+    //   文件名走 CCFileClass（MIX 感知）打开真正的地图。这里复用同一条链：
+    //   解析 PKT 得到候选名，逐个确认能在磁盘或已挂载 MIX 里打开。
+    {
+        DynamicVectorClass<PKTNodeClass*> pool;
+        PKTPool::Parse(&pool);
+
+        for (int32 i = 0; i < pool.Count; ++i)
+        {
+            PKTNodeClass* pNode = pool.Items[i];
+            if (pNode != nullptr && pNode->FileName[0] != '\0')
+            {
+                CCFileClass probe(pNode->FileName);
+                if (probe.Is_Available(0))
+                {
+                    std::snprintf(pOut, nOutSize, "%s", pNode->FileName);
+                    std::fprintf(stderr,
+                                 "[SCENARIO] map found via PKT/MIX: %s\n", pOut);
+                    break;
+                }
+            }
+        }
+
+        const bool foundInPool = (pOut != nullptr && pOut[0] != '\0');
+        for (int32 i = 0; i < pool.Count; ++i)
+            delete pool.Items[i];
+        pool.Clear();
+        if (foundInPool)
+            return true;
+    }
+
     return false;
 }
 
@@ -1775,8 +1887,18 @@ namespace
         }
 
         // 头或索引解析失败：构造函数没有把它挂进注册表，可以安全销毁
-        // （UnInit_List 只会摘掉自己那一项）。
+        // （UnInit_List 只会摘掉自己那一项）。若档案其实存在，明确报出，
+        // 避免真实素材因解析问题被静默跳过。
+        const bool existed = diskOnly ? FileSystem::FileExists(pName)
+                                      : (FileSystem::FileExists(pName) ||
+                                         CCFileClass(pName).Is_Available(0));
         delete pMix;
+        if (existed && !diskOnly)
+        {
+            std::fprintf(stderr,
+                         "[MIX] ERROR: archive exists but failed to mount: %s "
+                         "(header/index unreadable, count=0)\n", pName);
+        }
         return false;
     }
 
@@ -2000,6 +2122,16 @@ static void Init_Standard_Palette()
         }
     }
 
+    if (!Allow_Synthetic_Fallback())
+    {
+        std::fprintf(stderr,
+                     "[PAL] ERROR: no retail palette found "
+                     "(unittem.pal / unitsno.pal / units.pal / temperat.pal).\n"
+                     "      Real assets are required; "
+                     "OPENYR_ALLOW_FALLBACK=1 is test-only.\n");
+        return;
+    }
+
     PaletteClass defaultPal = ConvertClass::MakeDefaultPalette();
     BytePalette identity;
     for (int32 i = 0; i < 256; ++i)
@@ -2009,10 +2141,10 @@ static void Init_Standard_Palette()
     std::fprintf(stderr, "[PAL] StandardPalette = built-in fallback\n");
 }
 
-static void Load_Theater_Tilesets()
+static bool Load_Theater_Tilesets()
 {
     if (TileTypeClass_Array != nullptr && TileTypeClass_Array->Count > 0)
-        return;
+        return true;
 
     // asm: sprintf("%sMD.INI", theatreData.nameMIX[esi])
     //   nameMIX 表：TEMPERAT / SNOW / URBAN / DESERT / LUNAR / URBANN
@@ -2053,9 +2185,16 @@ static void Load_Theater_Tilesets()
 
     if (!loaded)
     {
+        if (!Allow_Synthetic_Fallback())
+        {
+            std::fprintf(stderr,
+                         "[THEATER] ERROR: no %s / %s found in retail data.\n",
+                         kTheaterIni[theater], kTheaterIniLegacy[theater]);
+            return false;
+        }
         std::fprintf(stderr, "[THEATER] no %s; terrain tiles will not be drawn\n",
                      kTheaterIniLegacy[theater]);
-        return;
+        return true;
     }
 
     // bTheater = true 表示按 ToSnowTheater 过滤（雪地系），否则按 ToTemperate。
@@ -2075,11 +2214,22 @@ static void Load_Theater_Tilesets()
     //   保证无零售资产时依然有可辨认的战场。
     if (TileSet_TotalTileCount <= 1)
     {
-        TileArt::Set_Procedural_Terrain(true);
-        std::fprintf(stderr,
-                     "[THEATER] only %d tile(s) -> procedural terrain enabled\n",
-                     static_cast<int>(TileSet_TotalTileCount));
+        if (Allow_Synthetic_Fallback())
+        {
+            TileArt::Set_Procedural_Terrain(true);
+            std::fprintf(stderr,
+                         "[THEATER] only %d tile(s) -> procedural terrain enabled\n",
+                         static_cast<int>(TileSet_TotalTileCount));
+        }
+        else if (TileSet_TotalTileCount <= 0)
+        {
+            std::fprintf(stderr,
+                         "[THEATER] ERROR: %s contains no usable [TileSet%%04d].\n",
+                         loadedName);
+            return false;
+        }
     }
+    return true;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2102,7 +2252,10 @@ bool Init_Graphics_Impl()
     // 第 8 步：读 <theater>.ini 的 [TileSet%04d] 建瓦片集表。没有 theater INI
     // 时表为空，地形层就是不画（不拿程序化图形顶替素材）。
     Init_Standard_Palette();
-    Load_Theater_Tilesets();
+    if (StandardPalette == nullptr && !Allow_Synthetic_Fallback())
+        return false;
+    if (!Load_Theater_Tilesets() && !Allow_Synthetic_Fallback())
+        return false;
 
     // Set default display parameters
     if (g_ScreenWidth == 0)
@@ -2378,6 +2531,14 @@ static void Load_AI_Data()
         }
     }
 
+    if (!Allow_Synthetic_Fallback())
+    {
+        std::fprintf(stderr,
+                     "[GAME] ERROR: real aimd.ini / ai.ini not found in "
+                     "retail data.\n");
+        return;
+    }
+
     CCINIClass aiINI;
     aiINI.LoadFromBuffer(BUILTIN_AI_INI, std::strlen(BUILTIN_AI_INI), false);
     Init_AI_Tables(&aiINI);
@@ -2641,6 +2802,14 @@ bool Init_GameObjects_Impl()
     // 先找真实 rulesmd.ini / rules.ini（当前目录 → ./ra2md/ → ./ → MIX），
     // 找不到才退内置兜底集。Resolve_Rules_INI 幂等，第 7 步已调过则直接复用。
     Resolve_Rules_INI();
+
+    if (!s_RulesIniFromRealFile && !Allow_Synthetic_Fallback())
+    {
+        std::fprintf(stderr,
+                     "[GAME] ERROR: game objects cannot be initialized "
+                     "without real rules data.\n");
+        return false;
+    }
 
     if (RulesClass::Instance == nullptr)
         RulesClass::Instance = new RulesClass();
@@ -3678,7 +3847,22 @@ bool Init_Scenario_Impl()
     int32 mapStartY             = 0;
     ScenarioMapFile mapData;
 
-    if (Find_Scenario_Map(mapPath, sizeof(mapPath)))
+    const bool bHaveRealMapFile = Find_Scenario_Map(mapPath, sizeof(mapPath));
+    if (!bHaveRealMapFile && !Allow_Synthetic_Fallback())
+    {
+        std::fprintf(stderr,
+                     "[SCENARIO] ERROR: no real scenario map found "
+                     "(OPENYR_MAP / cwd / ./ra2md/ / PKT list inside MIX).\n"
+                     "           Copy a retail/scenario .map next to the "
+                     "executable, or set OPENYR_MAP=<name.map> "
+                     "(MIX-aware, e.g. a map inside MULTIMD.MIX or "
+                     "MAPSMD##.MIX).\n"
+                     "           Refusing to fabricate a built-in test map "
+                     "in production mode.\n");
+        return false;
+    }
+
+    if (bHaveRealMapFile)
     {
         // asm: Read_Scenario_INI —— 场景 INI 的正式入口（CD 判定 + FileName
         //   回填 + INIClass::ReadScenario）。它把 INI 读进局部对象后即销毁，
@@ -3841,7 +4025,7 @@ bool Init_Scenario_Impl()
 
     // 内置兜底才随机撒几块粗糙地形，避免整张地图是一块纯色白板；
     //   真实地图的地形来自文件，这里不得再"创作"。
-    if (!bTilesApplied)
+    if (!bTilesApplied && Allow_Synthetic_Fallback())
     {
         const int32 roughCellCount = (pMap->CellCount / 256) + 8;
         for (int32 i = 0; i < roughCellCount; ++i)
@@ -4381,8 +4565,9 @@ bool Init_Scenario_Impl()
                                      ? InfantryClass::Array->Count : 0;
 
         // 真实路径没产出任何单位（规则未加载 / 大厅 UnitCount=0 / 只有真人房）
-        // 时退回内置兜底：玩家基地落一辆灰熊 + 一个美国大兵。
-        if (unitsAfter == unitsBefore && infAfter == infBefore)
+        // 时，仅测试模式退回内置兜底（灰熊 + 美国大兵）；生产模式不造假单位。
+        if (unitsAfter == unitsBefore && infAfter == infBefore
+            && Allow_Synthetic_Fallback())
         {
             const int32 baseX = pMap->MapWidth / 4;
             const int32 baseY = pMap->MapHeight / 4;

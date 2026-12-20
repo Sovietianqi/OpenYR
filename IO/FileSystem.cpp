@@ -1111,6 +1111,12 @@ bool FileSystem::FileExists(const char* pFilename)
     if (!pFilename || pFilename[0] == '\0')
         return false;
 
+    // 走与 RawFileClass::Open 相同的大小写解析：零售档名全大写
+    // （EXPANDMD01.MIX / RA2MD.MIX），Linux 解包后常是小写。
+    char resolved[MAX_PATH_LEN];
+    if (Resolve_Disk_Path(pFilename, resolved, sizeof(resolved)))
+        return true;
+
     struct stat st;
     int result = stat(pFilename, &st);
     return (result == 0 && S_ISREG(st.st_mode));
